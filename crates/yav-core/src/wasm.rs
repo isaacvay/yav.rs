@@ -37,6 +37,10 @@ pub struct WasmIslandProps {
     pub nonce: Option<String>,
     /// Whether to auto-instantiate the module on page load (`true`) or on user interaction (`false`).
     pub auto_start: bool,
+    /// Whether to use Intersection Observer for lazy hydration (load on viewport entry).
+    pub lazy_hydrate: bool,
+    /// Optional channel name for inter-island event bus communication.
+    pub channel: Option<String>,
 }
 
 /// Declarative WebAssembly Client Island Component.
@@ -61,6 +65,8 @@ impl WasmIsland {
                 fallback: None,
                 nonce: None,
                 auto_start: true,
+                lazy_hydrate: false,
+                channel: None,
             },
         }
     }
@@ -93,6 +99,23 @@ impl WasmIsland {
         self
     }
 
+    /// Mark this island for lazy/partial hydration — the WASM module will only
+    /// be loaded when the island enters the viewport (Intersection Observer).
+    #[must_use]
+    pub fn lazy(mut self) -> Self {
+        self.props.auto_start = false;
+        self.props.lazy_hydrate = true;
+        self
+    }
+
+    /// Assign this island to a named channel for inter-island communication.
+    /// Islands on the same channel can send/receive events via the shared event bus.
+    #[must_use]
+    pub fn channel(mut self, channel: impl Into<String>) -> Self {
+        self.props.channel = Some(channel.into());
+        self
+    }
+
     /// Generate inline hydration script for compiling and streaming the WASM island.
     pub fn hydration_script(&self) -> String {
         let id = escape_js_str(&self.props.id);
@@ -120,11 +143,48 @@ impl WasmIsland {
             None => format!("exports[\"{export}\"]()"),
         };
 
+        // Inter-island event bus snippet
+        let channel_snippet = match &self.props.channel {
+            Some(ch) => {
+                let ch_esc = escape_js_str(ch);
+                format!(
+                    r#"
+        // Inter-island event bus
+        window.__yavIslandBus = window.__yavIslandBus || {{}};
+        window.__yavIslandBus["{ch_esc}"] = window.__yavIslandBus["{ch_esc}"] || [];
+        window.__yavIslandBus["{ch_esc}"].push(el);
+        el.__yavSend = function(data) {{
+          (window.__yavIslandBus["{ch_esc}"] || []).forEach(function(peer) {{
+            if (peer !== el) peer.dispatchEvent(new CustomEvent("yav:island-msg", {{ detail: data }}));
+          }});
+        }};"#
+                )
+            }
+            None => String::new(),
+        };
+
+        // Lazy hydration via IntersectionObserver
+        let trigger_snippet = if self.props.lazy_hydrate {
+            r#"if ("IntersectionObserver" in window) {
+    var obs = new IntersectionObserver(function(entries) {
+      if (entries[0].isIntersecting) { obs.disconnect(); loadWasm(); }
+    }, { rootMargin: "200px" });
+    obs.observe(el);
+  } else {
+    loadWasm();
+  }"#
+            .to_string()
+        } else if self.props.auto_start {
+            "loadWasm();".to_string()
+        } else {
+            r#"el.addEventListener("click", loadWasm, { once: true });"#.to_string()
+        };
+
         format!(
             r#"<script{nonce_attr}>(function(){{
   var el = document.getElementById("{id}");
   if (!el || !window.WebAssembly) return;
-
+{channel_snippet}
   function loadWasm() {{
     WebAssembly.instantiateStreaming(fetch("{url}"), {{
       env: {{
@@ -143,17 +203,15 @@ impl WasmIsland {
     }});
   }}
 
-  if ({auto}) {{
-    loadWasm();
-  }} else {{
-    el.addEventListener("click", loadWasm, {{ once: true }});
-  }}
+  {trigger_snippet}
 }})();</script>"#,
+            nonce_attr = nonce_attr,
             id = id,
             url = url,
             export = export,
             call_expr = call_expr,
-            auto = self.props.auto_start
+            channel_snippet = channel_snippet,
+            trigger_snippet = trigger_snippet,
         )
     }
 }

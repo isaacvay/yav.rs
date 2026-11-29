@@ -7,12 +7,14 @@
 
 mod add;
 mod analyze;
+mod bench_cmd;
 mod build;
 mod check;
 mod db_cmd;
 mod deploy;
 mod dev;
 mod docker;
+mod docs_cmd;
 mod doctor;
 #[cfg(feature = "dx-inspect")]
 mod dx;
@@ -20,6 +22,7 @@ mod export_cmd;
 mod ext;
 mod generate;
 mod icon_cmd;
+mod migrate_cmd;
 mod new;
 mod pwa;
 mod reload;
@@ -30,6 +33,7 @@ mod spinner;
 mod tailwind_setup;
 mod test_cmd;
 mod update_cmd;
+mod workspace_cmd;
 
 use clap::{CommandFactory, Parser, Subcommand};
 
@@ -109,18 +113,29 @@ enum Commands {
         #[arg(short, long)]
         output: Option<String>,
     },
-    /// Analyze project assets, bundle sizes, routes, and performance scorecard
-    Analyze,
+    /// Analyze project assets, bundle sizes, routes, dependencies, and SBOM
+    Analyze(analyze::AnalyzeArgs),
+    /// Run automated SSR, escaping, and router benchmarks
+    Bench(bench_cmd::BenchArgs),
+    /// Launch interactive documentation & component Storybook gallery
+    Docs(docs_cmd::DocsArgs),
     /// Scaffold Progressive Web App (PWA) manifest, service worker, and offline page
     Pwa {
         /// Force overwrite existing PWA assets
         #[arg(short, long)]
         force: bool,
     },
-    /// Build for production
-    Build,
+    /// Build for production (supports `--edge`, `--size-opt`, `--tree-shake-icons`)
+    Build(build::BuildArgs),
     /// Check the project for errors
     Check,
+    /// Manage monorepo workspaces (`init`, `list`, `build`, `check`)
+    Workspace {
+        #[command(subcommand)]
+        action: workspace_cmd::WorkspaceAction,
+    },
+    /// Analyze & scaffold migration from Next.js, Leptos, or Actix-web
+    Migrate(migrate_cmd::MigrateArgs),
     /// Run tests with optional filters and cargo test arguments
     Test {
         /// Arguments and filters to pass through to cargo test (e.g. `yav test my_test -- --nocapture`)
@@ -152,8 +167,12 @@ enum Commands {
     /// Update the Yav CLI binary and current project dependencies (aliases: up, upgrade)
     #[command(alias = "up", alias = "upgrade")]
     Update(update_cmd::UpdateArgs),
-    /// Diagnose environment, Rust toolchain, manifest, and Tailwind CSS setup
-    Doctor,
+    /// Diagnose environment, Rust toolchain, manifest, security audit, and Tailwind CSS setup
+    Doctor {
+        /// Automatically create missing project directories and default manifest
+        #[arg(long)]
+        fix: bool,
+    },
     /// Inspect discovered file-system routes, HTTP methods, layouts, and middlewares
     Routes,
 }
@@ -240,17 +259,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 generate::generate_typescript(&root, output)?;
             }
         }
-        Commands::Analyze => {
-            analyze::run()?;
+        Commands::Analyze(args) => {
+            analyze::run_with_args(&args)?;
+        }
+        Commands::Bench(args) => {
+            bench_cmd::run(&args)?;
+        }
+        Commands::Docs(args) => {
+            docs_cmd::run(&args).await?;
         }
         Commands::Pwa { force } => {
             pwa::run(force)?;
         }
-        Commands::Build => {
-            build::run().await?;
+        Commands::Build(args) => {
+            build::run(&args).await?;
         }
         Commands::Check => {
             check::run().await?;
+        }
+        Commands::Workspace { action } => {
+            workspace_cmd::run(&action).await?;
+        }
+        Commands::Migrate(args) => {
+            migrate_cmd::run(&args)?;
         }
         Commands::Test { args } => {
             test_cmd::run(&args).await?;
@@ -267,8 +298,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Update(args) => {
             update_cmd::run(&args).await?;
         }
-        Commands::Doctor => {
-            doctor::run()?;
+        Commands::Doctor { fix } => {
+            doctor::run(fix)?;
         }
         Commands::Routes => {
             routes_cmd::run()?;

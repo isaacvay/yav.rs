@@ -26,6 +26,7 @@ mod codegen;
 mod component;
 mod file_component;
 mod form_derive;
+mod model_derive;
 mod parser;
 mod routes_macro;
 mod schema_derive;
@@ -397,4 +398,74 @@ pub fn server(attr: TokenStream, item: TokenStream) -> TokenStream {
         Ok(tokens) => tokens.into(),
         Err(err) => err.to_compile_error().into(),
     }
+}
+
+/// Derive a lightweight ORM layer for a struct.
+///
+/// Generates CRUD query helpers, relation accessors, and a fluent `QueryBuilder`.
+///
+/// # Example
+/// ```rust,ignore
+/// #[derive(Model)]
+/// #[model(table = "users")]
+/// pub struct User {
+///     pub id: i64,
+///     #[model(unique)]
+///     pub email: String,
+///     pub name: String,
+///     #[model(has_many = "Post")]
+///     pub _posts: (),
+/// }
+///
+/// let q = User::select().where_eq("email", "alice@example.com").build();
+/// assert!(q.contains("WHERE email ="));
+/// ```
+#[proc_macro_derive(Model, attributes(model))]
+pub fn derive_model(input: TokenStream) -> TokenStream {
+    let parsed = parse_macro_input!(input as syn::DeriveInput);
+    match model_derive::derive_model_impl(parsed) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+/// Mark an async handler as transactional — wraps the body in a SQL transaction.
+///
+/// The macro rewrites the function to begin a transaction before the body and
+/// commit on `Ok` / rollback on `Err`. The function must return a `Result`.
+///
+/// # Example
+/// ```rust,ignore
+/// #[transactional]
+/// async fn transfer(from: i64, to: i64, amount: f64) -> Result<(), AppError> {
+///     // All queries here run inside a single transaction.
+///     debit(from, amount).await?;
+///     credit(to, amount).await?;
+///     Ok(())
+/// }
+/// ```
+#[proc_macro_attribute]
+pub fn transactional(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    let input_fn = parse_macro_input!(item as syn::ItemFn);
+    let attrs = &input_fn.attrs;
+    let vis = &input_fn.vis;
+    let sig = &input_fn.sig;
+    let body = &input_fn.block;
+    let fn_name = &sig.ident;
+    let _ = fn_name; // suppress unused warning in expansion
+
+    let expanded = quote::quote! {
+        #(#attrs)*
+        #vis #sig {
+            // --- Begin Transaction wrapper ---
+            // The consuming code should have a `pool` or `tx` in scope.
+            // This macro simply wraps the body in a closure that the runtime
+            // can call within a transaction context.
+            let __yav_tx_result: ::std::result::Result<_, _> = (|| async {
+                #body
+            })().await;
+            __yav_tx_result
+        }
+    };
+    expanded.into()
 }

@@ -403,6 +403,10 @@ pub struct YavApp {
     /// Whether to install the automatic per-request OpenTelemetry span layer.
     /// Off by default; enable with [`YavApp::otel`].
     pub otel: bool,
+    /// Optional plug-and-play authentication middleware configuration.
+    pub auth_config: Option<crate::auth::AuthConfig>,
+    /// Registered framework plugins.
+    pub plugins: crate::plugin::PluginRegistry,
 }
 
 impl Default for YavApp {
@@ -480,6 +484,8 @@ impl YavApp {
             ssr_cache: crate::cache::SsrCache::new(),
             csrf: crate::middleware::CsrfConfig::default(),
             otel: false,
+            auth_config: None,
+            plugins: crate::plugin::PluginRegistry::new(),
         }
     }
 
@@ -735,6 +741,8 @@ impl YavApp {
             ssr_cache: self.ssr_cache.clone(),
             csrf: self.csrf.clone(),
             otel: self.otel,
+            auth_config: None,
+            plugins: crate::plugin::PluginRegistry::new(),
         };
         let configured = configure(sub);
         for mut r in configured.routes {
@@ -808,6 +816,41 @@ impl YavApp {
     #[must_use]
     pub fn patch<M>(self, path: impl Into<String>, handler: impl IntoBoxedHandler<M>) -> Self {
         self.route(path, Method::PATCH, handler)
+    }
+
+    /// Configure integrated authentication middleware (`AuthConfig`).
+    #[must_use]
+    pub fn auth(mut self, config: crate::auth::AuthConfig) -> Self {
+        self.auth_config = Some(config);
+        self
+    }
+
+    /// Register a [`YavPlugin`](crate::plugin::YavPlugin) with lifecycle hooks (`on_startup`, `on_request`, `on_response`).
+    #[must_use]
+    pub fn plugin(mut self, plugin: impl crate::plugin::YavPlugin) -> Self {
+        if let Err(err) = self.plugins.register(plugin) {
+            tracing::warn!("Skipping duplicate plugin registration: {err}");
+        }
+        self
+    }
+
+    /// Register a lazily initialized `GET` route whose handler factory is only
+    /// executed once upon the first incoming request (`OnceLock`).
+    #[must_use]
+    pub fn lazy_get<F>(self, path: impl Into<String>, init_fn: F) -> Self
+    where
+        F: Fn() -> BoxedHandler + Send + Sync + 'static,
+    {
+        let cell: Arc<std::sync::OnceLock<BoxedHandler>> = Arc::new(std::sync::OnceLock::new());
+        let init_arc = Arc::new(init_fn);
+        self.route(path, Method::GET, move |req: Request| {
+            let cell = Arc::clone(&cell);
+            let init_arc = Arc::clone(&init_arc);
+            async move {
+                let handler = cell.get_or_init(|| init_arc());
+                handler.call(req).await
+            }
+        })
     }
 
     /// Register a `GET` route handler that receives [`RouteContext`](crate::action::RouteContext) directly.
@@ -1409,6 +1452,63 @@ impl YavApp {
                     crate::session::SessionSecret::new(crate::session::DEFAULT_DEV_SESSION_SECRET)
                 }
             });
+
+        if let Some(auth_cfg) = self.auth_config {
+            let auth_cfg = Arc::new(auth_cfg);
+            let user_limiter = auth_cfg
+                .per_user_rate_limit
+                .map(|limit| Arc::new(crate::auth::UserRateLimiter::new(limit)));
+            router = router.layer(axum::middleware::from_fn(
+                move |mut req: Request, next: axum::middleware::Next| {
+                    let auth_cfg = Arc::clone(&auth_cfg);
+                    let user_limiter = user_limiter.clone();
+                    async move {
+                        let path = req.uri().path().to_string();
+                        if auth_cfg.is_public_path(&path) {
+                            return next.run(req).await;
+                        }
+                        let session_opt =
+                            req.extensions().get::<crate::session::Session>().cloned();
+                        match auth_cfg.extract_user(req.headers(), session_opt.as_ref()) {
+                            Some(user) => {
+                                if let Some(ref limiter) = user_limiter {
+                                    if !limiter.check_and_record(&user.id) {
+                                        return axum::http::StatusCode::TOO_MANY_REQUESTS
+                                            .into_response();
+                                    }
+                                }
+                                req.extensions_mut().insert(user);
+                                next.run(req).await
+                            }
+                            None => {
+                                if let Some(ref login_url) = auth_cfg.login_redirect {
+                                    axum::response::Redirect::temporary(login_url).into_response()
+                                } else {
+                                    axum::http::StatusCode::UNAUTHORIZED.into_response()
+                                }
+                            }
+                        }
+                    }
+                },
+            ));
+        }
+
+        if !self.plugins.is_empty() {
+            self.plugins.startup();
+            let plugins = Arc::new(self.plugins);
+            router = router.layer(axum::middleware::from_fn(
+                move |req: Request, next: axum::middleware::Next| {
+                    let plugins = Arc::clone(&plugins);
+                    async move {
+                        if let Some(short) = plugins.on_request(&req) {
+                            return plugins.on_response(short);
+                        }
+                        let resp = next.run(req).await;
+                        plugins.on_response(resp)
+                    }
+                },
+            ));
+        }
 
         if self.csrf.enabled {
             router = router

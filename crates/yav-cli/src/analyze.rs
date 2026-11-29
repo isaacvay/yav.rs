@@ -3,9 +3,31 @@
 //! Inspects routes, components, CSS bundle size, static assets, binary footprint,
 //! caching, SEO, and PWA readiness, printing a comprehensive report.
 
+use clap::Args;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use yav_build::manifest::PackageYav;
+
+/// Command-line flags for `yav analyze`.
+#[derive(Args, Debug, Clone, Default)]
+pub struct AnalyzeArgs {
+    /// Inspect compiled target artifacts and per-crate bundle breakdown
+    #[arg(long)]
+    pub bundle: bool,
+
+    /// Display dependency tree summary, duplicate versions, and unvetted source warnings
+    #[arg(long)]
+    pub deps: bool,
+
+    /// Generate a CycloneDX 1.5 Software Bill of Materials (`sbom.cdx.json`) from `Cargo.lock`
+    #[arg(long)]
+    pub sbom: bool,
+
+    /// Destination path for `--sbom` output (default: `sbom.cdx.json`)
+    #[arg(short, long)]
+    pub output: Option<String>,
+}
 
 /// Formats a byte count into human-readable string (B, KB, MB).
 pub fn format_size(bytes: u64) -> String {
@@ -176,8 +198,14 @@ pub fn analyze_project(root: &Path) -> Result<AnalysisReport, Box<dyn std::error
     Ok(report)
 }
 
-/// Runs the `yav analyze` command.
+/// Runs the `yav analyze` command with default options.
+#[allow(dead_code)]
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    run_with_args(&AnalyzeArgs::default())
+}
+
+/// Runs the `yav analyze` command with parsed [`AnalyzeArgs`].
+pub fn run_with_args(args: &AnalyzeArgs) -> Result<(), Box<dyn std::error::Error>> {
     let root = PathBuf::from(".");
     let report = analyze_project(&root)?;
 
@@ -279,6 +307,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!();
+    if args.bundle {
+        print_bundle_breakdown(&root);
+    }
+    if args.deps {
+        print_deps_review(&root);
+    }
+    if args.sbom {
+        let out_path = args.output.as_deref().unwrap_or("sbom.cdx.json");
+        generate_sbom(&root, Path::new(out_path))?;
+    }
+
     println!(
         "✨ \x1b[32mAudit complete! Your Yav application is running with native SSR speed.\x1b[0m"
     );
@@ -287,10 +326,224 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// A parsed dependency package from `Cargo.lock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockedPackage {
+    pub name: String,
+    pub version: String,
+    pub source: Option<String>,
+    pub checksum: Option<String>,
+}
+
+/// Parse `Cargo.lock` into locked package entries.
+pub fn parse_cargo_lock(root: &Path) -> Vec<LockedPackage> {
+    let lock_path = root.join("Cargo.lock");
+    let Ok(raw) = fs::read_to_string(lock_path) else {
+        return Vec::new();
+    };
+    let Ok(val) = raw.parse::<toml::Value>() else {
+        return Vec::new();
+    };
+    let Some(pkgs) = val.get("package").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    pkgs.iter()
+        .filter_map(|p| {
+            let name = p.get("name")?.as_str()?.to_string();
+            let version = p.get("version")?.as_str()?.to_string();
+            let source = p
+                .get("source")
+                .and_then(|s| s.as_str())
+                .map(ToString::to_string);
+            let checksum = p
+                .get("checksum")
+                .and_then(|s| s.as_str())
+                .map(ToString::to_string);
+            Some(LockedPackage {
+                name,
+                version,
+                source,
+                checksum,
+            })
+        })
+        .collect()
+}
+
+/// Inspect `target/release/deps` or `target/debug/deps` to show largest compiled `.rlib`/`.rmeta` crates.
+fn print_bundle_breakdown(root: &Path) {
+    println!("  \x1b[1;34mCrate Bundle Footprint Breakdown\x1b[0m");
+    println!("────────────────────────────────────────────────────────────");
+    let deps_dir = if root.join("target/release/deps").is_dir() {
+        root.join("target/release/deps")
+    } else {
+        root.join("target/debug/deps")
+    };
+
+    let mut by_crate: BTreeMap<String, u64> = BTreeMap::new();
+    for (path, size) in scan_dir_files(&deps_dir) {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if matches!(ext, "rlib" | "dll" | "so" | "dylib") {
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            let crate_name = stem
+                .trim_start_matches("lib")
+                .split('-')
+                .next()
+                .unwrap_or(stem)
+                .to_string();
+            *by_crate.entry(crate_name).or_insert(0) += size;
+        }
+    }
+
+    if by_crate.is_empty() {
+        println!("  \x1b[90mNo compiled .rlib artifacts found in target/. Run `cargo build` first.\x1b[0m\n");
+        return;
+    }
+
+    let mut sorted: Vec<(String, u64)> = by_crate.into_iter().collect();
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let total: u64 = sorted.iter().map(|(_, s)| *s).sum();
+
+    for (name, size) in sorted.iter().take(15) {
+        let pct = if total > 0 {
+            (*size as f64 / total as f64) * 100.0
+        } else {
+            0.0
+        };
+        println!("  • {:<26} {:>10}  ({pct:>4.1}%)", name, format_size(*size));
+    }
+    println!(
+        "  Total archived crates: {} ({})\n",
+        sorted.len(),
+        format_size(total)
+    );
+}
+
+/// Inspect `Cargo.lock` for dependency count, duplicate crate versions, and unvetted git/path sources.
+fn print_deps_review(root: &Path) {
+    println!("  \x1b[1;34mDependency Tree & Security Review\x1b[0m");
+    println!("────────────────────────────────────────────────────────────");
+    let pkgs = parse_cargo_lock(root);
+    if pkgs.is_empty() {
+        println!("  \x1b[90mNo Cargo.lock found in current workspace.\x1b[0m\n");
+        return;
+    }
+
+    let mut versions_by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut non_registry = Vec::new();
+    for p in &pkgs {
+        versions_by_name
+            .entry(p.name.as_str())
+            .or_default()
+            .push(p.version.as_str());
+        if let Some(ref src) = p.source {
+            if !src.starts_with("registry+") {
+                non_registry.push((&p.name, &p.version, src.as_str()));
+            }
+        }
+    }
+
+    let duplicates: Vec<(&&str, &Vec<&str>)> = versions_by_name
+        .iter()
+        .filter(|(_, vs)| vs.len() > 1)
+        .collect();
+
+    println!("  ● Total locked packages:  {}", pkgs.len());
+    println!("  ● Duplicate versions:     {}", duplicates.len());
+    println!("  ● Non-registry sources:   {}", non_registry.len());
+
+    for (name, vs) in duplicates.iter().take(10) {
+        println!("    \x1b[33m!\x1b[0m {name}: {}", vs.join(", "));
+    }
+    for (name, ver, src) in &non_registry {
+        println!("    \x1b[33m⚠\x1b[0m {name} v{ver} from non-crates.io source: {src}");
+    }
+    println!();
+}
+
+/// Generate a CycloneDX 1.5 JSON SBOM file from `Cargo.lock`.
+pub fn generate_sbom(root: &Path, out_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let pkgs = parse_cargo_lock(root);
+    let components: Vec<serde_json::Value> = pkgs
+        .iter()
+        .map(|p| {
+            let mut obj = serde_json::json!({
+                "type": "library",
+                "name": p.name,
+                "version": p.version,
+                "purl": format!("pkg:cargo/{}@{}", p.name, p.version),
+            });
+            if let Some(ref hash) = p.checksum {
+                obj["hashes"] = serde_json::json!([
+                    { "alg": "SHA-256", "content": hash }
+                ]);
+            }
+            obj
+        })
+        .collect();
+
+    let sbom = serde_json::json!({
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "version": 1,
+        "metadata": {
+            "tools": [{ "name": "yav-cli", "version": env!("CARGO_PKG_VERSION") }]
+        },
+        "components": components,
+    });
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    fs::write(out_path, serde_json::to_string_pretty(&sbom)?)?;
+    println!(
+        "  \x1b[32m✔ Generated CycloneDX 1.5 SBOM:\x1b[0m {} ({} components)\n",
+        out_path.display(),
+        pkgs.len()
+    );
+    Ok(())
+}
+
 fn print_check(name: &str, passed: bool, hint: &str) {
     if passed {
         println!("  \x1b[32m✔\x1b[0m {:<32} \x1b[90m{}\x1b[0m", name, hint);
     } else {
         println!("  \x1b[33m○\x1b[0m {:<32} \x1b[33m{}\x1b[0m", name, hint);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_cargo_lock_and_sbom_generation() {
+        let tmp = std::env::temp_dir().join(format!("yav_test_sbom_{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(
+            tmp.join("Cargo.lock"),
+            r#"
+[[package]]
+name = "yav-core"
+version = "0.2.0"
+
+[[package]]
+name = "serde"
+version = "1.0.200"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "abcdef123456"
+"#,
+        )
+        .unwrap();
+
+        let pkgs = parse_cargo_lock(&tmp);
+        assert_eq!(pkgs.len(), 2);
+        let sbom_path = tmp.join("sbom.cdx.json");
+        generate_sbom(&tmp, &sbom_path).unwrap();
+        let sbom_raw = fs::read_to_string(&sbom_path).unwrap();
+        assert!(sbom_raw.contains("\"bomFormat\": \"CycloneDX\""));
+        assert!(sbom_raw.contains("pkg:cargo/serde@1.0.200"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

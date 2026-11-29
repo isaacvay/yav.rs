@@ -22,6 +22,7 @@ mod node;
 mod render;
 pub mod signals;
 pub mod state_machine;
+pub mod theme;
 pub mod wasm;
 
 #[cfg(feature = "i18n-advanced")]
@@ -39,6 +40,7 @@ pub use node::*;
 pub use render::*;
 pub use signals::*;
 pub use state_machine::*;
+pub use theme::*;
 pub use wasm::*;
 
 /// Convenience prelude for common imports
@@ -53,5 +55,6 @@ pub mod prelude {
     pub use crate::render::*;
     pub use crate::signals::*;
     pub use crate::state_machine::*;
+    pub use crate::theme::*;
     pub use crate::wasm::*;
 }

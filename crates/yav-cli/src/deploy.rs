@@ -1,6 +1,7 @@
 //! Cloud and server deployment scaffolding (`yav deploy`).
 //!
-//! Provides ready-to-run deployment templates for Fly.io, Shuttle.rs, Railway, and Systemd VPS.
+//! Provides ready-to-run deployment templates for Fly.io, Shuttle.rs, Railway,
+//! Systemd VPS, Render.com, Cloudflare Containers, Caddy, and Docker multi-stage.
 
 use clap::Subcommand;
 use std::fs;
@@ -43,6 +44,39 @@ pub enum DeployTarget {
         #[arg(short, long)]
         force: bool,
     },
+    /// Generate an optimized Docker multi-stage Dockerfile
+    Docker {
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Generate a docker-compose.yml for local development with services
+    Compose {
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Export serverless adapter config (AWS Lambda SAM template or Cloudflare Worker)
+    Serverless {
+        /// Target provider (`lambda` or `cloudflare`)
+        #[arg(short, long, default_value = "lambda")]
+        provider: String,
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Scaffold Tauri v2 desktop wrapper (`src-tauri/`)
+    Tauri {
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Scaffold embedded Mobile WebView + native capability bridge (`mobile/`)
+    Mobile {
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Scaffold a terminal UI (Ratatui) runner reusing yav-core components
+    Tui {
+        #[arg(short, long)]
+        force: bool,
+    },
 }
 
 pub fn run(target: &DeployTarget) -> Result<(), Box<dyn std::error::Error>> {
@@ -54,6 +88,12 @@ pub fn run(target: &DeployTarget) -> Result<(), Box<dyn std::error::Error>> {
         DeployTarget::Render { force } => scaffold_render(*force),
         DeployTarget::Cloudflare { force } => scaffold_cloudflare(*force),
         DeployTarget::Caddy { force } => scaffold_caddy(*force),
+        DeployTarget::Docker { force } => scaffold_docker(*force),
+        DeployTarget::Compose { force } => scaffold_compose(*force),
+        DeployTarget::Serverless { provider, force } => scaffold_serverless(provider, *force),
+        DeployTarget::Tauri { force } => scaffold_tauri(*force),
+        DeployTarget::Mobile { force } => scaffold_mobile(*force),
+        DeployTarget::Tui { force } => scaffold_tui(*force),
     }
 }
 
@@ -308,6 +348,287 @@ fn scaffold_caddy(force: bool) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Generate an optimized Docker multi-stage Dockerfile for Yav applications.
+pub fn generate_dockerfile(app_name: &str) -> String {
+    format!(
+        r#"# ─── Stage 1: Build ───────────────────────────────────────────────────
+FROM rust:1.88-slim-bookworm AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+
+# Cache dependencies — copy manifests first
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir src && echo 'fn main() {{}}' > src/main.rs
+RUN cargo build --release 2>/dev/null || true
+RUN rm -rf src
+
+# Copy real source and build
+COPY . .
+RUN touch src/main.rs && cargo build --release --locked
+
+# ─── Stage 2: Runtime ────────────────────────────────────────────────
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd --gid 1001 yav && \
+    useradd --uid 1001 --gid yav --shell /bin/false yav
+
+WORKDIR /app
+
+COPY --from=builder /build/target/release/{app_name} /app/{app_name}
+COPY --from=builder /build/public /app/public
+
+RUN chown -R yav:yav /app
+
+USER yav
+
+ENV YAV_ENV=production
+ENV PORT=3000
+ENV RUST_LOG=info
+
+EXPOSE 3000
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
+    CMD ["sh", "-c", "exec 3<>/dev/tcp/127.0.0.1/3000 && echo -e 'GET /healthz HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q '200'"]
+
+ENTRYPOINT ["/app/{app_name}"]
+"#
+    )
+}
+
+fn scaffold_docker(force: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let docker_path = Path::new("Dockerfile");
+    if docker_path.exists() && !force {
+        println!("\x1b[33m⚠️ Dockerfile already exists. Use --force to overwrite.\x1b[0m");
+        return Ok(());
+    }
+    let app_name = detect_app_name();
+    fs::write(docker_path, generate_dockerfile(&app_name))?;
+
+    // Also generate .dockerignore if missing
+    let ignore_path = Path::new(".dockerignore");
+    if !ignore_path.exists() || force {
+        fs::write(
+            ignore_path,
+            "target/\n.git/\n.env\nnode_modules/\n*.md\n!README.md\n.vscode/\n.idea/\n",
+        )?;
+        println!("\x1b[32m✔ Created .dockerignore\x1b[0m");
+    }
+
+    println!("\x1b[32m✔ Created Dockerfile (multi-stage, cached deps, non-root user)\x1b[0m");
+    println!("  Build:  docker build -t {app_name} .");
+    println!("  Run:    docker run -p 3000:3000 --env SESSION_SECRET=changeme {app_name}");
+    Ok(())
+}
+
+/// Generate a docker-compose.yml for local development with optional services.
+pub fn generate_compose_yml(app_name: &str) -> String {
+    format!(
+        r#"version: "3.9"
+
+services:
+  {app_name}:
+    build: .
+    ports:
+      - "3000:3000"
+    environment:
+      - YAV_ENV=production
+      - PORT=3000
+      - SESSION_SECRET=${{SESSION_SECRET:-changeme-in-production}}
+      - DATABASE_URL=sqlite:///app/data/app.db
+    volumes:
+      - app-data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "sh", "-c", "exec 3<>/dev/tcp/127.0.0.1/3000 && echo -e 'GET /healthz HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q '200'"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  app-data:
+"#
+    )
+}
+
+fn scaffold_compose(force: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let compose_path = Path::new("docker-compose.yml");
+    if compose_path.exists() && !force {
+        println!("\x1b[33m⚠️ docker-compose.yml already exists. Use --force to overwrite.\x1b[0m");
+        return Ok(());
+    }
+    let app_name = detect_app_name();
+    fs::write(compose_path, generate_compose_yml(&app_name))?;
+    println!("\x1b[32m✔ Created docker-compose.yml\x1b[0m");
+    println!("  Run: docker compose up --build");
+    Ok(())
+}
+
+fn generate_sam_template(app_name: &str) -> String {
+    format!(
+        r#"AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Yav.rs Serverless Deployment for {app_name}
+
+Resources:
+  YavFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: {app_name}
+      CodeUri: target/lambda/{app_name}/
+      Handler: bootstrap
+      Runtime: provided.al2023
+      Architectures: [arm64]
+      MemorySize: 256
+      Timeout: 15
+      Events:
+        HttpApiEvent:
+          Type: HttpApi
+"#
+    )
+}
+
+fn scaffold_serverless(provider: &str, force: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let app_name = detect_app_name();
+    if provider.eq_ignore_ascii_case("cloudflare") || provider.eq_ignore_ascii_case("cf") {
+        return scaffold_cloudflare(force);
+    }
+    let sam_path = Path::new("template.yaml");
+    if sam_path.exists() && !force {
+        println!("\x1b[33m⚠️ template.yaml already exists. Use --force to overwrite.\x1b[0m");
+        return Ok(());
+    }
+    fs::write(sam_path, generate_sam_template(&app_name))?;
+    println!("\x1b[32m✔ Created AWS Lambda SAM template.yaml\x1b[0m");
+    println!("  Build: `cargo lambda build --release --arm64` && `sam deploy`");
+    Ok(())
+}
+
+fn generate_tauri_conf(app_name: &str) -> String {
+    format!(
+        r#"{{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "{app_name}",
+  "version": "0.1.0",
+  "identifier": "rs.yav.{ident}",
+  "build": {{
+    "devUrl": "http://127.0.0.1:3000",
+    "frontendDist": "../dist"
+  }},
+  "app": {{
+    "windows": [
+      {{
+        "title": "{app_name}",
+        "width": 1200,
+        "height": 800
+      }}
+    ]
+  }}
+}}
+"#,
+        ident = app_name.replace('-', "_")
+    )
+}
+
+fn scaffold_tauri(force: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let app_name = detect_app_name();
+    let tauri_dir = Path::new("src-tauri");
+    let conf_path = tauri_dir.join("tauri.conf.json");
+    if conf_path.exists() && !force {
+        println!(
+            "\x1b[33m⚠️ src-tauri/tauri.conf.json already exists. Use --force to overwrite.\x1b[0m"
+        );
+        return Ok(());
+    }
+    fs::create_dir_all(tauri_dir.join("src"))?;
+    fs::write(&conf_path, generate_tauri_conf(&app_name))?;
+    fs::write(
+        tauri_dir.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"{app_name}-desktop\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ntauri = \"2\"\n"
+        ),
+    )?;
+    fs::write(
+        tauri_dir.join("src").join("main.rs"),
+        "fn main() {\n    tauri::Builder::default()\n        .run(tauri::generate_context!())\n        .expect(\"error while running tauri application\");\n}\n",
+    )?;
+    println!("\x1b[32m✔ Scaffolded Tauri v2 desktop wrapper in src-tauri/\x1b[0m");
+    Ok(())
+}
+
+fn scaffold_mobile(force: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let app_name = detect_app_name();
+    let mobile_dir = Path::new("mobile");
+    let bridge_path = mobile_dir.join("yav-native-bridge.js");
+    if bridge_path.exists() && !force {
+        println!("\x1b[33m⚠️ mobile/yav-native-bridge.js already exists. Use --force to overwrite.\x1b[0m");
+        return Ok(());
+    }
+    fs::create_dir_all(mobile_dir)?;
+    fs::write(
+        mobile_dir.join("mobile.config.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "appName": app_name,
+            "appId": format!("rs.yav.{}", app_name.replace('-', "_")),
+            "webDir": "../dist",
+            "capabilities": ["camera", "geolocation", "pushNotifications"]
+        }))?,
+    )?;
+    fs::write(
+        &bridge_path,
+        r#"// Yav Mobile WebView Native Capability Bridge
+window.YavNative = {
+    getPosition: () => new Promise((res, rej) =>
+        navigator.geolocation ? navigator.geolocation.getCurrentPosition(res, rej) : rej("No GPS")),
+    capturePhoto: () => navigator.mediaDevices?.getUserMedia({ video: true }),
+    requestPushPermission: () => Notification?.requestPermission()
+};
+"#,
+    )?;
+    println!("\x1b[32m✔ Scaffolded Mobile WebView bridge in mobile/\x1b[0m");
+    Ok(())
+}
+
+fn scaffold_tui(force: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let tui_path = Path::new("src").join("bin").join("tui.rs");
+    if tui_path.exists() && !force {
+        println!("\x1b[33m⚠️ src/bin/tui.rs already exists. Use --force to overwrite.\x1b[0m");
+        return Ok(());
+    }
+    if let Some(parent) = tui_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(
+        &tui_path,
+        r#"//! Terminal UI (Ratatui-compatible) entrypoint reusing yav-core nodes.
+use yav::prelude::*;
+
+fn main() {
+    let view = rsx! {
+        <section>
+            <h1>"Yav Terminal Mode"</h1>
+            <ul>
+                <li>"Server Health: OK"</li>
+                <li>"Adapter: yav_core::render_to_tui_lines"</li>
+            </ul>
+        </section>
+    };
+    for line in render_to_tui_lines(&view) {
+        let prefix = "  ".repeat(line.indent);
+        println!("{prefix}[{:?}] {}", line.emphasis, line.text);
+    }
+}
+"#,
+    )?;
+    println!("\x1b[32m✔ Scaffolded TUI runner at src/bin/tui.rs\x1b[0m");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,5 +646,17 @@ mod tests {
         let caddy = generate_caddyfile("my-saas");
         assert!(caddy.contains("reverse_proxy 127.0.0.1:3000"));
         assert!(caddy.contains("encode zstd gzip"));
+
+        let dockerfile = generate_dockerfile("my-saas");
+        assert!(dockerfile.contains("FROM rust:1.88-slim-bookworm AS builder"));
+        assert!(dockerfile.contains("FROM debian:bookworm-slim AS runtime"));
+        assert!(dockerfile.contains("/app/my-saas"));
+        assert!(dockerfile.contains("HEALTHCHECK"));
+        assert!(dockerfile.contains("USER yav"));
+
+        let compose = generate_compose_yml("my-saas");
+        assert!(compose.contains("my-saas:"));
+        assert!(compose.contains("3000:3000"));
+        assert!(compose.contains("SESSION_SECRET"));
     }
 }

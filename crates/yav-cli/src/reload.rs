@@ -169,6 +169,12 @@ pub const CLIENT_RELOAD_SCRIPT: &str = r#"(function() {
     var scrollX = window.scrollX;
     var scrollY = window.scrollY;
     var activeId = document.activeElement ? document.activeElement.id : null;
+    var selStart = document.activeElement && document.activeElement.selectionStart;
+    var selEnd = document.activeElement && document.activeElement.selectionEnd;
+
+    // Smooth transition indicator
+    document.documentElement.style.transition = 'opacity 0.08s ease';
+    document.documentElement.style.opacity = '0.97';
 
     fetch(window.location.href, { cache: 'no-cache' })
       .then(function(res) {
@@ -178,19 +184,43 @@ pub const CLIENT_RELOAD_SCRIPT: &str = r#"(function() {
       .then(function(html) {
         var parser = new DOMParser();
         var doc = parser.parseFromString(html, "text/html");
+        // Sync <title>
         if (doc.title && document.title !== doc.title) {
           document.title = doc.title;
+        }
+        // Sync <meta> tags in <head>
+        var oldMetas = document.head.querySelectorAll('meta[name], meta[property]');
+        var newMetas = doc.head.querySelectorAll('meta[name], meta[property]');
+        var newMetaMap = {};
+        for (var mi = 0; mi < newMetas.length; mi++) {
+          var key = newMetas[mi].getAttribute('name') || newMetas[mi].getAttribute('property');
+          if (key) newMetaMap[key] = newMetas[mi].getAttribute('content');
+        }
+        for (var mj = 0; mj < oldMetas.length; mj++) {
+          var mkey = oldMetas[mj].getAttribute('name') || oldMetas[mj].getAttribute('property');
+          if (mkey && newMetaMap[mkey] !== undefined) {
+            if (oldMetas[mj].getAttribute('content') !== newMetaMap[mkey]) {
+              oldMetas[mj].setAttribute('content', newMetaMap[mkey]);
+            }
+          }
         }
         morphElement(document.body, doc.body);
         window.scrollTo(scrollX, scrollY);
         if (activeId) {
           var restored = document.getElementById(activeId);
-          if (restored) restored.focus();
+          if (restored) {
+            restored.focus();
+            if (selStart !== null && restored.setSelectionRange) {
+              try { restored.setSelectionRange(selStart, selEnd); } catch(e) {}
+            }
+          }
         }
         removeOverlay();
+        document.documentElement.style.opacity = '1';
         console.log("[yav] DOM morphed successfully without page reload.");
       })
       .catch(function(err) {
+        document.documentElement.style.opacity = '1';
         console.warn("[yav] Fast morph fallback to full reload:", err);
         window.location.reload();
       });

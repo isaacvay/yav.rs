@@ -22,6 +22,7 @@ yav-core.workspace = true
 yav-server.workspace = true
 yav-build.workspace = true
 yav-router.workspace = true
+yav-ui.workspace = true
 # The `yav icon` command needs a populated catalog even when the CLI is built
 # on its own (the workspace dependency sets `default-features = false`).
 yav-icons = { workspace = true, features = ["classic", "minimal", "system"] }

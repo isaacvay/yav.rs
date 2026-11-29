@@ -54,6 +54,10 @@ pub struct UpdateArgs {
     /// Force reinstallation or update even if already on the latest version
     #[arg(short, long)]
     pub force: bool,
+
+    /// Display release changelog and breaking changes before updating
+    #[arg(long)]
+    pub changelog: bool,
 }
 
 /// Parse a `MAJOR.MINOR.PATCH` semantic version string, ignoring leading `v` and pre-release suffixes.
@@ -409,6 +413,62 @@ async fn install_cli_update(from_git: bool) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
+/// Extract the top release section(s) from a `CHANGELOG.md` markdown string.
+pub fn extract_recent_changelog_section(markdown: &str, max_sections: usize) -> String {
+    let mut out = Vec::new();
+    let mut sections = 0usize;
+    for line in markdown.lines() {
+        if line.starts_with("## ") {
+            sections += 1;
+            if sections > max_sections {
+                break;
+            }
+        }
+        if sections >= 1 {
+            out.push(line);
+        }
+    }
+    out.join("\n")
+}
+
+async fn display_changelog_highlights() {
+    let local_changelog = Path::new("CHANGELOG.md");
+    let content = if local_changelog.is_file() {
+        fs::read_to_string(local_changelog).ok()
+    } else {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(6))
+            .build()
+            .ok();
+        match client {
+            Some(c) => match c
+                .get("https://raw.githubusercontent.com/isaacvay/yav.rs/main/CHANGELOG.md")
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => r.text().await.ok(),
+                _ => None,
+            },
+            None => None,
+        }
+    };
+
+    if let Some(md) = content {
+        let recent = extract_recent_changelog_section(&md, 2);
+        if !recent.is_empty() {
+            println!("\x1b[1;33m── Recent Changelog & Breaking Changes ─────────────\x1b[0m");
+            for line in recent.lines().take(35) {
+                if line.to_ascii_uppercase().contains("BREAKING") {
+                    println!("  \x1b[1;31m⚠ {line}\x1b[0m");
+                } else {
+                    println!("  {line}");
+                }
+            }
+            println!("\x1b[1;33m────────────────────────────────────────────────────\x1b[0m\n");
+        }
+    }
+}
+
 /// Executes the `yav update` command.
 pub async fn run(args: &UpdateArgs) -> Result<(), Box<dyn std::error::Error>> {
     println!("\x1b[1;36m╔═══════════════════════════════════════════════════╗\x1b[0m");
@@ -418,6 +478,10 @@ pub async fn run(args: &UpdateArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut errors: Vec<String> = Vec::new();
     let update_cli = !args.project;
     let update_project = !args.self_only && (args.project || is_yav_project_dir());
+
+    if args.changelog {
+        display_changelog_highlights().await;
+    }
 
     // 1. CLI self-update
     if update_cli {

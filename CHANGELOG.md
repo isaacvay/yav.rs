@@ -5,6 +5,50 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-11-29
+
+### Added
+
+- **HMR & Dev Engine**:
+  - Smart incremental re-compilation with per-crate change detection (`detect_crate_from_path()`, targeting `cargo check -p`).
+  - Enhanced Hot Module Replacement: cursor & selection save/restore, `<meta>` tag live synchronization, and smooth DOM morph opacity transitions.
+- **Typed Server Actions & Model Macros**:
+  - `#[server]` macro now automatically emits client-side JS fetch wrappers (`{fn_name}_fetch_js()`) for transparent type-safe server function calls.
+  - `#[derive(Model)]` macro for declarative ORM models supporting `#[table]`, `#[primary_key]`, `#[has_many]`, `#[belongs_to]`, and `#[many_to_many]` relations with generated `{Struct}QueryBuilder`.
+  - `#[transactional]` macro attribute for declarative database transaction management.
+- **Auth & Enterprise Security**:
+  - Unified authentication layer with `AuthConfig`, `AuthStrategy` (Session, JWT, Bearer), per-user rate limiting (`UserRateLimiter`), and fluent `AuthUser` builder.
+  - Full OpenID Connect (OIDC) discovery and token verification (`validate_oidc_id_token` with `ES256`/`HS256`).
+  - Cryptographic PAdES PDF digital signatures (`PadesSigner`, `PadesSignature` with ECDSA P-256 over `/ByteRange` tables conforming to ISO 32000).
+- **Deployment & Multiplatform**:
+  - `yav deploy` multi-target generators: Multi-stage production Dockerfiles, Docker Compose stacks, and AWS Lambda SAM serverless templates.
+  - Multiplatform scaffolding for Tauri v2 desktop apps (`src-tauri/`), Mobile WebView bridges (`mobile/`), and Terminal UI runner (`src/bin/tui.rs`).
+- **Real-Time, GraphQL & Resumable Uploads**:
+  - Named topic WebSocket pub/sub broadcasting via `WsChannels`.
+  - GraphQL engine enhancements: `GraphQlSubscriptions` for real-time data feeds, `DataLoader<K, V>` with `PendingBatch` for N+1 query elimination, and SDL schema parsing (`parse_sdl`, `schema_from_sdl`).
+  - Resumable disk-spooled chunked uploads with `LocalStorageBackend`, `ImageTransformPipeline`, progress callbacks, and client-side upload script.
+  - Modular plugin architecture with `YavPlugin` trait and `PluginRegistry` lifecycle integration in `YavApp`.
+- **Frontend, Theming & i18n**:
+  - Lazy hydration for WASM islands (`lazy()`), IntersectionObserver trigger directives, and inter-island event bus.
+  - Design tokens and theme system: CSS custom properties emission, dark mode overrides, `ScopedStyle`, `ComponentVariants`, and `THEME_TOGGLE_SCRIPT`.
+  - Complete internationalization suite: URL locale prefixing (`i18n_path()`, `extract_locale_from_path()`), RTL/LTR layout direction detection, ICU plural formatting, and source key extraction.
+  - SSE streaming reader via `yav:ai-stream`, pre-rendering (`pre_render_node()`), and terminal UI rendering (`render_to_tui_lines()`, `render_to_tui_text()`).
+  - Built-in Browser DevTools bridge via `__YAV_DEVTOOLS__`.
+  - AI & RAG enhancements: `SemanticChunker`, `LocalHashEmbedder`, reciprocal rank fusion reranking (`rerank_hybrid`), and `CitedAnswer`.
+- **CLI & Ecosystem Tooling**:
+  - `yav generate admin`: Generates complete CRUD administration panel from scanned models.
+  - `yav generate page --prompt <PROMPT> --route <ROUTE>`: AI-assisted page scaffolding.
+  - `yav build`: New flags `--edge` (Wasm targets), `--size-opt` (binary size reduction), and `--tree-shake-icons` (prunes unused SVG icons at build time).
+  - `yav analyze`: New `--bundle` size inspection, `--deps` visualization, and `--sbom` CycloneDX 1.5 JSON generation.
+  - `yav doctor --fix`: Automated diagnosis with auto-fixing and `cargo audit` security scan integration.
+  - `yav update --changelog`: Version upgrade changelog diff viewer.
+  - `yav test`: Integrated testing flags `--e2e`, `--visual`, `--coverage`, and `--snapshot`.
+  - `yav bench`: Automated SSR rendering and routing performance benchmarking suite.
+  - `yav docs --serve`: Interactive component documentation server and live code playground.
+  - `yav workspace`: First-class Cargo monorepo workspace orchestration (`init`, `list`, `build`, `check`).
+  - `yav migrate`: Migration analyzer for Next.js, Leptos, and Actix-web projects.
+  - CI Workflow: Added benchmark tracking and CycloneDX SBOM artifact publishing.
+
 ## [0.1.8] - 2026-11-28
 
 ### Fixed

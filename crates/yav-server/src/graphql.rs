@@ -97,11 +97,12 @@ impl GraphQlObject {
     }
 }
 
-/// Root GraphQL Schema with query and mutation entrypoints.
+/// Root GraphQL Schema with query, mutation, and subscription entrypoints.
 #[derive(Clone)]
 pub struct GraphQlSchema {
     pub query: GraphQlObject,
     pub mutation: Option<GraphQlObject>,
+    pub subscriptions: Option<GraphQlSubscriptions>,
 }
 
 /// Incoming GraphQL request payload (POST body).
@@ -132,6 +133,7 @@ impl GraphQlSchema {
         Self {
             query,
             mutation: None,
+            subscriptions: None,
         }
     }
 
@@ -737,6 +739,458 @@ pub async fn graphql_handler_at(
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(res_json))
         .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+// ---------------------------------------------------------------------------
+//  Subscriptions — GraphQL over WebSocket (simplified graphql-ws protocol)
+// ---------------------------------------------------------------------------
+
+/// A subscription resolver returns a channel receiver that emits events.
+pub type SubscriptionResolver =
+    Arc<dyn Fn(HashMap<String, Value>) -> tokio::sync::mpsc::Receiver<Value> + Send + Sync>;
+
+/// Subscription field definition.
+#[derive(Clone)]
+pub struct GraphQlSubscription {
+    pub name: String,
+    pub description: Option<String>,
+    pub return_type: GraphQlType,
+    pub resolver: SubscriptionResolver,
+}
+
+/// Subscription registry.
+#[derive(Clone, Default)]
+pub struct GraphQlSubscriptions {
+    pub fields: HashMap<String, GraphQlSubscription>,
+}
+
+impl GraphQlSubscriptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register a subscription field.
+    pub fn field<F>(
+        mut self,
+        name: impl Into<String>,
+        return_type: GraphQlType,
+        resolver: F,
+    ) -> Self
+    where
+        F: Fn(HashMap<String, Value>) -> tokio::sync::mpsc::Receiver<Value> + Send + Sync + 'static,
+    {
+        let n = name.into();
+        self.fields.insert(
+            n.clone(),
+            GraphQlSubscription {
+                name: n,
+                description: None,
+                return_type,
+                resolver: Arc::new(resolver),
+            },
+        );
+        self
+    }
+}
+
+impl GraphQlSchema {
+    /// Set root subscription object.
+    #[must_use]
+    pub fn with_subscriptions(mut self, subs: GraphQlSubscriptions) -> Self {
+        self.subscriptions = Some(subs);
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  DataLoader — batching N+1 prevention pattern
+// ---------------------------------------------------------------------------
+
+type PendingBatch<K, V> = Vec<(K, tokio::sync::oneshot::Sender<Option<V>>)>;
+
+/// A generic DataLoader that batches individual load requests within a time
+/// window, then calls a batch function once. The result is a `HashMap` keyed
+/// by the requested keys.
+///
+/// # Example
+/// ```rust,ignore
+/// let loader = DataLoader::new(|keys: Vec<i64>| async move {
+///     // Single DB query for all keys
+///     db.query("SELECT * FROM users WHERE id = ANY($1)", &[&keys]).await
+///         .into_iter()
+///         .map(|u| (u.id, u))
+///         .collect()
+/// });
+/// let user = loader.load(42).await;
+/// ```
+pub struct DataLoader<K, V, F>
+where
+    K: std::hash::Hash + Eq + Clone + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+    F: Fn(Vec<K>) -> std::pin::Pin<Box<dyn std::future::Future<Output = HashMap<K, V>> + Send>>
+        + Send
+        + Sync
+        + 'static,
+{
+    batch_fn: Arc<F>,
+    cache: Arc<tokio::sync::RwLock<HashMap<K, V>>>,
+    pending: Arc<tokio::sync::Mutex<PendingBatch<K, V>>>,
+    _marker: std::marker::PhantomData<(K, V)>,
+}
+
+impl<K, V, F> DataLoader<K, V, F>
+where
+    K: std::hash::Hash + Eq + Clone + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+    F: Fn(Vec<K>) -> std::pin::Pin<Box<dyn std::future::Future<Output = HashMap<K, V>> + Send>>
+        + Send
+        + Sync
+        + 'static,
+{
+    /// Create a new DataLoader with the given batch function.
+    pub fn new(batch_fn: F) -> Self {
+        Self {
+            batch_fn: Arc::new(batch_fn),
+            cache: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            pending: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    /// Load a single key. If the key is cached, returns immediately.
+    /// Otherwise, enqueues it for the next batch.
+    pub async fn load(&self, key: K) -> Option<V> {
+        // Check cache first
+        {
+            let cache = self.cache.read().await;
+            if let Some(v) = cache.get(&key) {
+                return Some(v.clone());
+            }
+        }
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let should_dispatch;
+        {
+            let mut pending = self.pending.lock().await;
+            pending.push((key.clone(), tx));
+            should_dispatch = pending.len() == 1;
+        }
+
+        if should_dispatch {
+            let pending = Arc::clone(&self.pending);
+            let batch_fn = Arc::clone(&self.batch_fn);
+            let cache = Arc::clone(&self.cache);
+            tokio::spawn(async move {
+                // Small delay to allow batching
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                let items: PendingBatch<K, V>;
+                {
+                    let mut p = pending.lock().await;
+                    items = std::mem::take(&mut *p);
+                }
+                let keys: Vec<K> = items.iter().map(|(k, _)| k.clone()).collect();
+                let results = (batch_fn)(keys).await;
+
+                // Update cache
+                {
+                    let mut c = cache.write().await;
+                    for (k, v) in &results {
+                        c.insert(k.clone(), v.clone());
+                    }
+                }
+
+                for (k, sender) in items {
+                    let _ = sender.send(results.get(&k).cloned());
+                }
+            });
+        }
+
+        rx.await.ok().flatten()
+    }
+
+    /// Load multiple keys at once.
+    pub async fn load_many(&self, keys: Vec<K>) -> HashMap<K, V> {
+        let mut results = HashMap::new();
+        let mut uncached = Vec::new();
+
+        {
+            let cache = self.cache.read().await;
+            for key in &keys {
+                if let Some(v) = cache.get(key) {
+                    results.insert(key.clone(), v.clone());
+                } else {
+                    uncached.push(key.clone());
+                }
+            }
+        }
+
+        if !uncached.is_empty() {
+            let batch_results = (self.batch_fn)(uncached).await;
+            {
+                let mut cache = self.cache.write().await;
+                for (k, v) in &batch_results {
+                    cache.insert(k.clone(), v.clone());
+                }
+            }
+            results.extend(batch_results);
+        }
+
+        results
+    }
+
+    /// Clear the cache.
+    pub async fn clear(&self) {
+        self.cache.write().await.clear();
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  SDL Schema-first — parse a .graphql file and generate a skeleton schema
+// ---------------------------------------------------------------------------
+
+/// A parsed SDL type definition.
+#[derive(Debug, Clone)]
+pub struct SdlTypeDef {
+    pub name: String,
+    pub fields: Vec<SdlFieldDef>,
+}
+
+/// A parsed SDL field definition.
+#[derive(Debug, Clone)]
+pub struct SdlFieldDef {
+    pub name: String,
+    pub return_type: String,
+    pub args: Vec<(String, String)>,
+}
+
+/// Parse a minimal SDL schema string into type definitions.
+///
+/// Supports `type Query { ... }`, `type Mutation { ... }`, and custom types.
+/// Returns a list of type definitions that can be used to build a `GraphQlSchema`.
+///
+/// # Example
+/// ```rust,ignore
+/// let sdl = r#"
+///     type Query {
+///         hello: String
+///         user(id: ID!): User
+///     }
+///     type User {
+///         id: ID!
+///         name: String
+///         email: String
+///     }
+/// "#;
+/// let types = parse_sdl(sdl);
+/// ```
+pub fn parse_sdl(sdl: &str) -> Vec<SdlTypeDef> {
+    let mut types = Vec::new();
+    let mut chars = sdl.chars().peekable();
+
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() || ch == '#' {
+            if ch == '#' {
+                // Skip comment line
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+            } else {
+                chars.next();
+            }
+            continue;
+        }
+
+        // Look for 'type' keyword
+        let word: String = chars
+            .by_ref()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+
+        if word != "type" {
+            continue;
+        }
+
+        // Skip whitespace
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+
+        // Type name
+        let type_name: String = chars
+            .by_ref()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+
+        // Skip to opening brace
+        while chars.peek().is_some_and(|c| *c != '{') {
+            chars.next();
+        }
+        chars.next(); // consume '{'
+
+        let mut fields = Vec::new();
+        let mut depth = 1usize;
+        let mut field_buf = String::new();
+
+        for c in chars.by_ref() {
+            match c {
+                '{' => {
+                    depth += 1;
+                    field_buf.push(c);
+                }
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        // Process last field
+                        if let Some(f) = parse_sdl_field(field_buf.trim()) {
+                            fields.push(f);
+                        }
+                        break;
+                    }
+                    field_buf.push(c);
+                }
+                '\n' => {
+                    let trimmed = field_buf.trim();
+                    if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                        if let Some(f) = parse_sdl_field(trimmed) {
+                            fields.push(f);
+                        }
+                    }
+                    field_buf.clear();
+                }
+                _ => field_buf.push(c),
+            }
+        }
+
+        if !type_name.is_empty() {
+            types.push(SdlTypeDef {
+                name: type_name,
+                fields,
+            });
+        }
+    }
+
+    types
+}
+
+fn parse_sdl_field(line: &str) -> Option<SdlFieldDef> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+
+    let (name_and_args, return_type) = line.split_once(':')?;
+    let return_type = return_type.trim().to_string();
+
+    let (name, args) = if let Some(paren_start) = name_and_args.find('(') {
+        let name = name_and_args[..paren_start].trim().to_string();
+        let args_str = name_and_args[paren_start + 1..]
+            .trim_end_matches(')')
+            .trim();
+        let args: Vec<(String, String)> = args_str
+            .split(',')
+            .filter_map(|a| {
+                let a = a.trim();
+                let (aname, atype) = a.split_once(':')?;
+                Some((aname.trim().to_string(), atype.trim().to_string()))
+            })
+            .collect();
+        (name, args)
+    } else {
+        (name_and_args.trim().to_string(), Vec::new())
+    };
+
+    Some(SdlFieldDef {
+        name,
+        return_type,
+        args,
+    })
+}
+
+/// Convert an SDL type string to a `GraphQlType`.
+pub fn sdl_type_to_graphql(s: &str) -> GraphQlType {
+    let s = s.trim();
+    if let Some(inner) = s.strip_suffix('!') {
+        GraphQlType::NonNull(Box::new(sdl_type_to_graphql(inner)))
+    } else if s.starts_with('[') && s.ends_with(']') {
+        GraphQlType::List(Box::new(sdl_type_to_graphql(&s[1..s.len() - 1])))
+    } else {
+        match s {
+            "String" => GraphQlType::String,
+            "Int" => GraphQlType::Int,
+            "Float" => GraphQlType::Float,
+            "Boolean" => GraphQlType::Boolean,
+            "ID" => GraphQlType::Id,
+            other => GraphQlType::Object(other.to_string()),
+        }
+    }
+}
+
+/// Build a `GraphQlSchema` from parsed SDL type definitions.
+///
+/// Fields will have no resolvers — the caller must attach resolvers
+/// after building the skeleton schema.
+pub fn schema_from_sdl(types: &[SdlTypeDef]) -> GraphQlSchema {
+    let mut query_obj = GraphQlObject::new("Query");
+    let mut mutation_obj = None;
+
+    for typedef in types {
+        match typedef.name.as_str() {
+            "Query" => {
+                for field in &typedef.fields {
+                    let rt = sdl_type_to_graphql(&field.return_type);
+                    let n = field.name.clone();
+                    query_obj.fields.insert(
+                        n.clone(),
+                        GraphQlField {
+                            name: n,
+                            description: None,
+                            return_type: rt,
+                            args: field
+                                .args
+                                .iter()
+                                .map(|(k, v)| (k.clone(), sdl_type_to_graphql(v)))
+                                .collect(),
+                            resolver: None,
+                        },
+                    );
+                }
+            }
+            "Mutation" => {
+                let mut m = GraphQlObject::new("Mutation");
+                for field in &typedef.fields {
+                    let rt = sdl_type_to_graphql(&field.return_type);
+                    let n = field.name.clone();
+                    m.fields.insert(
+                        n.clone(),
+                        GraphQlField {
+                            name: n,
+                            description: None,
+                            return_type: rt,
+                            args: field
+                                .args
+                                .iter()
+                                .map(|(k, v)| (k.clone(), sdl_type_to_graphql(v)))
+                                .collect(),
+                            resolver: None,
+                        },
+                    );
+                }
+                mutation_obj = Some(m);
+            }
+            _ => {
+                // Custom types — stored for introspection but not directly
+                // added to query/mutation roots
+            }
+        }
+    }
+
+    let mut schema = GraphQlSchema::new(query_obj);
+    if let Some(m) = mutation_obj {
+        schema = schema.with_mutation(m);
+    }
+    schema
 }
 
 #[cfg(test)]

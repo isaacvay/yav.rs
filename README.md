@@ -100,7 +100,7 @@ The [documentation](#documentation) describes each module's scope and maturity.
 
 One practical wrinkle: the `0.1.5` archive on crates.io declares
 `rust-version = 1.75`, enables all three icon families and does not expose the
-`full-icons` feature described below. Version `0.1.8` needs **Rust 1.88** and
+`full-icons` feature described below. Version `0.2.0` needs **Rust 1.88** and
 enables only the Classic family by default; use `full-icons` to restore the
 whole catalog.
 
@@ -456,8 +456,7 @@ Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at
 your option.
 
 Icon catalogs keep their own licenses: Lucide (ISC), MynaUI (MIT), Phosphor
-(MIT). The texts ship with the `yav-icons` crate; see
-[`assets/ATTRIBUTION.md`](assets/ATTRIBUTION.md).
+(MIT). The texts ship with the `yav-icons` crate.
 
 ## Author
 

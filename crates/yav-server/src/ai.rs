@@ -428,6 +428,271 @@ pub fn reciprocal_rank_fusion(
     merged
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 5. Semantic Chunking, Local Embeddings, Re-ranking & Citation Tracking
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A semantically bounded document chunk produced by [`SemanticChunker`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextChunk {
+    pub doc_id: String,
+    pub chunk_index: usize,
+    pub start_char: usize,
+    pub end_char: usize,
+    pub heading: Option<String>,
+    pub text: String,
+}
+
+/// Splits Markdown or plain documents along heading, paragraph, and sentence
+/// boundaries with configurable overlap.
+#[derive(Debug, Clone)]
+pub struct SemanticChunker {
+    pub max_chars: usize,
+    pub overlap_chars: usize,
+}
+
+impl Default for SemanticChunker {
+    fn default() -> Self {
+        Self {
+            max_chars: 800,
+            overlap_chars: 120,
+        }
+    }
+}
+
+impl SemanticChunker {
+    pub fn new(max_chars: usize, overlap_chars: usize) -> Self {
+        Self {
+            max_chars: max_chars.max(64),
+            overlap_chars: overlap_chars.min(max_chars / 2),
+        }
+    }
+
+    /// Split a document into overlapping semantic chunks, preserving the latest Markdown heading.
+    pub fn chunk(&self, doc_id: &str, content: &str) -> Vec<TextChunk> {
+        let mut chunks = Vec::new();
+        let mut current_heading: Option<String> = None;
+        let mut buf = String::new();
+        let mut chunk_start = 0usize;
+        let mut cursor = 0usize;
+
+        for line in content.split_inclusive('\n') {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') {
+                if !buf.trim().is_empty() {
+                    let idx = chunks.len();
+                    chunks.push(TextChunk {
+                        doc_id: doc_id.to_string(),
+                        chunk_index: idx,
+                        start_char: chunk_start,
+                        end_char: cursor,
+                        heading: current_heading.clone(),
+                        text: buf.trim().to_string(),
+                    });
+                    buf.clear();
+                    chunk_start = cursor;
+                }
+                current_heading = Some(trimmed.trim_start_matches('#').trim().to_string());
+            }
+
+            if buf.len() + line.len() > self.max_chars && !buf.trim().is_empty() {
+                let idx = chunks.len();
+                let text = buf.trim().to_string();
+                let overlap = if self.overlap_chars > 0 && text.len() > self.overlap_chars {
+                    let tail_idx = text
+                        .char_indices()
+                        .rev()
+                        .take(self.overlap_chars)
+                        .last()
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                    text[tail_idx..].to_string()
+                } else {
+                    String::new()
+                };
+                chunks.push(TextChunk {
+                    doc_id: doc_id.to_string(),
+                    chunk_index: idx,
+                    start_char: chunk_start,
+                    end_char: cursor,
+                    heading: current_heading.clone(),
+                    text,
+                });
+                buf = overlap;
+                if !buf.is_empty() && !buf.ends_with('\n') {
+                    buf.push('\n');
+                }
+                chunk_start = cursor.saturating_sub(buf.len());
+            }
+
+            buf.push_str(line);
+            cursor += line.len();
+        }
+
+        if !buf.trim().is_empty() {
+            let idx = chunks.len();
+            chunks.push(TextChunk {
+                doc_id: doc_id.to_string(),
+                chunk_index: idx,
+                start_char: chunk_start,
+                end_char: cursor,
+                heading: current_heading,
+                text: buf.trim().to_string(),
+            });
+        }
+
+        chunks
+    }
+}
+
+/// Trait for embedding text locally or via external models (e.g. `candle`/`ort` adapters).
+pub trait Embedder: Send + Sync {
+    fn dimensions(&self) -> usize;
+    fn embed(&self, text: &str) -> Vec<f32>;
+}
+
+/// Pure-Rust deterministic feature-hashing n-gram embedder (zero external API required).
+#[derive(Debug, Clone)]
+pub struct LocalHashEmbedder {
+    dim: usize,
+}
+
+impl Default for LocalHashEmbedder {
+    fn default() -> Self {
+        Self { dim: 128 }
+    }
+}
+
+impl LocalHashEmbedder {
+    pub fn new(dimensions: usize) -> Self {
+        Self {
+            dim: dimensions.max(16),
+        }
+    }
+
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+}
+
+impl Embedder for LocalHashEmbedder {
+    fn dimensions(&self) -> usize {
+        self.dim
+    }
+
+    fn embed(&self, text: &str) -> Vec<f32> {
+        let mut vec = vec![0.0_f32; self.dim];
+        let lower = text.to_ascii_lowercase();
+        for token in lower
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| t.len() >= 2)
+        {
+            let h = Self::fnv1a(token.as_bytes());
+            let idx = (h as usize) % self.dim;
+            let sign = if (h >> 63) == 0 { 1.0 } else { -1.0 };
+            vec[idx] += sign;
+            // Character trigrams for subword robustness
+            let bytes = token.as_bytes();
+            if bytes.len() >= 3 {
+                for w in bytes.windows(3) {
+                    let th = Self::fnv1a(w);
+                    let tidx = (th as usize) % self.dim;
+                    vec[tidx] += 0.5 * if (th >> 63) == 0 { 1.0 } else { -1.0 };
+                }
+            }
+        }
+        let norm: f32 = vec.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm > f32::EPSILON {
+            for x in &mut vec {
+                *x /= norm;
+            }
+        }
+        vec
+    }
+}
+
+/// Re-rank candidate chunks using keyword overlap + vector score (hybrid relevance boost).
+pub fn rerank_hybrid(
+    query: &str,
+    candidates: &[(TextChunk, f32)],
+    keyword_weight: f32,
+) -> Vec<(TextChunk, f32)> {
+    let q_terms: Vec<String> = query
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.len() >= 2)
+        .map(ToString::to_string)
+        .collect();
+
+    let mut scored: Vec<(TextChunk, f32)> = candidates
+        .iter()
+        .map(|(chunk, base_score)| {
+            let lower = chunk.text.to_ascii_lowercase();
+            let hits = if q_terms.is_empty() {
+                0.0
+            } else {
+                q_terms
+                    .iter()
+                    .filter(|t| lower.contains(t.as_str()))
+                    .count() as f32
+                    / q_terms.len() as f32
+            };
+            let combined = *base_score * (1.0 - keyword_weight.clamp(0.0, 1.0))
+                + hits * keyword_weight.clamp(0.0, 1.0);
+            (chunk.clone(), combined)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    scored
+}
+
+/// Citation pointing back to a retrieved [`TextChunk`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceCitation {
+    pub index: usize,
+    pub doc_id: String,
+    pub chunk_index: usize,
+    pub heading: Option<String>,
+    pub excerpt: String,
+}
+
+/// Grounded RAG response paired with verifiable [`SourceCitation`] entries.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CitedAnswer {
+    pub answer: String,
+    pub citations: Vec<SourceCitation>,
+}
+
+impl CitedAnswer {
+    /// Build a cited answer from retrieved chunks, formatting `[1]`, `[2]` references.
+    pub fn from_chunks(answer: impl Into<String>, chunks: &[TextChunk]) -> Self {
+        let citations = chunks
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let excerpt = c.text.chars().take(120).collect::<String>();
+                SourceCitation {
+                    index: i + 1,
+                    doc_id: c.doc_id.clone(),
+                    chunk_index: c.chunk_index,
+                    heading: c.heading.clone(),
+                    excerpt,
+                }
+            })
+            .collect();
+        Self {
+            answer: answer.into(),
+            citations,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,5 +759,32 @@ mod tests {
 
         let resp = stream_text_channel(rx);
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    }
+
+    #[test]
+    fn test_semantic_chunking_local_embedder_rerank_and_citations() {
+        let doc = "# Auth\nYav supports JWT and OIDC sessions.\n\n# Caching\nSSR cache stores rendered HTML shells.";
+        let chunker = SemanticChunker::new(80, 16);
+        let chunks = chunker.chunk("guide.md", doc);
+        assert!(chunks.len() >= 2);
+        assert_eq!(chunks[0].heading.as_deref(), Some("Auth"));
+
+        let embedder = LocalHashEmbedder::default();
+        let q_vec = embedder.embed("JWT OIDC sessions");
+        assert_eq!(q_vec.len(), 128);
+
+        let scored: Vec<(TextChunk, f32)> = chunks
+            .iter()
+            .map(|c| {
+                let cv = embedder.embed(&c.text);
+                (c.clone(), cosine_similarity(&q_vec, &cv))
+            })
+            .collect();
+        let reranked = rerank_hybrid("JWT OIDC", &scored, 0.4);
+        assert_eq!(reranked[0].0.heading.as_deref(), Some("Auth"));
+
+        let cited = CitedAnswer::from_chunks("Use JWT [1].", &[reranked[0].0.clone()]);
+        assert_eq!(cited.citations.len(), 1);
+        assert_eq!(cited.citations[0].doc_id, "guide.md");
     }
 }

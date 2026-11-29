@@ -635,6 +635,80 @@ impl EmbeddedStore {
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 4. Automatic Connection Pooling Configuration (SQLite & Postgres)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Database backend flavor inferred from a connection URI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DbBackend {
+    Sqlite,
+    Postgres,
+}
+
+/// Auto-tuned database connection pool parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolConfig {
+    pub backend: DbBackend,
+    pub min_connections: u32,
+    pub max_connections: u32,
+    pub acquire_timeout_ms: u64,
+    pub idle_timeout_secs: u64,
+    pub sqlite_wal: bool,
+}
+
+impl PoolConfig {
+    /// Automatically compute optimal pool settings from the database URL, host CPU count,
+    /// and optional `YAV_DB_MAX_CONNS` environment override.
+    pub fn auto_for(database_url: &str) -> Self {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(4);
+        let env_max = std::env::var("YAV_DB_MAX_CONNS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&v| v > 0);
+
+        let is_sqlite = database_url.starts_with("sqlite:")
+            || database_url.ends_with(".db")
+            || database_url.ends_with(".sqlite")
+            || database_url == ":memory:";
+
+        if is_sqlite {
+            Self {
+                backend: DbBackend::Sqlite,
+                min_connections: 1,
+                max_connections: env_max.unwrap_or_else(|| (cpus + 2).clamp(4, 8)),
+                acquire_timeout_ms: 5_000,
+                idle_timeout_secs: 300,
+                sqlite_wal: true,
+            }
+        } else {
+            Self {
+                backend: DbBackend::Postgres,
+                min_connections: 2,
+                max_connections: env_max.unwrap_or_else(|| (cpus * 2 + 2).clamp(6, 32)),
+                acquire_timeout_ms: 10_000,
+                idle_timeout_secs: 600,
+                sqlite_wal: false,
+            }
+        }
+    }
+
+    /// Return recommended initialization SQL statements (e.g., SQLite WAL & busy timeout).
+    pub fn init_pragmas(&self) -> &'static [&'static str] {
+        match self.backend {
+            DbBackend::Sqlite if self.sqlite_wal => &[
+                "PRAGMA journal_mode = WAL;",
+                "PRAGMA synchronous = NORMAL;",
+                "PRAGMA busy_timeout = 5000;",
+                "PRAGMA foreign_keys = ON;",
+            ],
+            _ => &[],
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

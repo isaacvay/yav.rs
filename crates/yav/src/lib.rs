@@ -31,7 +31,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! yav = "0.1.8"
+//! yav = "0.2.0"
 //! tokio = { version = "1", features = ["full"] }
 //! ```
 //!
@@ -443,7 +443,7 @@ pub use yav_macros as macros;
 // Direct macro re-exports for root-level ergonomics
 pub use yav_macros::{
     auto_routes, component, include_routes, include_rsx, include_yav, rsx, server, t, t_strict,
-    typed_routes, yav_component, ApiSchema, FromFormData,
+    transactional, typed_routes, yav_component, ApiSchema, FromFormData, Model,
 };
 
 /// Fine-grained reactive signals (`Signal<T>`, `Computed<T>`, `SignalScope`).
@@ -461,11 +461,17 @@ pub use yav_core::local_first;
 /// Zero-overhead WebAssembly client islands (`WasmIsland`).
 pub use yav_core::wasm;
 
+/// Design tokens, CSS-in-Rust scoped styles, and component variants.
+pub use yav_core::theme;
+
 /// File-based and programmatic routing system with path pattern matching.
 pub use yav_router as router;
 
 /// HTTP server engine, Axum SSR integration, sessions, cookies, forms, and middleware.
 pub use yav_server as server;
+
+/// Trait-based plugin architecture and lifecycle hooks (`YavPlugin`, `PluginRegistry`).
+pub use yav_server::plugin;
 
 /// Feature-gated integrations from the competitive roadmap. The module is
 /// always present but only contains submodules for enabled Cargo features.
@@ -735,19 +741,21 @@ pub mod prelude {
     // Core Virtual DOM, Escaping, Context, I18n, Signals, Statecharts, Saga & CRDT Collaboration
     pub use yav_core::{
         create_memo, create_signal, document_shell, document_shell_with_lang, escape_attribute,
-        escape_html, escape_url, extract_head_templates, provide_context, render_to_buf,
-        render_to_string, use_context, use_context_or_default, use_state, Attribute,
-        AttributeValue, Children, CollaboratorPresence, Component, Computed, ContextMap, CrdtClock,
-        Element, Head, HeadProps, I18n, IntoAttributeValue, IntoNode, IntoPropValue, Layout,
-        LexoRank, LwwMap, LwwRegister, Node, PageMeta, PresenceRoom, ReadSignal, SagaOutcome,
-        SagaWorkflow, Signal, SignalScope, StateMachine, WriteSignal, YAV_MICRO_ACTIONS_SCRIPT,
+        escape_html, escape_url, extract_head_templates, pre_render_node, provide_context,
+        render_to_buf, render_to_string, render_to_tui_lines, render_to_tui_text, use_context,
+        use_context_or_default, use_state, Attribute, AttributeValue, Children,
+        CollaboratorPresence, Component, ComponentVariants, Computed, ContextMap, CrdtClock,
+        DesignTokens, Element, Head, HeadProps, I18n, IntoAttributeValue, IntoNode, IntoPropValue,
+        Layout, LexoRank, LwwMap, LwwRegister, Node, PageMeta, PresenceRoom, ReadSignal,
+        SagaOutcome, SagaWorkflow, ScopedStyle, Signal, SignalScope, StateMachine, TuiEmphasis,
+        TuiLine, WriteSignal, THEME_TOGGLE_SCRIPT, YAV_MICRO_ACTIONS_SCRIPT,
         YAV_SIGNALS_RUNTIME_SCRIPT,
     };
 
-    // Procedural Macros (including #[derive(FromFormData)], #[derive(ApiSchema)], #[server])
+    // Procedural Macros (including #[derive(FromFormData)], #[derive(ApiSchema)], #[derive(Model)], #[transactional], #[server])
     pub use yav_macros::{
         auto_routes, component, include_routes, include_rsx, include_yav, rsx, server, t, t_strict,
-        typed_routes, yav_component, ApiSchema, FromFormData,
+        transactional, typed_routes, yav_component, ApiSchema, FromFormData, Model,
     };
 
     // Routing types and helpers
@@ -789,6 +797,7 @@ pub mod prelude {
         optimized_image_url,
         otel_tracing_middleware,
         parse_image_metadata,
+        parse_sdl,
         parse_tus_metadata,
         pdf_response,
         pow_client_script,
@@ -797,14 +806,17 @@ pub mod prelude {
         redirect,
         redirect_allowlisted,
         render_metrics_dashboard_html,
+        rerank_hybrid,
         safe_redirect,
         scalar_ui_handler,
+        schema_from_sdl,
         sse_channel,
         sse_response,
         stream_text_sse,
         stream_ui_fragment,
         streaming_html,
         swagger_ui_handler,
+        validate_oidc_id_token,
         verify_csrf_token,
         vitals_handler,
         vitals_summary_handler,
@@ -819,6 +831,8 @@ pub mod prelude {
         ApiEndpoint,
         AuditEvent,
         AuditTrail,
+        AuthConfig,
+        AuthStrategy,
         AuthUser,
         Barcode128,
         BreakerState,
@@ -834,6 +848,7 @@ pub mod prelude {
         ChunkedUploader,
         CircuitBreaker,
         CircuitBreakerConfig,
+        CitedAnswer,
         ComponentCache,
         ConcurrencyGuard,
         Conversation,
@@ -844,7 +859,9 @@ pub mod prelude {
         CsrfToken,
         CsvBuilder,
         Currency,
+        DataLoader,
         DatabaseAdapter,
+        DbBackend,
         DbReplicaPool,
         DistributedCache,
         DistributedLock,
@@ -854,6 +871,7 @@ pub mod prelude {
         EmailMessage,
         EmbeddedDatabaseAdapter,
         EmbeddedStore,
+        Embedder,
         EventStore,
         EventStoreError,
         FeatureFlag,
@@ -877,6 +895,7 @@ pub mod prelude {
         GraphQlRequest,
         GraphQlResponse,
         GraphQlSchema,
+        GraphQlSubscriptions,
         GraphQlType,
         HeaderMap,
         HealthStatus,
@@ -902,6 +921,7 @@ pub mod prelude {
         LiveQueryStreamParams,
         LlmAdapter,
         Loader,
+        LocalHashEmbedder,
         LocalLlmAdapter,
         LockCoordinator,
         MailAdapter,
@@ -924,12 +944,18 @@ pub mod prelude {
         ObjectMeta,
         ObjectStorage,
         OgImageParams,
+        OidcDiscovery,
+        OidcIdTokenClaims,
+        OidcJwkSet,
+        OidcValidation,
         OpenApiSpec,
         Order,
         OtelTracer,
         OutboxMessage,
         OutboxStats,
         OutboxStatus,
+        PadesSignature,
+        PadesSigner,
         PasskeyAuthOptions,
         PasskeyCredential,
         PasskeyManager,
@@ -940,9 +966,12 @@ pub mod prelude {
         PdfSigner,
         PdfTableRow,
         PdfWatermark,
+        PluginInfo,
+        PluginRegistry,
         PolicyEngine,
         PolicyResource,
         PolicySubject,
+        PoolConfig,
         PowChallenge,
         PowShield,
         PprPage,
@@ -967,6 +996,7 @@ pub mod prelude {
         SecurityAuditor,
         SecurityGrade,
         SecurityHeadersConfig,
+        SemanticChunker,
         ServerMetrics,
         ServiceAdapters,
         Session,
@@ -974,6 +1004,7 @@ pub mod prelude {
         SessionSecret,
         Sitemap,
         SitemapEntry,
+        SourceCitation,
         SpanRecord,
         SpatialIndex,
         SpatialMatch,
@@ -987,6 +1018,7 @@ pub mod prelude {
         TenantContext,
         TestClient,
         TestResponse,
+        TextChunk,
         ToolRegistry,
         Totp,
         TraceParent,
@@ -999,6 +1031,7 @@ pub mod prelude {
         UploadSession,
         UploadedFile,
         UsageMeter,
+        UserRateLimiter,
         VapidSigner,
         VatRule,
         VectorIndex,
@@ -1009,7 +1042,9 @@ pub mod prelude {
         WebVitalMetric,
         WebhookVerifier,
         WsBroadcast,
+        WsChannels,
         YavApp,
+        YavPlugin,
         TUS_RESUMABLE_VERSION,
         YAV_TURBO_STREAM_SCRIPT,
     };

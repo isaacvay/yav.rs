@@ -120,3 +120,30 @@ jobs:
 
       - name: Run security audit
         run: cargo audit
+
+  benchmark:
+    name: Benchmarks & SBOM
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run automated SSR & router benchmarks
+        run: cargo run -p yav-cli --locked -- bench --iterations 5000 --json > bench-results.json
+
+      - name: Generate CycloneDX SBOM
+        run: cargo run -p yav-cli --locked -- analyze --sbom --output sbom.cdx.json
+
+      - name: Upload benchmark & SBOM artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: yav-ci-metrics-and-sbom
+          path: |
+            bench-results.json
+            sbom.cdx.json

@@ -5129,7 +5129,7 @@ checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 
 [[package]]
 name = "yav"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "p256",
@@ -5147,7 +5147,7 @@ dependencies = [
 
 [[package]]
 name = "yav-build"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "insta",
@@ -5165,7 +5165,7 @@ dependencies = [
 
 [[package]]
 name = "yav-cli"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "assert_cmd",
  "cargo_metadata",
@@ -5188,11 +5188,12 @@ dependencies = [
  "yav-icons",
  "yav-router",
  "yav-server",
+ "yav-ui",
 ]
 
 [[package]]
 name = "yav-core"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "fluent-bundle",
  "insta",
@@ -5202,14 +5203,14 @@ dependencies = [
 
 [[package]]
 name = "yav-icons"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "yav-core",
 ]
 
 [[package]]
 name = "yav-macros"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5220,7 +5221,7 @@ dependencies = [
 
 [[package]]
 name = "yav-router"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "serde",
  "tracing",
@@ -5229,7 +5230,7 @@ dependencies = [
 
 [[package]]
 name = "yav-server"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -5273,7 +5274,7 @@ dependencies = [
 
 [[package]]
 name = "yav-ui"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "yav-core",

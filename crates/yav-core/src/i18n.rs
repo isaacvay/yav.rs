@@ -364,6 +364,215 @@ fn interpolate_single_pass(template: &str, params: &[(&str, &str)], escape_value
     out
 }
 
+// ---------------------------------------------------------------------------
+//  i18n Routing — locale-prefixed URL generation
+// ---------------------------------------------------------------------------
+
+/// Generates a locale-prefixed URL path.
+///
+/// # Examples
+/// ```rust,ignore
+/// assert_eq!(i18n_path("fr", "/about"), "/fr/about");
+/// assert_eq!(i18n_path("en", "/"), "/en/");
+/// ```
+pub fn i18n_path(locale: &str, path: &str) -> String {
+    format!("/{locale}{path}")
+}
+
+/// Extract the locale prefix from a request path.
+///
+/// Returns `(locale, remaining_path)` if the first segment matches a known locale.
+pub fn extract_locale_from_path<'a>(
+    path: &'a str,
+    supported: &[String],
+) -> (Option<&'a str>, &'a str) {
+    let trimmed = path.trim_start_matches('/');
+    if let Some(slash_pos) = trimmed.find('/') {
+        let candidate = &trimmed[..slash_pos];
+        if supported.iter().any(|s| s.eq_ignore_ascii_case(candidate)) {
+            return (Some(candidate), &trimmed[slash_pos..]);
+        }
+    } else if supported.iter().any(|s| s.eq_ignore_ascii_case(trimmed)) {
+        return (Some(trimmed), "/");
+    }
+    (None, path)
+}
+
+/// RTL (right-to-left) locale detection.
+///
+/// Returns `true` if the given locale code is for a right-to-left language.
+pub fn is_rtl_locale(locale: &str) -> bool {
+    let lang = locale
+        .split(['-', '_'])
+        .next()
+        .unwrap_or(locale)
+        .to_lowercase();
+    matches!(
+        lang.as_str(),
+        "ar" | "he" | "fa" | "ur" | "ps" | "sd" | "yi" | "ku" | "ckb" | "dv" | "syr"
+    )
+}
+
+/// Returns the `dir` attribute value for a locale (`"rtl"` or `"ltr"`).
+pub fn locale_dir(locale: &str) -> &'static str {
+    if is_rtl_locale(locale) {
+        "rtl"
+    } else {
+        "ltr"
+    }
+}
+
+/// Extract all translation keys used in source code.
+///
+/// Scans for `t!("key")` and `t_strict!("key")` patterns. This is a simple
+/// regex-free scanner — it finds string literals inside `t!()` calls.
+pub fn extract_keys_from_source(source: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    for pattern in &["t!(\"", "t_strict!(\""] {
+        let mut start = 0;
+        while let Some(pos) = source[start..].find(pattern) {
+            let key_start = start + pos + pattern.len();
+            if let Some(end) = source[key_start..].find('"') {
+                let key = &source[key_start..key_start + end];
+                if !key.is_empty() && !keys.contains(&key.to_string()) {
+                    keys.push(key.to_string());
+                }
+            }
+            start = key_start;
+        }
+    }
+    keys
+}
+
+impl I18n {
+    /// Generate locale-prefixed alternate URLs for SEO `<link rel="alternate">` tags.
+    pub fn alternate_links(&self, path: &str) -> Vec<(String, String)> {
+        self.supported_locales
+            .iter()
+            .map(|loc| (loc.clone(), i18n_path(loc, path)))
+            .collect()
+    }
+
+    /// Generate `<link rel="alternate" hreflang="...">` HTML tags.
+    pub fn alternate_link_tags(&self, path: &str, base_url: &str) -> String {
+        let mut html = String::new();
+        for (loc, loc_path) in self.alternate_links(path) {
+            html.push_str(&format!(
+                r#"<link rel="alternate" hreflang="{loc}" href="{base_url}{loc_path}" />"#
+            ));
+            html.push('\n');
+        }
+        // x-default
+        html.push_str(&format!(
+            r#"<link rel="alternate" hreflang="x-default" href="{base_url}{path}" />"#
+        ));
+        html
+    }
+
+    /// List all keys that exist in the default locale but are missing in the given locale.
+    pub fn missing_keys(&self, locale: &str) -> Vec<String> {
+        let default_keys = self
+            .dictionary
+            .get(&self.default_locale)
+            .map(|m| m.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+
+        let locale_map = self.dictionary.get(locale);
+
+        default_keys
+            .into_iter()
+            .filter(|k| locale_map.map(|m| !m.contains_key(k)).unwrap_or(true))
+            .collect()
+    }
+
+    /// Return the total number of translation keys across all locales.
+    pub fn total_keys(&self) -> usize {
+        self.dictionary.values().map(|m| m.len()).sum()
+    }
+
+    /// ICU-style plural selection with cardinal rules for common languages.
+    ///
+    /// Unlike `plural()`, this uses CLDR-based plural categories:
+    /// `zero`, `one`, `two`, `few`, `many`, `other`.
+    pub fn plural_icu(
+        &self,
+        locale: &str,
+        count: usize,
+        key_prefix: &str,
+        params: &[(&str, &str)],
+    ) -> String {
+        let category = icu_plural_category(locale, count);
+        let target_key = format!("{key_prefix}_{category}");
+
+        // Fallback chain: exact category → "other"
+        let mut all_params = params.to_vec();
+        let count_str = count.to_string();
+        all_params.push(("count", &count_str));
+
+        if self.has_key(locale, &target_key) {
+            self.translate(locale, &target_key, &all_params)
+        } else {
+            let fallback = format!("{key_prefix}_other");
+            self.translate(locale, &fallback, &all_params)
+        }
+    }
+}
+
+/// Determine the ICU/CLDR plural category for a count in a given locale.
+///
+/// Implements a subset of CLDR plural rules for the most common languages.
+fn icu_plural_category(locale: &str, count: usize) -> &'static str {
+    let lang = locale
+        .split(['-', '_'])
+        .next()
+        .unwrap_or(locale)
+        .to_lowercase();
+
+    match lang.as_str() {
+        // Languages with one/other (English, German, Dutch, etc.)
+        "en" | "de" | "nl" | "it" | "es" | "pt" | "sv" | "da" | "no" | "nb" | "nn" | "fi"
+        | "hu" | "tr" | "el" | "bg" | "ca" | "eu" | "gl" => match count {
+            1 => "one",
+            _ => "other",
+        },
+        // French: 0 and 1 are singular
+        "fr" => match count {
+            0 | 1 => "one",
+            _ => "other",
+        },
+        // Arabic: zero/one/two/few/many/other
+        "ar" => match count {
+            0 => "zero",
+            1 => "one",
+            2 => "two",
+            3..=10 => "few",
+            11..=99 => "many",
+            _ => "other",
+        },
+        // Polish, Russian, Ukrainian, etc.: one/few/many/other
+        "pl" | "ru" | "uk" | "hr" | "sr" | "bs" => {
+            let mod10 = count % 10;
+            let mod100 = count % 100;
+            if count == 1 {
+                "one"
+            } else if (2..=4).contains(&mod10) && !(12..=14).contains(&mod100) {
+                "few"
+            } else if mod10 == 0 || (5..=9).contains(&mod10) || (11..=14).contains(&mod100) {
+                "many"
+            } else {
+                "other"
+            }
+        }
+        // Japanese, Chinese, Korean, Thai, Vietnamese: no plural forms
+        "ja" | "zh" | "ko" | "th" | "vi" | "id" | "ms" => "other",
+        // Default: English-like
+        _ => match count {
+            1 => "one",
+            _ => "other",
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

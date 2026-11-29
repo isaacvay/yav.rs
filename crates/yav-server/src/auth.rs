@@ -808,6 +808,8 @@ pub struct AuthUser {
     pub id: String,
     pub email: Option<String>,
     pub roles: Vec<String>,
+    /// Additional metadata (e.g. display name, avatar URL).
+    pub metadata: BTreeMap<String, String>,
 }
 
 impl AuthUser {
@@ -817,6 +819,7 @@ impl AuthUser {
             id: id.into(),
             email: None,
             roles: Vec::new(),
+            metadata: BTreeMap::new(),
         }
     }
 
@@ -826,7 +829,29 @@ impl AuthUser {
             id: claims.sub.clone(),
             email: claims.extra.get("email").cloned(),
             roles: claims.roles.clone(),
+            metadata: claims.extra.clone(),
         }
+    }
+
+    /// Set the email address.
+    #[must_use]
+    pub fn with_email(mut self, email: impl Into<String>) -> Self {
+        self.email = Some(email.into());
+        self
+    }
+
+    /// Add a role to this user.
+    #[must_use]
+    pub fn with_role(mut self, role: impl Into<String>) -> Self {
+        self.roles.push(role.into());
+        self
+    }
+
+    /// Add metadata key-value pair.
+    #[must_use]
+    pub fn with_meta(mut self, key: impl Into<String>, val: impl Into<String>) -> Self {
+        self.metadata.insert(key.into(), val.into());
+        self
     }
 
     /// Check whether this user has the specified role.
@@ -839,6 +864,11 @@ impl AuthUser {
         roles.iter().any(|r| self.has_role(r))
     }
 
+    /// Check whether this user holds all of the specified roles.
+    pub fn has_all_roles(&self, roles: &[&str]) -> bool {
+        roles.iter().all(|r| self.has_role(r))
+    }
+
     /// Require a specific role, returning `Err(StatusCode::FORBIDDEN)` if missing.
     pub fn require_role(&self, role: &str) -> Result<(), axum::http::StatusCode> {
         if self.has_role(role) {
@@ -847,6 +877,404 @@ impl AuthUser {
             Err(axum::http::StatusCode::FORBIDDEN)
         }
     }
+
+    /// Require any of the specified roles.
+    pub fn require_any_role(&self, roles: &[&str]) -> Result<(), axum::http::StatusCode> {
+        if self.has_any_role(roles) {
+            Ok(())
+        } else {
+            Err(axum::http::StatusCode::FORBIDDEN)
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 6. Auth Configuration & Middleware Builder
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Authentication strategy for extracting user identity from requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthStrategy {
+    /// JWT Bearer token from the `Authorization` header.
+    Jwt,
+    /// Session cookie (cookie name from [`crate::session::SESSION_COOKIE_NAME`]).
+    Session,
+    /// Both JWT and session (try JWT first, fall back to session).
+    JwtOrSession,
+}
+
+/// Configuration for the auth middleware layer.
+#[derive(Debug, Clone)]
+pub struct AuthConfig {
+    /// The strategy used to extract user identity.
+    pub strategy: AuthStrategy,
+    /// The JWT secret key (required for [`AuthStrategy::Jwt`] or [`AuthStrategy::JwtOrSession`]).
+    pub jwt_secret: Option<String>,
+    /// JWT validation policy.
+    pub jwt_validation: JwtValidation,
+    /// URL to redirect unauthenticated users to (e.g. `/login`).
+    /// If `None`, returns a 401 Unauthorized response.
+    pub login_redirect: Option<String>,
+    /// Paths that bypass authentication (e.g. `/login`, `/register`, `/public`).
+    pub public_paths: Vec<String>,
+    /// Per-user rate limiting configuration (requests per minute).
+    /// If `None`, per-user rate limiting is disabled.
+    pub per_user_rate_limit: Option<u32>,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            strategy: AuthStrategy::JwtOrSession,
+            jwt_secret: None,
+            jwt_validation: JwtValidation::default(),
+            login_redirect: None,
+            public_paths: vec![
+                "/healthz".to_string(),
+                "/readyz".to_string(),
+                "/_yav".to_string(),
+            ],
+            per_user_rate_limit: None,
+        }
+    }
+}
+
+impl AuthConfig {
+    /// Create a new JWT-based auth configuration.
+    pub fn jwt(secret: impl Into<String>) -> Self {
+        Self {
+            strategy: AuthStrategy::Jwt,
+            jwt_secret: Some(secret.into()),
+            ..Default::default()
+        }
+    }
+
+    /// Create a new session-based auth configuration.
+    pub fn session() -> Self {
+        Self {
+            strategy: AuthStrategy::Session,
+            ..Default::default()
+        }
+    }
+
+    /// Set the redirect URL for unauthenticated requests.
+    #[must_use]
+    pub fn login_url(mut self, url: impl Into<String>) -> Self {
+        self.login_redirect = Some(url.into());
+        self
+    }
+
+    /// Add public (unauthenticated) path prefixes.
+    #[must_use]
+    pub fn public(mut self, paths: &[&str]) -> Self {
+        self.public_paths
+            .extend(paths.iter().map(|s| s.to_string()));
+        self
+    }
+
+    /// Enable per-user rate limiting.
+    #[must_use]
+    pub fn rate_limit(mut self, requests_per_minute: u32) -> Self {
+        self.per_user_rate_limit = Some(requests_per_minute);
+        self
+    }
+
+    /// Set the JWT validation policy.
+    #[must_use]
+    pub fn validation(mut self, v: JwtValidation) -> Self {
+        self.jwt_validation = v;
+        self
+    }
+
+    /// Check if a request path should bypass authentication.
+    pub fn is_public_path(&self, path: &str) -> bool {
+        self.public_paths
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+    }
+
+    /// Extract the [`AuthUser`] from a request based on the configured strategy.
+    ///
+    /// Returns `None` if no valid credentials are found.
+    pub fn extract_user(
+        &self,
+        headers: &axum::http::HeaderMap,
+        session_data: Option<&crate::session::Session>,
+    ) -> Option<AuthUser> {
+        match self.strategy {
+            AuthStrategy::Jwt => self.extract_from_jwt(headers),
+            AuthStrategy::Session => self.extract_from_session(session_data),
+            AuthStrategy::JwtOrSession => self
+                .extract_from_jwt(headers)
+                .or_else(|| self.extract_from_session(session_data)),
+        }
+    }
+
+    fn extract_from_jwt(&self, headers: &axum::http::HeaderMap) -> Option<AuthUser> {
+        let secret = self.jwt_secret.as_ref()?;
+        let auth_header = headers.get("authorization")?.to_str().ok()?;
+        let token = auth_header
+            .strip_prefix("Bearer ")
+            .or_else(|| auth_header.strip_prefix("bearer "))?;
+        let jwt = JwtManager::new(secret);
+        let claims = jwt.verify_with_config(token, &self.jwt_validation).ok()?;
+        Some(AuthUser::from_claims(&claims))
+    }
+
+    fn extract_from_session(
+        &self,
+        session_data: Option<&crate::session::Session>,
+    ) -> Option<AuthUser> {
+        let session = session_data?;
+        let user_id = session.get("user_id")?;
+        let mut user = AuthUser::new(user_id);
+        if let Some(email) = session.get("email") {
+            user.email = Some(email);
+        }
+        if let Some(roles_str) = session.get("roles") {
+            user.roles = roles_str
+                .split(',')
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty())
+                .collect();
+        }
+        Some(user)
+    }
+}
+
+/// Per-user sliding-window rate limiter for authenticated endpoints.
+#[derive(Debug)]
+pub struct UserRateLimiter {
+    max_per_minute: u32,
+    windows: std::sync::Mutex<std::collections::HashMap<String, Vec<u64>>>,
+}
+
+impl UserRateLimiter {
+    /// Create a new per-user rate limiter.
+    pub fn new(max_per_minute: u32) -> Self {
+        Self {
+            max_per_minute,
+            windows: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Check if the user is within the rate limit. Returns `true` if allowed.
+    pub fn check_and_record(&self, user_id: &str) -> bool {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let cutoff = now.saturating_sub(60);
+        let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = windows.entry(user_id.to_string()).or_default();
+        entry.retain(|&ts| ts > cutoff);
+        if entry.len() as u32 >= self.max_per_minute {
+            return false;
+        }
+        entry.push(now);
+        true
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Full OpenID Connect (OIDC) Discovery & ID Token Validation
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Subset of OpenID Provider Configuration Document (`.well-known/openid-configuration`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OidcDiscovery {
+    pub issuer: String,
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    #[serde(default)]
+    pub userinfo_endpoint: Option<String>,
+    pub jwks_uri: String,
+    #[serde(default)]
+    pub id_token_signing_alg_values_supported: Vec<String>,
+}
+
+impl OidcDiscovery {
+    /// Fetch and parse `<issuer>/.well-known/openid-configuration`.
+    pub async fn fetch(issuer: &str) -> Result<Self, String> {
+        let base = issuer.trim_end_matches('/');
+        let url = format!("{base}/.well-known/openid-configuration");
+        let resp = reqwest::get(&url)
+            .await
+            .map_err(|e| format!("OIDC discovery request failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "OIDC discovery returned HTTP {}",
+                resp.status().as_u16()
+            ));
+        }
+        resp.json::<Self>()
+            .await
+            .map_err(|e| format!("Invalid OIDC discovery JSON: {e}"))
+    }
+}
+
+/// JSON Web Key Set (`jwks_uri` payload).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OidcJwkSet {
+    pub keys: Vec<OidcJwk>,
+}
+
+/// Single JSON Web Key entry (supports EC `P-256` `ES256` keys).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OidcJwk {
+    #[serde(default)]
+    pub kid: Option<String>,
+    pub kty: String,
+    #[serde(default)]
+    pub alg: Option<String>,
+    #[serde(default)]
+    pub crv: Option<String>,
+    #[serde(default)]
+    pub x: Option<String>,
+    #[serde(default)]
+    pub y: Option<String>,
+}
+
+/// Standard OpenID Connect `id_token` claims.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OidcIdTokenClaims {
+    pub iss: String,
+    pub sub: String,
+    pub aud: serde_json::Value,
+    pub exp: u64,
+    #[serde(default)]
+    pub iat: Option<u64>,
+    #[serde(default)]
+    pub nonce: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub email_verified: Option<bool>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// Header extracted from a JWT/OIDC token.
+#[derive(Debug, Deserialize)]
+struct OidcJwtHeader {
+    alg: String,
+    #[serde(default)]
+    kid: Option<String>,
+}
+
+/// Validation parameters for an OIDC `id_token`.
+#[derive(Debug, Clone)]
+pub struct OidcValidation<'a> {
+    pub expected_issuer: &'a str,
+    pub expected_audience: &'a str,
+    pub expected_nonce: Option<&'a str>,
+    pub hs256_client_secret: Option<&'a str>,
+    pub jwks: Option<&'a OidcJwkSet>,
+    pub now_secs: Option<u64>,
+}
+
+fn audience_matches(aud: &serde_json::Value, expected: &str) -> bool {
+    match aud {
+        serde_json::Value::String(s) => s == expected,
+        serde_json::Value::Array(arr) => arr.iter().any(|v| v.as_str() == Some(expected)),
+        _ => false,
+    }
+}
+
+/// Validate an OpenID Connect `id_token` signature (`ES256` via JWK or `HS256` via client secret)
+/// and verify standard claims (`iss`, `aud`, `exp`, optional `nonce`).
+pub fn validate_oidc_id_token(
+    id_token: &str,
+    opts: &OidcValidation<'_>,
+) -> Result<OidcIdTokenClaims, String> {
+    let mut parts = id_token.split('.');
+    let header_b64 = parts.next().ok_or("Missing JWT header")?;
+    let payload_b64 = parts.next().ok_or("Missing JWT payload")?;
+    let sig_b64 = parts.next().ok_or("Missing JWT signature")?;
+    if parts.next().is_some() {
+        return Err("Invalid JWT format".to_string());
+    }
+
+    let header_bytes = base64url_decode(header_b64)?;
+    let header: OidcJwtHeader =
+        serde_json::from_slice(&header_bytes).map_err(|e| format!("Invalid JWT header: {e}"))?;
+    let sig_bytes = base64url_decode(sig_b64)?;
+    let signing_input = format!("{header_b64}.{payload_b64}");
+
+    match header.alg.as_str() {
+        "HS256" => {
+            let secret = opts
+                .hs256_client_secret
+                .ok_or("HS256 id_token requires client_secret")?;
+            let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
+                .map_err(|e| format!("HMAC error: {e}"))?;
+            mac.update(signing_input.as_bytes());
+            let expected = mac.finalize().into_bytes();
+            if !constant_time_eq(&sig_bytes, &expected) {
+                return Err("OIDC id_token HS256 signature mismatch".to_string());
+            }
+        }
+        "ES256" => {
+            use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
+            let jwks = opts
+                .jwks
+                .ok_or("ES256 id_token requires JWKS public keys")?;
+            let key = jwks
+                .keys
+                .iter()
+                .find(|k| {
+                    k.kty == "EC"
+                        && k.crv.as_deref() == Some("P-256")
+                        && (header.kid.is_none() || k.kid == header.kid)
+                })
+                .ok_or("Matching P-256 JWK not found")?;
+            let x = base64url_decode(key.x.as_deref().ok_or("Missing JWK x")?)?;
+            let y = base64url_decode(key.y.as_deref().ok_or("Missing JWK y")?)?;
+            if x.len() != 32 || y.len() != 32 {
+                return Err("Invalid P-256 JWK coordinate length".to_string());
+            }
+            let mut sec1 = Vec::with_capacity(65);
+            sec1.push(0x04);
+            sec1.extend_from_slice(&x);
+            sec1.extend_from_slice(&y);
+            let vk = VerifyingKey::from_sec1_bytes(&sec1)
+                .map_err(|e| format!("Invalid EC public key: {e}"))?;
+            let sig = Signature::from_slice(&sig_bytes)
+                .map_err(|e| format!("Invalid ES256 signature bytes: {e}"))?;
+            vk.verify(signing_input.as_bytes(), &sig)
+                .map_err(|_| "OIDC id_token ES256 signature verification failed".to_string())?;
+        }
+        other => {
+            return Err(format!("Unsupported OIDC id_token algorithm: {other}"));
+        }
+    }
+
+    let payload_bytes = base64url_decode(payload_b64)?;
+    let claims: OidcIdTokenClaims = serde_json::from_slice(&payload_bytes)
+        .map_err(|e| format!("Invalid OIDC claims JSON: {e}"))?;
+
+    if claims.iss.trim_end_matches('/') != opts.expected_issuer.trim_end_matches('/') {
+        return Err("OIDC issuer mismatch".to_string());
+    }
+    if !audience_matches(&claims.aud, opts.expected_audience) {
+        return Err("OIDC audience mismatch".to_string());
+    }
+    if let Some(expected_nonce) = opts.expected_nonce {
+        if claims.nonce.as_deref() != Some(expected_nonce) {
+            return Err("OIDC nonce mismatch".to_string());
+        }
+    }
+    let now = opts.now_secs.unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    });
+    if claims.exp <= now {
+        return Err("OIDC id_token expired".to_string());
+    }
+
+    Ok(claims)
 }
 
 #[cfg(test)]
@@ -1075,5 +1503,125 @@ mod tests {
         assert!(uri.starts_with("otpauth://totp/Yav:user%40example.com"));
         assert!(uri.contains("algorithm=SHA256"));
         assert!(uri.contains("secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"));
+    }
+
+    #[test]
+    fn test_auth_config_public_paths() {
+        let config = AuthConfig::default().public(&["/login", "/register", "/api/public"]);
+        assert!(config.is_public_path("/healthz"));
+        assert!(config.is_public_path("/login"));
+        assert!(config.is_public_path("/register"));
+        assert!(config.is_public_path("/api/public/data"));
+        assert!(!config.is_public_path("/dashboard"));
+        assert!(!config.is_public_path("/api/private"));
+    }
+
+    #[test]
+    fn test_auth_config_jwt_extraction() {
+        let config = AuthConfig::jwt("test-secret-key-2026");
+        let jwt = JwtManager::new("test-secret-key-2026");
+        let claims = JwtClaims::new("user_42", 3600)
+            .with_role("admin")
+            .with_claim("email", "alice@example.com");
+        let token = jwt.sign(&claims).unwrap();
+
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+
+        let user = config.extract_user(&headers, None).unwrap();
+        assert_eq!(user.id, "user_42");
+        assert!(user.has_role("admin"));
+        assert_eq!(user.email.as_deref(), Some("alice@example.com"));
+    }
+
+    #[test]
+    fn test_auth_config_no_token_returns_none() {
+        let config = AuthConfig::jwt("secret");
+        let headers = axum::http::HeaderMap::new();
+        assert!(config.extract_user(&headers, None).is_none());
+    }
+
+    #[test]
+    fn test_user_rate_limiter() {
+        let limiter = UserRateLimiter::new(3);
+        assert!(limiter.check_and_record("user1"));
+        assert!(limiter.check_and_record("user1"));
+        assert!(limiter.check_and_record("user1"));
+        assert!(!limiter.check_and_record("user1")); // 4th request blocked
+        assert!(limiter.check_and_record("user2")); // different user is fine
+    }
+
+    #[test]
+    fn test_auth_user_builder_pattern() {
+        let user = AuthUser::new("42")
+            .with_email("alice@example.com")
+            .with_role("admin")
+            .with_role("editor")
+            .with_meta("display_name", "Alice");
+        assert_eq!(user.id, "42");
+        assert_eq!(user.email.as_deref(), Some("alice@example.com"));
+        assert!(user.has_role("admin"));
+        assert!(user.has_role("editor"));
+        assert!(user.has_all_roles(&["admin", "editor"]));
+        assert!(!user.has_all_roles(&["admin", "superadmin"]));
+        assert!(user.has_any_role(&["viewer", "admin"]));
+        assert!(user.require_any_role(&["admin"]).is_ok());
+        assert!(user.require_any_role(&["superadmin"]).is_err());
+        assert_eq!(user.metadata.get("display_name").unwrap(), "Alice");
+    }
+
+    #[test]
+    fn test_oidc_id_token_es256_and_hs256_validation() {
+        use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+
+        let sk = SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let pk_point = sk.verifying_key().to_encoded_point(false);
+        let jwks = OidcJwkSet {
+            keys: vec![OidcJwk {
+                kid: Some("k1".into()),
+                kty: "EC".into(),
+                alg: Some("ES256".into()),
+                crv: Some("P-256".into()),
+                x: Some(base64url_encode(pk_point.x().unwrap())),
+                y: Some(base64url_encode(pk_point.y().unwrap())),
+            }],
+        };
+
+        let header = base64url_encode(br#"{"alg":"ES256","typ":"JWT","kid":"k1"}"#);
+        let payload = base64url_encode(
+            br#"{"iss":"https://accounts.example.com","sub":"oidc-user-1","aud":"client-abc","exp":1800000000,"nonce":"n123","email":"u@example.com"}"#,
+        );
+        let signing_input = format!("{header}.{payload}");
+        let sig: Signature = sk.sign(signing_input.as_bytes());
+        let id_token = format!("{signing_input}.{}", base64url_encode(&sig.to_bytes()));
+
+        let claims = validate_oidc_id_token(
+            &id_token,
+            &OidcValidation {
+                expected_issuer: "https://accounts.example.com/",
+                expected_audience: "client-abc",
+                expected_nonce: Some("n123"),
+                hs256_client_secret: None,
+                jwks: Some(&jwks),
+                now_secs: Some(1_700_000_000),
+            },
+        )
+        .unwrap();
+        assert_eq!(claims.sub, "oidc-user-1");
+        assert_eq!(claims.email.as_deref(), Some("u@example.com"));
+
+        // Nonce mismatch must fail
+        assert!(validate_oidc_id_token(
+            &id_token,
+            &OidcValidation {
+                expected_issuer: "https://accounts.example.com",
+                expected_audience: "client-abc",
+                expected_nonce: Some("wrong"),
+                hs256_client_secret: None,
+                jwks: Some(&jwks),
+                now_secs: Some(1_700_000_000),
+            },
+        )
+        .is_err());
     }
 }

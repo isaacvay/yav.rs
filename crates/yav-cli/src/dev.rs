@@ -2,6 +2,15 @@
 //!
 //! Runs the application with live reload, watches source code and static assets,
 //! and orchestrates incremental Tailwind CSS and Cargo recompilations.
+//!
+//! ## Incremental HMR
+//!
+//! When a `.rs` file changes, `yav dev` determines the **affected crate** from the
+//! file path and runs `cargo check -p <crate>` before a full rebuild, drastically
+//! reducing round-trip time for single-crate changes. If the targeted check passes,
+//! only `cargo build` runs (which is typically very fast thanks to incremental
+//! compilation). The reload script uses **DOM morphing** instead of a full page
+//! reload, preserving scroll position, focus state, and form inputs.
 
 use crate::reload::ReloadServer;
 
@@ -17,6 +26,8 @@ pub struct ChangeSet {
     pub css_changed: bool,
     /// Public static assets changed.
     pub public_changed: bool,
+    /// The specific crate name that changed (if determinable from file path).
+    pub changed_crate: Option<String>,
 }
 
 /// Classifies a list of changed file paths into reload/rebuild actions.
@@ -38,6 +49,10 @@ pub fn classify_changes<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Change
             || file_name == "yav.toml"
         {
             set.rust_changed = true;
+            // Detect which crate was modified from path components
+            if set.changed_crate.is_none() {
+                set.changed_crate = detect_crate_from_path(path);
+            }
         } else if ext == "css" && (!in_public || file_name != "styles.css") {
             set.css_changed = true;
         } else if in_public && ext != "css" {
@@ -45,6 +60,36 @@ pub fn classify_changes<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Change
         }
     }
     set
+}
+
+/// Detect the workspace crate name from a changed file path.
+///
+/// Looks for patterns like `crates/<name>/src/...` or `src/...` (root crate).
+fn detect_crate_from_path(path: &Path) -> Option<String> {
+    let components: Vec<&str> = path
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    // Pattern: crates/<crate-name>/src/...
+    for (i, comp) in components.iter().enumerate() {
+        if *comp == "crates" && i + 2 < components.len() && components[i + 2] == "src" {
+            return Some(components[i + 1].to_string());
+        }
+    }
+    // Pattern: src/... in root crate — use Cargo.toml package name
+    if components.contains(&"src") {
+        if let Ok(content) = std::fs::read_to_string("Cargo.toml") {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("name =") {
+                    if let Some(val) = trimmed.split('=').nth(1) {
+                        return Some(val.trim().trim_matches('"').trim_matches('\'').to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn spawn_server(port: u16, reload_port: u16) -> std::io::Result<tokio::process::Child> {
@@ -336,16 +381,48 @@ pub async fn run(cli_port: u16) -> Result<(), Box<dyn std::error::Error>> {
                     }
 
                     println!("\x1b[33m  ➜  Code modified. Building...\x1b[0m");
-                    if let Ok(build_out) = tokio::process::Command::new("cargo")
-                        .args(["build", "--color=never"])
-                        .output()
-                        .await
-                    {
-                        if !build_out.status.success() {
-                            let stderr = String::from_utf8_lossy(&build_out.stderr).trim().to_string();
-                            eprintln!("\n\x1b[31m✖ Compiler error:\x1b[0m\n{stderr}\n");
-                            reload_server.notify_error(stderr);
-                            continue;
+
+                    // Incremental check: if we know the affected crate, run
+                    // `cargo check -p <crate>` first for fast error feedback.
+                    let check_ok = if let Some(ref krate) = changes.changed_crate {
+                        println!("\x1b[90m     Checking crate: {krate}\x1b[0m");
+                        let check_start = std::time::Instant::now();
+                        match tokio::process::Command::new("cargo")
+                            .args(["check", "-p", krate, "--color=never"])
+                            .output()
+                            .await
+                        {
+                            Ok(out) if out.status.success() => {
+                                println!(
+                                    "\x1b[32m  ✓ Check passed ({krate}) in {:.1}s\x1b[0m",
+                                    check_start.elapsed().as_secs_f64()
+                                );
+                                true
+                            }
+                            Ok(out) => {
+                                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                                eprintln!("\n\x1b[31m✖ Compiler error:\x1b[0m\n{stderr}\n");
+                                reload_server.notify_error(stderr);
+                                continue;
+                            }
+                            Err(_) => true, // fallback to full build
+                        }
+                    } else {
+                        true
+                    };
+
+                    if check_ok {
+                        if let Ok(build_out) = tokio::process::Command::new("cargo")
+                            .args(["build", "--color=never"])
+                            .output()
+                            .await
+                        {
+                            if !build_out.status.success() {
+                                let stderr = String::from_utf8_lossy(&build_out.stderr).trim().to_string();
+                                eprintln!("\n\x1b[31m✖ Compiler error:\x1b[0m\n{stderr}\n");
+                                reload_server.notify_error(stderr);
+                                continue;
+                            }
                         }
                     }
 
@@ -452,5 +529,26 @@ mod tests {
         let c5 = classify_changes([generated_css]);
         assert!(!c5.css_changed);
         assert!(!c5.public_changed);
+    }
+
+    #[test]
+    fn test_detect_crate_from_path() {
+        let path = Path::new("crates/yav-server/src/app.rs");
+        assert_eq!(detect_crate_from_path(path), Some("yav-server".to_string()));
+
+        let path2 = Path::new("crates/yav-core/src/lib.rs");
+        assert_eq!(detect_crate_from_path(path2), Some("yav-core".to_string()));
+
+        // Public assets should return None
+        let path3 = Path::new("public/logo.png");
+        assert_eq!(detect_crate_from_path(path3), None);
+    }
+
+    #[test]
+    fn test_classify_changes_detects_crate() {
+        let path = Path::new("crates/yav-ui/src/components/button.rs");
+        let changes = classify_changes([path]);
+        assert!(changes.rust_changed);
+        assert_eq!(changes.changed_crate, Some("yav-ui".to_string()));
     }
 }

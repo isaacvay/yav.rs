@@ -18,6 +18,78 @@ pub enum BuildMode {
     Prod,
 }
 
+/// Optional build tuning flags (binary size optimization, icon tree-shaking, edge target).
+#[derive(Debug, Clone, Default)]
+pub struct BuildOptions {
+    /// Optimize binary size (`opt-level = "z"`, LTO, single codegen unit, strip symbols).
+    pub size_opt: bool,
+    /// Scan source code for used icons and pass `YAV_ICON_ALLOWLIST` for catalog pruning.
+    pub tree_shake_icons: bool,
+    /// Optional Cargo target triple (e.g., `wasm32-unknown-unknown` for Edge builds).
+    pub target_triple: Option<String>,
+}
+
+/// Recursively scan `.rs`, `.rsx`, and `.yav` files under `dir` to extract referenced icon names.
+pub fn scan_used_icons(dir: &Path) -> Vec<String> {
+    let mut found = std::collections::BTreeSet::new();
+    scan_icons_recursive(dir, &mut found);
+    found.into_iter().collect()
+}
+
+fn scan_icons_recursive(dir: &Path, out: &mut std::collections::BTreeSet<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            scan_icons_recursive(&p, out);
+        } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+            if matches!(ext, "rs" | "rsx" | "yav") {
+                if let Ok(content) = std::fs::read_to_string(&p) {
+                    for marker in ["Icon::new(\"", "render_icon(\"", "icon=\"", "name=\""] {
+                        let mut rest = content.as_str();
+                        while let Some(pos) = rest.find(marker) {
+                            let after = &rest[pos + marker.len()..];
+                            if let Some(end) = after.find('"') {
+                                let name = &after[..end];
+                                if !name.is_empty()
+                                    && name.len() <= 48
+                                    && name
+                                        .chars()
+                                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == ':')
+                                {
+                                    out.insert(name.to_string());
+                                }
+                            }
+                            rest = after;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Emit a compile-time Rust static HTML table file (`STATIC_HTML_ENTRIES`) from `.html`/`.rsx`
+/// fragments so `build.rs` can embed invariant markup with zero runtime allocation.
+pub fn emit_compile_time_html_table(
+    fragments: &[(&str, &str)],
+    out_rs_path: &Path,
+) -> std::io::Result<()> {
+    let mut code = String::from("// Auto-generated compile-time static HTML fragments\npub static STATIC_HTML_ENTRIES: &[(&str, &str)] = &[\n");
+    for (key, html) in fragments {
+        code.push_str(&format!("    ({key:?}, {html:?}),\n"));
+    }
+    code.push_str("];\n");
+    if let Some(parent) = out_rs_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(out_rs_path, code)
+}
+
 /// Summary results after executing a build pipeline run.
 #[derive(Debug, Clone)]
 pub struct BuildSummary {
@@ -136,15 +208,29 @@ impl BuildPipeline {
 
     /// Executes a development build.
     pub async fn run_dev_build(&self) -> Result<BuildSummary, BuildError> {
-        self.execute_build(BuildMode::Dev).await
+        self.execute_build(BuildMode::Dev, &BuildOptions::default())
+            .await
     }
 
     /// Executes a production build.
     pub async fn run_prod_build(&self) -> Result<BuildSummary, BuildError> {
-        self.execute_build(BuildMode::Prod).await
+        self.execute_build(BuildMode::Prod, &BuildOptions::default())
+            .await
     }
 
-    async fn execute_build(&self, mode: BuildMode) -> Result<BuildSummary, BuildError> {
+    /// Executes a production build with extra optimization / edge / icon tree-shaking options.
+    pub async fn run_prod_build_with_options(
+        &self,
+        opts: &BuildOptions,
+    ) -> Result<BuildSummary, BuildError> {
+        self.execute_build(BuildMode::Prod, opts).await
+    }
+
+    async fn execute_build(
+        &self,
+        mode: BuildMode,
+        opts: &BuildOptions,
+    ) -> Result<BuildSummary, BuildError> {
         let start_time = std::time::Instant::now();
         let is_prod = mode == BuildMode::Prod;
 
@@ -197,6 +283,22 @@ impl BuildPipeline {
         cargo_cmd.arg("build");
         if is_prod {
             cargo_cmd.arg("--release");
+        }
+        if let Some(ref triple) = opts.target_triple {
+            cargo_cmd.args(["--target", triple]);
+        }
+        if opts.size_opt {
+            cargo_cmd
+                .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "z")
+                .env("CARGO_PROFILE_RELEASE_LTO", "fat")
+                .env("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1")
+                .env("CARGO_PROFILE_RELEASE_STRIP", "symbols");
+        }
+        if opts.tree_shake_icons {
+            let used = scan_used_icons(&self.root_dir.join("src"));
+            if !used.is_empty() {
+                cargo_cmd.env("YAV_ICON_ALLOWLIST", used.join(","));
+            }
         }
         cargo_cmd.current_dir(&self.root_dir);
 

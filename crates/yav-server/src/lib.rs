@@ -77,6 +77,7 @@ pub mod otel;
 pub mod outbox;
 pub mod passkeys;
 pub mod pdf_signer;
+pub mod plugin;
 pub mod ppr;
 pub mod rate_limit;
 pub mod rebac;
@@ -112,8 +113,9 @@ pub use adapters::{
 
 // AI SDK, Streaming UI, Tool Calling & Hybrid RAG
 pub use ai::{
-    cosine_similarity, reciprocal_rank_fusion, stream_text_sse, stream_ui_fragment, AiTool,
-    ChatMessage, ChatRole, Conversation, ToolRegistry, VectorIndex,
+    cosine_similarity, reciprocal_rank_fusion, rerank_hybrid, stream_text_sse, stream_ui_fragment,
+    AiTool, ChatMessage, ChatRole, CitedAnswer, Conversation, Embedder, LocalHashEmbedder,
+    SemanticChunker, SourceCitation, TextChunk, ToolRegistry, VectorIndex,
 };
 
 // Core YavApp types
@@ -121,8 +123,10 @@ pub use app::{AppRoute, BoxedHandler, IntoBoxedHandler, YavApp};
 
 // Authentication, JWT, OAuth2/PKCE, Password Hashing & TOTP 2FA
 pub use auth::{
-    base64url_decode, base64url_encode, constant_time_eq, AuthUser, JwtClaims, JwtManager,
-    JwtValidation, OAuthConfig, OAuthProvider, PasswordHasher, Totp,
+    base64url_decode, base64url_encode, constant_time_eq, validate_oidc_id_token, AuthConfig,
+    AuthStrategy, AuthUser, JwtClaims, JwtManager, JwtValidation, OAuthConfig, OAuthProvider,
+    OidcDiscovery, OidcIdTokenClaims, OidcJwk, OidcJwkSet, OidcValidation, PasswordHasher, Totp,
+    UserRateLimiter,
 };
 
 // Billing, Exact Money, Webhook Verifier & Idempotency
@@ -147,7 +151,8 @@ pub use cache::{CacheEntry, CachePolicy, CacheStats, SsrCache};
 
 // Database Migrator, Parameterized Query Builder & Embedded Store
 pub use db::{
-    AppliedMigration, EmbeddedStore, Migration, MigrationStatus, Migrator, Order, QueryBuilder,
+    AppliedMigration, DbBackend, EmbeddedStore, Migration, MigrationStatus, Migrator, Order,
+    PoolConfig, QueryBuilder,
 };
 
 // Transactional Email Engine (RSX -> HTML + Plain Text)
@@ -165,7 +170,7 @@ pub use image_opt::{
 pub use jobs::{JobId, JobInfo, JobQueue, JobStatus};
 
 // WebSockets & Real-time Fragment Broadcasting
-pub use ws::{ws_node_frame, ws_swap_frame, WsBroadcast};
+pub use ws::{ws_node_frame, ws_swap_frame, WsBroadcast, WsChannels};
 
 // Error types
 pub use error::{render_error_page, YavError};
@@ -199,6 +204,9 @@ pub use middleware::{
 
 // OpenAPI & API documentation
 pub use openapi::{scalar_ui_handler, swagger_ui_handler, ApiEndpoint, OpenApiSpec};
+
+// Plugin system
+pub use plugin::{PluginInfo, PluginRegistry, YavPlugin};
 
 // Rate limiting & security
 pub use rate_limit::{RateLimitConfig, RateLimitStatus, RateLimiter};
@@ -265,8 +273,10 @@ pub use shield::{pow_client_script, Honeypot, PowChallenge, PowShield};
 
 // Zero-Dependency GraphQL Schema & Playground
 pub use graphql::{
-    graphiql_html, graphql_handler, FieldResolver, GraphQlError, GraphQlField, GraphQlObject,
-    GraphQlRequest, GraphQlResponse, GraphQlSchema, GraphQlType,
+    graphiql_html, graphql_handler, parse_sdl, schema_from_sdl, sdl_type_to_graphql, DataLoader,
+    FieldResolver, GraphQlError, GraphQlField, GraphQlObject, GraphQlRequest, GraphQlResponse,
+    GraphQlSchema, GraphQlSubscription, GraphQlSubscriptions, GraphQlType, SdlFieldDef, SdlTypeDef,
+    SubscriptionResolver,
 };
 
 // Geolocation, Currency & European VAT Engine
@@ -302,7 +312,7 @@ pub use image_pipeline::{
 };
 
 // Zero-Dependency Vector PDF Signer & Watermarking
-pub use pdf_signer::{PdfSignature, PdfSigner, PdfWatermark};
+pub use pdf_signer::{PadesSignature, PadesSigner, PdfSignature, PdfSigner, PdfWatermark};
 
 // Multi-Tier Distributed Cache & XFetch
 pub use distributed_cache::{CacheItem, DistributedCache, MemoryL1Store};
@@ -324,7 +334,9 @@ pub use event_sourcing::{DomainEvent, EventStore, EventStoreError, Projection};
 
 // Resumable Uploads & Tus Protocol v1.0.0
 pub use resumable_upload::{
-    parse_tus_metadata, ChunkedUploader, TusError, UploadSession, TUS_RESUMABLE_VERSION,
+    parse_tus_metadata, ChunkedUploader, ImageTransform, ImageTransformPipeline,
+    LocalStorageBackend, TusError, UploadProgress, UploadSession, UploadStorageBackend,
+    TUS_RESUMABLE_VERSION, UPLOAD_PROGRESS_SCRIPT,
 };
 
 // WebPush & VAPID Authorization
@@ -348,20 +360,24 @@ pub mod prelude {
         StorageAdapter,
     };
     pub use crate::ai::{
-        cosine_similarity, reciprocal_rank_fusion, stream_text_sse, stream_ui_fragment, AiTool,
-        ChatMessage, ChatRole, Conversation, ToolRegistry, VectorIndex,
+        cosine_similarity, reciprocal_rank_fusion, rerank_hybrid, stream_text_sse,
+        stream_ui_fragment, AiTool, ChatMessage, ChatRole, CitedAnswer, Conversation, Embedder,
+        LocalHashEmbedder, SemanticChunker, SourceCitation, TextChunk, ToolRegistry, VectorIndex,
     };
     pub use crate::app::{AppRoute, BoxedHandler, YavApp};
     pub use crate::auth::{
-        AuthUser, JwtClaims, JwtManager, JwtValidation, OAuthConfig, OAuthProvider, PasswordHasher,
-        Totp,
+        validate_oidc_id_token, AuthConfig, AuthStrategy, AuthUser, JwtClaims, JwtManager,
+        JwtValidation, OAuthConfig, OAuthProvider, OidcDiscovery, OidcIdTokenClaims, OidcJwk,
+        OidcJwkSet, OidcValidation, PasswordHasher, Totp, UserRateLimiter,
     };
     pub use crate::barcode::{Barcode128, QrCode};
     pub use crate::billing::{
         Currency, IdempotencyStore, IdempotentRecord, Money, UsageMeter, WebhookVerifier,
     };
     pub use crate::cache::{CacheEntry, CachePolicy, CacheStats, SsrCache};
-    pub use crate::db::{EmbeddedStore, Migration, Migrator, Order, QueryBuilder};
+    pub use crate::db::{
+        DbBackend, EmbeddedStore, Migration, Migrator, Order, PoolConfig, QueryBuilder,
+    };
     pub use crate::distributed_cache::{CacheItem, DistributedCache, MemoryL1Store};
     pub use crate::distributed_lock::{DistributedLock, LeaderElector, LockCoordinator};
     pub use crate::email::{EmailMessage, Mailer};
@@ -382,8 +398,9 @@ pub mod prelude {
     pub use crate::geo::{GeoPoint, GeoPolygon, SpatialIndex, SpatialMatch};
     pub use crate::geo_ip::{extract_geo_context, GeoIpContext, TaxBreakdown, VatRule};
     pub use crate::graphql::{
-        graphiql_html, graphql_handler, GraphQlError, GraphQlField, GraphQlObject, GraphQlRequest,
-        GraphQlResponse, GraphQlSchema, GraphQlType,
+        graphiql_html, graphql_handler, parse_sdl, schema_from_sdl, DataLoader, GraphQlError,
+        GraphQlField, GraphQlObject, GraphQlRequest, GraphQlResponse, GraphQlSchema,
+        GraphQlSubscriptions, GraphQlType, SdlFieldDef, SdlTypeDef,
     };
     pub use crate::handler::{
         html_response, json_response, not_found, redirect, safe_redirect, HtmlFragment, HtmlPage,
@@ -419,7 +436,10 @@ pub mod prelude {
         yav_passkey_script, PasskeyAuthOptions, PasskeyCredential, PasskeyManager,
         PasskeyRegistrationOptions,
     };
-    pub use crate::pdf_signer::{PdfSignature, PdfSigner, PdfWatermark};
+    pub use crate::pdf_signer::{
+        PadesSignature, PadesSigner, PdfSignature, PdfSigner, PdfWatermark,
+    };
+    pub use crate::plugin::{PluginInfo, PluginRegistry, YavPlugin};
     pub use crate::ppr::{
         global_component_cache, ppr_placeholder, ComponentCache, PprPage, PprSlot,
     };
@@ -431,7 +451,9 @@ pub mod prelude {
         ConcurrencyGuard,
     };
     pub use crate::resumable_upload::{
-        parse_tus_metadata, ChunkedUploader, TusError, UploadSession, TUS_RESUMABLE_VERSION,
+        parse_tus_metadata, ChunkedUploader, ImageTransform, ImageTransformPipeline,
+        LocalStorageBackend, TusError, UploadProgress, UploadSession, UploadStorageBackend,
+        TUS_RESUMABLE_VERSION, UPLOAD_PROGRESS_SCRIPT,
     };
     pub use crate::security_audit::{
         csp_report_handler, global_csp_reporter, CspReporter, CspViolation, SecurityAuditReport,
@@ -454,7 +476,7 @@ pub mod prelude {
         TurboAction, TurboMessage, TurboStream, YAV_TURBO_STREAM_SCRIPT,
     };
     pub use crate::web_push::{PushSubscription, VapidSigner, WebPushNotification};
-    pub use crate::ws::{ws_node_frame, ws_swap_frame, WsBroadcast};
+    pub use crate::ws::{ws_node_frame, ws_swap_frame, WsBroadcast, WsChannels};
 
     pub use axum::{
         extract::{Path, Query, Request},

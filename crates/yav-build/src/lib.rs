@@ -53,7 +53,10 @@ pub use markdown::{
 };
 pub use minifier::{minify_css, minify_html};
 pub use mock_server::{MockEndpoint, MockFaker, MockServer};
-pub use pipeline::{BuildError, BuildMode, BuildPipeline, BuildSummary};
+pub use pipeline::{
+    emit_compile_time_html_table, scan_used_icons, BuildError, BuildMode, BuildOptions,
+    BuildPipeline, BuildSummary,
+};
 pub use pwa::{generate_service_worker, generate_webmanifest, pwa_register_script, PwaConfig};
 pub use search::{SearchDoc, SearchHit, SearchIndex};
 pub use tailwind::{

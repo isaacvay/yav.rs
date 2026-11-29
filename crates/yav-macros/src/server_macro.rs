@@ -4,6 +4,14 @@
 //! Rust function into both a directly callable server function and a mountable HTTP POST
 //! endpoint with automatic [`FromFormData`] extraction and validation.
 //!
+//! ## Generated items
+//!
+//! For a function `create_task`, the macro generates:
+//! - `create_task_url() -> &'static str` — the HTTP endpoint path
+//! - `create_task_handler() -> BoxedHandler` — an Axum-compatible handler
+//! - `register_create_task(app) -> YavApp` — registers the POST route
+//! - `create_task_fetch_js() -> &'static str` — a JavaScript `fetch()` wrapper for client-side calls
+//!
 //! # Example (illustrative, not compiled here)
 //!
 //! See the crate-level note in `lib.rs`: this crate's doctests cannot resolve
@@ -56,6 +64,7 @@ pub fn server_macro_impl(attr: TokenStream, item: TokenStream) -> Result<TokenSt
     let url_fn_ident = format_ident!("{}_url", fn_ident);
     let handler_fn_ident = format_ident!("{}_handler", fn_ident);
     let register_fn_ident = format_ident!("register_{}", fn_ident);
+    let fetch_fn_ident = format_ident!("{}_fetch_js", fn_ident);
 
     let typed_inputs: Vec<&PatType> = func
         .sig
@@ -66,6 +75,10 @@ pub fn server_macro_impl(attr: TokenStream, item: TokenStream) -> Result<TokenSt
             FnArg::Receiver(_) => None,
         })
         .collect();
+
+    // Generate the client-side fetch JS stub
+    let fn_name_str = fn_ident.to_string();
+    let fetch_js = generate_fetch_js(&fn_name_str, &endpoint_path, &typed_inputs);
 
     let handler_body = match typed_inputs.len() {
         0 => {
@@ -130,5 +143,55 @@ pub fn server_macro_impl(attr: TokenStream, item: TokenStream) -> Result<TokenSt
         #vis fn #register_fn_ident(app: ::yav::server::YavApp) -> ::yav::server::YavApp {
             app.post(#endpoint_path, #handler_fn_ident())
         }
+
+        /// Returns a JavaScript `fetch()` wrapper string for calling this server function from the client.
+        ///
+        /// The generated function submits a `FormData` or JSON payload via `POST` and
+        /// returns a `Promise` resolving to the response text (HTML fragment, JSON, etc.).
+        #vis const fn #fetch_fn_ident() -> &'static str {
+            #fetch_js
+        }
     })
+}
+
+/// Generate a JavaScript fetch wrapper for client-side server action calls.
+fn generate_fetch_js(fn_name: &str, endpoint: &str, inputs: &[&PatType]) -> String {
+    let has_input = !inputs.is_empty();
+
+    if has_input {
+        format!(
+            r#"async function {fn_name}(formDataOrObj) {{
+  var body;
+  var headers = {{}};
+  var csrfToken = document.querySelector('meta[name="csrf-token"]');
+  if (csrfToken) headers['x-csrf-token'] = csrfToken.content;
+  if (formDataOrObj instanceof FormData) {{
+    body = formDataOrObj;
+  }} else if (formDataOrObj instanceof HTMLFormElement) {{
+    body = new FormData(formDataOrObj);
+  }} else {{
+    body = JSON.stringify(formDataOrObj);
+    headers['Content-Type'] = 'application/json';
+  }}
+  var res = await fetch('{endpoint}', {{ method: 'POST', headers: headers, body: body }});
+  if (!res.ok) throw new Error('Server action failed: ' + res.status);
+  var ct = res.headers.get('content-type') || '';
+  if (ct.includes('application/json')) return res.json();
+  return res.text();
+}}"#
+        )
+    } else {
+        format!(
+            r#"async function {fn_name}() {{
+  var headers = {{}};
+  var csrfToken = document.querySelector('meta[name="csrf-token"]');
+  if (csrfToken) headers['x-csrf-token'] = csrfToken.content;
+  var res = await fetch('{endpoint}', {{ method: 'POST', headers: headers }});
+  if (!res.ok) throw new Error('Server action failed: ' + res.status);
+  var ct = res.headers.get('content-type') || '';
+  if (ct.includes('application/json')) return res.json();
+  return res.text();
+}}"#
+        )
+    }
 }

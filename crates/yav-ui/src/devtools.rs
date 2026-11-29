@@ -229,7 +229,18 @@ impl Component for DevTools {
             .child(cache_panel)
             .child(vitals_panel);
 
-        Node::Fragment(vec![trigger.into_node(), panel.into_node()])
+        let bridge_json = serde_json::json!({
+            "activeRoute": p.active_route,
+            "ssrDurationUs": p.ssr_duration_us,
+            "cacheStatus": p.cache_status,
+            "totalRoutes": p.total_routes,
+        });
+        let bridge_safe = yav_core::escape_script_json(&bridge_json.to_string());
+        let bridge_script = Node::raw(format!(
+            r#"<script id="yav-devtools-bridge">(function(){{var meta={bridge_safe};var rpcs=[];if(!window.__YAV_DEVTOOLS_FETCH__&&window.fetch){{window.__YAV_DEVTOOLS_FETCH__=1;var orig=window.fetch;window.fetch=function(input,init){{var url=typeof input==='string'?input:(input&&input.url)||'';var isAction=url.indexOf('/_actions/')!==-1||url.indexOf('/api/')!==-1;var t0=performance.now();return orig.apply(this,arguments).then(function(res){{if(isAction)rpcs.push({{url:url,status:res.status,ms:+(performance.now()-t0).toFixed(2)}});return res}})}};}}window.__YAV_DEVTOOLS__={{meta:meta,snapshot:function(){{var signals=[];document.querySelectorAll('[yav\\:state],[data-yav-state]').forEach(function(el,idx){{signals.push({{index:idx,tag:el.tagName,state:el.__yav_state||{{}}}})}});var islands=[];document.querySelectorAll('.yav-wasm-island').forEach(function(el){{islands.push({{id:el.id,url:el.getAttribute('data-wasm-url')}})}});return {{meta:meta,signals:signals,islands:islands,serverActions:rpcs.slice(-25)}}}}}};}})();</script>"#
+        ));
+
+        Node::Fragment(vec![trigger.into_node(), panel.into_node(), bridge_script])
     }
 }
 

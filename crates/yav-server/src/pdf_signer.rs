@@ -366,6 +366,180 @@ impl PdfSigner {
     }
 }
 
+/// Asymmetric ECDSA P-256 PAdES-B PDF digital signature container (ISO 32000 / ETSI EN 319 142).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PadesSignature {
+    pub signer_name: String,
+    pub reason: String,
+    pub timestamp_iso: String,
+    pub byte_range: [usize; 4],
+    pub der_ecdsa_signature_hex: String,
+    pub public_key_sec1_hex: String,
+    pub sha256_digest_hex: String,
+}
+
+/// PAdES-style asymmetric ECDSA P-256 PDF signer and verifier.
+///
+/// Appends an ISO 32000 `/Type /Sig` dictionary with `/Filter /Adobe.PPKLite`,
+/// `/SubFilter /ETSI.CAdES.detached`, exact `/ByteRange`, and a DER-encoded
+/// ECDSA P-256 signature over the covered PDF byte ranges.
+pub struct PadesSigner;
+
+impl PadesSigner {
+    fn encode_hex(bytes: &[u8]) -> String {
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    }
+
+    fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
+        if !hex.len().is_multiple_of(2) {
+            return Err("Invalid hex length".to_string());
+        }
+        let mut out = Vec::with_capacity(hex.len() / 2);
+        for i in (0..hex.len()).step_by(2) {
+            out.push(u8::from_str_radix(&hex[i..i + 2], 16).map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// Sign raw PDF bytes with an ECDSA P-256 private scalar (`[u8; 32]`),
+    /// returning `(signed_pdf_bytes, PadesSignature)`.
+    pub fn sign_pdf(
+        pdf_bytes: &[u8],
+        private_key_32: &[u8; 32],
+        signer_name: &str,
+        reason: &str,
+        timestamp_iso: &str,
+    ) -> Result<(Vec<u8>, PadesSignature), String> {
+        use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+
+        let signing_key = SigningKey::from_slice(private_key_32)
+            .map_err(|e| format!("Invalid P-256 private key: {e}"))?;
+        let pk_sec1 = signing_key.verifying_key().to_sec1_bytes();
+
+        // Reserve fixed-width /Contents <...> hex slot for deterministic ByteRange
+        const CONTENTS_HEX_LEN: usize = 256;
+        let prefix = format!(
+            "\n99 0 obj\n<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /ETSI.CAdES.detached /Name ({signer_name}) /Reason ({reason}) /M ({timestamp_iso}) /ByteRange [0000000000 0000000000 0000000000 0000000000] /Contents <"
+        );
+        let placeholder = "0".repeat(CONTENTS_HEX_LEN);
+        let suffix = format!(
+            "> /YavPubKey <{}> >>\nendobj\n%%EOF\n",
+            Self::encode_hex(&pk_sec1)
+        );
+
+        let contents_open_idx = pdf_bytes.len() + prefix.len() - 1;
+        let contents_close_idx = contents_open_idx + 1 + CONTENTS_HEX_LEN + 1;
+        let total_len = pdf_bytes.len() + prefix.len() + CONTENTS_HEX_LEN + suffix.len();
+        let byte_range = [
+            0usize,
+            contents_open_idx,
+            contents_close_idx,
+            total_len - contents_close_idx,
+        ];
+
+        let br_formatted = format!(
+            "[{:010} {:010} {:010} {:010}]",
+            byte_range[0], byte_range[1], byte_range[2], byte_range[3]
+        );
+        let prefix_with_br = prefix.replace(
+            "[0000000000 0000000000 0000000000 0000000000]",
+            &br_formatted,
+        );
+
+        let mut buf = Vec::with_capacity(total_len);
+        buf.extend_from_slice(pdf_bytes);
+        buf.extend_from_slice(prefix_with_br.as_bytes());
+        buf.extend_from_slice(placeholder.as_bytes());
+        buf.extend_from_slice(suffix.as_bytes());
+
+        // Digest covered ranges
+        let mut hasher = Sha256::new();
+        hasher.update(&buf[0..byte_range[1]]);
+        hasher.update(&buf[byte_range[2]..byte_range[2] + byte_range[3]]);
+        let digest = hasher.finalize();
+
+        // Sign exact concatenation of covered ranges
+        let mut signed_msg = Vec::with_capacity(byte_range[1] + byte_range[3]);
+        signed_msg.extend_from_slice(&buf[0..byte_range[1]]);
+        signed_msg.extend_from_slice(&buf[byte_range[2]..byte_range[2] + byte_range[3]]);
+        let sig: Signature = signing_key.sign(&signed_msg);
+        let der_hex = Self::encode_hex(sig.to_der().as_bytes());
+        if der_hex.len() > CONTENTS_HEX_LEN {
+            return Err("DER signature exceeds slot".to_string());
+        }
+
+        // Write padded DER signature hex into /Contents <...>
+        let padded = format!("{der_hex:0<CONTENTS_HEX_LEN$}");
+        buf[contents_open_idx + 1..contents_open_idx + 1 + CONTENTS_HEX_LEN]
+            .copy_from_slice(padded.as_bytes());
+
+        let meta = PadesSignature {
+            signer_name: signer_name.to_string(),
+            reason: reason.to_string(),
+            timestamp_iso: timestamp_iso.to_string(),
+            byte_range,
+            der_ecdsa_signature_hex: der_hex,
+            public_key_sec1_hex: Self::encode_hex(&pk_sec1),
+            sha256_digest_hex: Self::encode_hex(&digest),
+        };
+        Ok((buf, meta))
+    }
+
+    /// Verify a PAdES-signed PDF against an uncompressed/compressed SEC1 ECDSA P-256 public key.
+    pub fn verify_pdf(signed_pdf: &[u8], expected_pk_sec1: &[u8]) -> Result<[usize; 4], String> {
+        use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
+
+        let text = String::from_utf8_lossy(signed_pdf);
+        let br_marker = "/ByteRange [";
+        let br_pos = text.rfind(br_marker).ok_or("Missing /ByteRange")?;
+        let br_end = text[br_pos..].find(']').ok_or("Malformed /ByteRange")? + br_pos;
+        let nums: Vec<usize> = text[br_pos + br_marker.len()..br_end]
+            .split_whitespace()
+            .filter_map(|s| s.parse::<usize>().ok())
+            .collect();
+        if nums.len() != 4 {
+            return Err("Invalid /ByteRange count".to_string());
+        }
+        let br = [nums[0], nums[1], nums[2], nums[3]];
+        if br[1] >= br[2] || br[2] + br[3] > signed_pdf.len() {
+            return Err("Out-of-bounds /ByteRange".to_string());
+        }
+
+        let contents_slice = &signed_pdf[br[1] + 1..br[2] - 1];
+        let hex_raw = std::str::from_utf8(contents_slice)
+            .map_err(|_| "Non-ASCII /Contents")?
+            .trim();
+        // Trim trailing '00' padding added after DER length
+        let raw_bytes = Self::decode_hex(hex_raw)?;
+        if raw_bytes.len() < 2 || raw_bytes[0] != 0x30 {
+            return Err("Invalid DER ECDSA signature".to_string());
+        }
+        let der_len = 2 + raw_bytes[1] as usize;
+        if der_len > raw_bytes.len() {
+            return Err("Truncated DER ECDSA signature".to_string());
+        }
+        let der_sig = &raw_bytes[..der_len];
+
+        let vk = VerifyingKey::from_sec1_bytes(expected_pk_sec1)
+            .map_err(|e| format!("Invalid P-256 public key: {e}"))?;
+        let sig =
+            Signature::from_der(der_sig).map_err(|e| format!("Invalid DER signature: {e}"))?;
+
+        let mut signed_msg = Vec::with_capacity(br[1] + br[3]);
+        signed_msg.extend_from_slice(&signed_pdf[br[0]..br[0] + br[1]]);
+        signed_msg.extend_from_slice(&signed_pdf[br[2]..br[2] + br[3]]);
+
+        vk.verify(&signed_msg, &sig)
+            .map_err(|_| "PAdES ECDSA signature verification failed".to_string())?;
+        Ok(br)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,5 +625,27 @@ mod tests {
         let watermarked_str = String::from_utf8_lossy(&watermarked);
         assert!(watermarked_str.contains("(CONFIDENTIAL DRAFT) Tj"));
         assert!(watermarked_str.contains("endstream"));
+    }
+
+    #[test]
+    fn test_pades_ecdsa_sign_and_verify() {
+        let dummy_pdf = b"%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n";
+        let priv_key = [11u8; 32];
+        let (signed_pdf, meta) = PadesSigner::sign_pdf(
+            dummy_pdf,
+            &priv_key,
+            "Yav Legal Authority",
+            "eIDAS PAdES-B Test",
+            "D:20261129073000Z",
+        )
+        .unwrap();
+
+        let pk_bytes = PadesSigner::decode_hex(&meta.public_key_sec1_hex).unwrap();
+        let br = PadesSigner::verify_pdf(&signed_pdf, &pk_bytes).unwrap();
+        assert_eq!(br, meta.byte_range);
+
+        let mut tampered = signed_pdf.clone();
+        tampered[5] = b'0';
+        assert!(PadesSigner::verify_pdf(&tampered, &pk_bytes).is_err());
     }
 }

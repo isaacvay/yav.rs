@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| `0.1.7` (current workspace version) | Yes |
-| `0.1.x` older releases | No — upgrade to 0.1.7 |
+| `0.2.0` (current workspace version) | Yes |
+| `0.1.x` older releases | No — upgrade to 0.2.0 |
 | Unreleased `main` | Best effort; not recommended for production |
 
 Yav is pre-1.0. Security fixes land on `main` and are released as the next
@@ -68,8 +68,7 @@ regressions matter most.
 - **Web Push**: real ES256 ECDSA VAPID JWTs and RFC 8291 `aes128gcm`
   payload encryption. Keep the VAPID private key out of source control.
 - **Escaping**: `Node::text` and `Element::attr` escape by default.
-  `Node::raw` is only safe for static trusted markup — see
-  [`docs/limitations.md`](docs/limitations.md).
+  `Node::raw` is only safe for static trusted markup.
 - **CLI**: user arguments are shell-escaped; downloaded Tailwind binaries are
   SHA-256 verified before use.
 - **Static files**: path traversal is blocked (including percent-encoded
@@ -84,12 +83,10 @@ regressions matter most.
 
 ## Known gaps
 
-Known limitations that affect the security posture are documented in
-[`docs/limitations.md`](docs/limitations.md). In particular: CSRF is enabled
+Known limitations that affect the security posture: CSRF is enabled
 by default but session revocation still requires configuring a
 `SessionRevocationList`; passkey attestation-chain validation is not
-implemented; `pdf_signer` is an HMAC integrity tag rather than a PAdES/X.509
-signature; rate limiting is optional and must be enabled explicitly. Web Push
+implemented; rate limiting is optional and must be enabled explicitly. Web Push
 endpoints are now validated by an SSRF guard (https-only, no userinfo, no
 private/loopback/link-local hosts, no redirects), but applications should
 still keep their own allowlist of trusted push services.

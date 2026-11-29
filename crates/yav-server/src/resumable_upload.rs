@@ -305,6 +305,297 @@ pub fn parse_tus_metadata(header: &str) -> HashMap<String, String> {
     map
 }
 
+// ---------------------------------------------------------------------------
+//  Upload Progress Tracking
+// ---------------------------------------------------------------------------
+
+/// Real-time upload progress information.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UploadProgress {
+    pub session_id: String,
+    pub filename: String,
+    pub total_bytes: u64,
+    pub uploaded_bytes: u64,
+    pub percent: f64,
+    pub bytes_per_sec: f64,
+    pub eta_secs: Option<f64>,
+    pub is_completed: bool,
+}
+
+impl ChunkedUploader {
+    /// Get detailed progress for a specific upload session.
+    pub fn get_progress(&self, session_id: &str) -> Option<UploadProgress> {
+        let sessions = self.sessions.read().unwrap();
+        let sess = sessions.get(session_id)?;
+        let filename = sess.metadata.get("filename").cloned().unwrap_or_default();
+        let percent = sess.progress_pct();
+        let elapsed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .saturating_sub(sess.created_at_secs);
+        let bps = if elapsed > 0 {
+            sess.current_offset as f64 / elapsed as f64
+        } else {
+            0.0
+        };
+        let eta = if bps > 0.0 && !sess.is_completed {
+            Some((sess.total_size - sess.current_offset) as f64 / bps)
+        } else {
+            None
+        };
+        Some(UploadProgress {
+            session_id: sess.id.clone(),
+            filename,
+            total_bytes: sess.total_size,
+            uploaded_bytes: sess.current_offset,
+            percent,
+            bytes_per_sec: bps,
+            eta_secs: eta,
+            is_completed: sess.is_completed,
+        })
+    }
+
+    /// Get progress for all active sessions.
+    pub fn all_progress(&self) -> Vec<UploadProgress> {
+        let sessions = self.sessions.read().unwrap();
+        sessions
+            .keys()
+            .filter_map(|id| {
+                let sess = sessions.get(id)?;
+                let filename = sess.metadata.get("filename").cloned().unwrap_or_default();
+                Some(UploadProgress {
+                    session_id: id.clone(),
+                    filename,
+                    total_bytes: sess.total_size,
+                    uploaded_bytes: sess.current_offset,
+                    percent: sess.progress_pct(),
+                    bytes_per_sec: 0.0,
+                    eta_secs: None,
+                    is_completed: sess.is_completed,
+                })
+            })
+            .collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  Storage Backend Abstraction (S3/GCS adapter pattern)
+// ---------------------------------------------------------------------------
+
+/// Storage backend for completed uploads.
+///
+/// Implementors can persist uploaded file data to local disk, S3, GCS, or any
+/// other object store. The default `LocalStorageBackend` saves to a directory.
+pub trait UploadStorageBackend: Send + Sync {
+    /// Store the completed upload data, returning the final storage path/URL.
+    fn store(
+        &self,
+        session_id: &str,
+        filename: &str,
+        data: &[u8],
+        content_type: Option<&str>,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>>;
+
+    /// Delete a previously stored file.
+    fn delete(&self, path: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    /// Generate a publicly accessible URL (or presigned URL) for the file.
+    fn public_url(&self, path: &str) -> String;
+}
+
+/// Local filesystem storage backend.
+pub struct LocalStorageBackend {
+    pub base_dir: PathBuf,
+    pub url_prefix: String,
+}
+
+impl LocalStorageBackend {
+    pub fn new(base_dir: impl Into<PathBuf>, url_prefix: impl Into<String>) -> Self {
+        Self {
+            base_dir: base_dir.into(),
+            url_prefix: url_prefix.into(),
+        }
+    }
+}
+
+impl UploadStorageBackend for LocalStorageBackend {
+    fn store(
+        &self,
+        session_id: &str,
+        filename: &str,
+        data: &[u8],
+        _content_type: Option<&str>,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let dir = self.base_dir.join(session_id);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(filename);
+        std::fs::write(&path, data)?;
+        Ok(path.to_string_lossy().to_string())
+    }
+
+    fn delete(&self, path: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    fn public_url(&self, path: &str) -> String {
+        format!("{}/{}", self.url_prefix.trim_end_matches('/'), path)
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  Image Transform Pipeline
+// ---------------------------------------------------------------------------
+
+/// Describes an image transformation operation to apply after upload.
+#[derive(Debug, Clone)]
+pub enum ImageTransform {
+    /// Resize to fit within max width × height, preserving aspect ratio.
+    Resize { max_width: u32, max_height: u32 },
+    /// Crop to exact dimensions from center.
+    CropCenter { width: u32, height: u32 },
+    /// Generate a thumbnail at the given size.
+    Thumbnail(u32),
+    /// Apply a text watermark.
+    Watermark { text: String, opacity: f32 },
+    /// Convert to a specific format.
+    ConvertFormat(String),
+}
+
+/// A pipeline of image transformations to apply after upload completion.
+#[derive(Debug, Clone, Default)]
+pub struct ImageTransformPipeline {
+    pub transforms: Vec<ImageTransform>,
+}
+
+impl ImageTransformPipeline {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add a resize step.
+    #[must_use]
+    pub fn resize(mut self, max_width: u32, max_height: u32) -> Self {
+        self.transforms.push(ImageTransform::Resize {
+            max_width,
+            max_height,
+        });
+        self
+    }
+
+    /// Add a center-crop step.
+    #[must_use]
+    pub fn crop_center(mut self, width: u32, height: u32) -> Self {
+        self.transforms
+            .push(ImageTransform::CropCenter { width, height });
+        self
+    }
+
+    /// Add a thumbnail generation step.
+    #[must_use]
+    pub fn thumbnail(mut self, size: u32) -> Self {
+        self.transforms.push(ImageTransform::Thumbnail(size));
+        self
+    }
+
+    /// Add a watermark step.
+    #[must_use]
+    pub fn watermark(mut self, text: impl Into<String>, opacity: f32) -> Self {
+        self.transforms.push(ImageTransform::Watermark {
+            text: text.into(),
+            opacity,
+        });
+        self
+    }
+
+    /// Add a format conversion step.
+    #[must_use]
+    pub fn convert(mut self, format: impl Into<String>) -> Self {
+        self.transforms
+            .push(ImageTransform::ConvertFormat(format.into()));
+        self
+    }
+
+    /// Returns true if this pipeline has no steps.
+    pub fn is_empty(&self) -> bool {
+        self.transforms.is_empty()
+    }
+
+    /// Describe the pipeline as a human-readable summary.
+    pub fn describe(&self) -> String {
+        self.transforms
+            .iter()
+            .map(|t| match t {
+                ImageTransform::Resize {
+                    max_width,
+                    max_height,
+                } => {
+                    format!("resize({max_width}×{max_height})")
+                }
+                ImageTransform::CropCenter { width, height } => {
+                    format!("crop({width}×{height})")
+                }
+                ImageTransform::Thumbnail(s) => format!("thumb({s})"),
+                ImageTransform::Watermark { text, opacity } => {
+                    format!("watermark(\"{text}\",{opacity})")
+                }
+                ImageTransform::ConvertFormat(f) => format!("convert({f})"),
+            })
+            .collect::<Vec<_>>()
+            .join(" → ")
+    }
+}
+
+/// Client-side upload progress bar script (embeddable in RSX templates).
+///
+/// Returns a `<script>` snippet that:
+/// - Shows a progress bar with percentage
+/// - Updates in real-time via XMLHttpRequest `progress` events
+/// - Supports file preview for images
+pub const UPLOAD_PROGRESS_SCRIPT: &str = r#"
+<script>
+(function() {
+    document.querySelectorAll('[data-yav-upload]').forEach(function(form) {
+        var input = form.querySelector('input[type=file]');
+        var bar = form.querySelector('.yav-upload-bar');
+        var pct = form.querySelector('.yav-upload-pct');
+        var preview = form.querySelector('.yav-upload-preview');
+        if (input && preview) {
+            input.addEventListener('change', function() {
+                if (input.files[0] && input.files[0].type.startsWith('image/')) {
+                    var reader = new FileReader();
+                    reader.onload = function(e) {
+                        preview.src = e.target.result;
+                        preview.style.display = 'block';
+                    };
+                    reader.readAsDataURL(input.files[0]);
+                }
+            });
+        }
+        form.addEventListener('submit', function(e) {
+            e.preventDefault();
+            var fd = new FormData(form);
+            var xhr = new XMLHttpRequest();
+            xhr.open(form.method || 'POST', form.action);
+            xhr.upload.addEventListener('progress', function(ev) {
+                if (ev.lengthComputable && bar && pct) {
+                    var p = Math.round((ev.loaded / ev.total) * 100);
+                    bar.style.width = p + '%';
+                    pct.textContent = p + '%';
+                }
+            });
+            xhr.onload = function() {
+                if (bar) bar.style.width = '100%';
+                if (pct) pct.textContent = 'Done!';
+            };
+            xhr.send(fd);
+        });
+    });
+})();
+</script>
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;

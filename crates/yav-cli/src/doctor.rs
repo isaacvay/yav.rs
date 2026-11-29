@@ -139,12 +139,107 @@ pub fn collect_checks(root: &Path) -> Vec<DoctorCheck> {
         });
     }
 
+    // 6. Security Audit (`cargo audit`)
+    let audit_version = Command::new("cargo").args(["audit", "--version"]).output();
+    match audit_version {
+        Ok(o) if o.status.success() => {
+            let audit_out = Command::new("cargo")
+                .args(["audit", "--quiet"])
+                .current_dir(root)
+                .output();
+            match audit_out {
+                Ok(res) if res.status.success() => {
+                    checks.push(DoctorCheck {
+                        name: "Security Audit",
+                        ok: true,
+                        detail: "cargo audit: 0 known vulnerabilities".to_string(),
+                    });
+                }
+                Ok(res) => {
+                    let stderr = String::from_utf8_lossy(&res.stderr);
+                    let stdout = String::from_utf8_lossy(&res.stdout);
+                    let summary = stdout
+                        .lines()
+                        .chain(stderr.lines())
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("vulnerabilities detected");
+                    checks.push(DoctorCheck {
+                        name: "Security Audit",
+                        ok: false,
+                        detail: format!("cargo audit reported issues: {summary}"),
+                    });
+                }
+                Err(e) => {
+                    checks.push(DoctorCheck {
+                        name: "Security Audit",
+                        ok: true,
+                        detail: format!("cargo audit skipped ({e})"),
+                    });
+                }
+            }
+        }
+        _ => {
+            checks.push(DoctorCheck {
+                name: "Security Audit",
+                ok: true,
+                detail: "cargo-audit not installed (recommended: `cargo install cargo-audit`)"
+                    .to_string(),
+            });
+        }
+    }
+
     checks
 }
 
+/// Attempt to automatically repair common missing project directories and starter files.
+pub fn apply_fixes(root: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut actions = Vec::new();
+
+    let public_dir = root.join("public");
+    if !public_dir.exists() {
+        std::fs::create_dir_all(&public_dir)?;
+        actions.push("Created missing public/ directory".to_string());
+    }
+
+    let routes_dir = root.join("src").join("routes");
+    if root.join("src").is_dir() && !routes_dir.exists() {
+        std::fs::create_dir_all(&routes_dir)?;
+        actions.push("Created missing src/routes/ directory".to_string());
+    }
+
+    let yavml = root.join("package.yavml");
+    let cargo_toml = root.join("Cargo.toml");
+    if !yavml.exists() && cargo_toml.exists() && !root.join("crates").is_dir() {
+        let name = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("yav-app");
+        let default_yavml = format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[server]\nhost = \"127.0.0.1\"\nport = 3000\n"
+        );
+        std::fs::write(&yavml, default_yavml)?;
+        actions.push("Generated default package.yavml manifest".to_string());
+    }
+
+    Ok(actions)
+}
+
 /// Execute `yav doctor`.
-pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(fix: bool) -> Result<(), Box<dyn std::error::Error>> {
     println!("\n  \x1b[1;38;2;224;89;47m//\x1b[0m \x1b[1myav doctor\x1b[0m \x1b[90m— Environment & Project Diagnostics\x1b[0m\n");
+    if fix {
+        let actions = apply_fixes(Path::new("."))?;
+        if actions.is_empty() {
+            println!(
+                "  \x1b[90mAuto-fix: no missing project directories/manifests to repair.\x1b[0m\n"
+            );
+        } else {
+            for act in actions {
+                println!("  \x1b[32m✔ [fix]\x1b[0m {act}");
+            }
+            println!();
+        }
+    }
     let checks = collect_checks(Path::new("."));
     let mut all_ok = true;
     let mut critical_failures = 0;

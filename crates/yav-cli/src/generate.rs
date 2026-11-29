@@ -37,6 +37,21 @@ pub enum GenerateTarget {
         #[arg(short, long)]
         output: Option<String>,
     },
+    /// Scaffold an admin dashboard with CRUD pages for each model
+    #[command(alias = "dashboard")]
+    Admin {
+        /// Model names to scaffold (default: all discovered models)
+        #[arg(short, long)]
+        models: Vec<String>,
+    },
+    /// AI-assisted RSX page scaffolding from a natural-language description
+    Page {
+        /// Page description (e.g. "dashboard avec 3 KPI cards et un graphique")
+        prompt: String,
+        /// Target route slug under src/routes/ (optional, inferred from prompt)
+        #[arg(short, long)]
+        route: Option<String>,
+    },
 }
 
 /// Run code generator for the selected target.
@@ -51,6 +66,10 @@ pub fn run(target: &GenerateTarget) -> Result<(), Box<dyn std::error::Error>> {
             generate_typescript(&project_root, output.clone())?
         }
         GenerateTarget::Openapi { output } => generate_openapi(&project_root, output.clone())?,
+        GenerateTarget::Admin { models } => generate_admin(&project_root, models)?,
+        GenerateTarget::Page { prompt, route } => {
+            generate_ai_page(&project_root, prompt, route.as_deref())?;
+        }
     }
 
     Ok(())
@@ -965,6 +984,385 @@ pub fn generate_openapi(
         out_path.display()
     );
     Ok(())
+}
+
+/// Scaffold an admin dashboard with CRUD pages for each discovered model.
+///
+/// Creates:
+/// - `src/routes/admin/page.rs` — admin index with links to each model
+/// - `src/routes/admin/<model>/page.rs` — list view with DataGrid
+/// - `src/routes/admin/<model>/[id].rs` — detail/edit view
+/// - `src/layouts/admin_layout.rs` — admin-specific layout with sidebar
+fn generate_admin(root: &Path, model_names: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let models = scan_api_models(root);
+    let filtered: Vec<&ScannedModel> = if model_names.is_empty() {
+        models.iter().collect()
+    } else {
+        models
+            .iter()
+            .filter(|m| model_names.iter().any(|n| n.eq_ignore_ascii_case(&m.name)))
+            .collect()
+    };
+
+    if filtered.is_empty() && model_names.is_empty() {
+        println!(
+            "\x1b[33m⚠ No models found.\x1b[0m Add `#[derive(Model)]` or \
+             `#[derive(Serialize, Deserialize)]` structs to your project first."
+        );
+        return Ok(());
+    }
+
+    // --- Admin layout ---
+    let layout_dir = root.join("src").join("layouts");
+    fs::create_dir_all(&layout_dir)?;
+    let sidebar_links: Vec<String> = filtered
+        .iter()
+        .map(|m| {
+            let snake = to_snake_case(&m.name);
+            format!(
+                r#"                    <li><a href="/admin/{snake}" class="admin-nav-link">"{}"</a></li>"#,
+                m.name
+            )
+        })
+        .collect();
+    let layout_content = format!(
+        r#"use yav::prelude::*;
+
+#[component]
+pub fn AdminLayout(children: Node) -> Node {{
+    rsx! {{
+        <html lang="en">
+            <head>
+                <meta charset="utf-8" />
+                <meta name="viewport" content="width=device-width, initial-scale=1" />
+                <title>"Yav Admin"</title>
+                <style>"
+                    body {{ font-family: system-ui, -apple-system, sans-serif; margin: 0; display: flex; min-height: 100vh; }}
+                    .admin-sidebar {{ width: 240px; background: #1a1a2e; color: #fff; padding: 1rem; }}
+                    .admin-sidebar h2 {{ font-size: 1.2rem; margin-bottom: 1.5rem; }}
+                    .admin-sidebar ul {{ list-style: none; padding: 0; }}
+                    .admin-sidebar li {{ margin-bottom: 0.5rem; }}
+                    .admin-nav-link {{ color: #a0aec0; text-decoration: none; padding: 0.5rem; display: block; border-radius: 4px; }}
+                    .admin-nav-link:hover {{ background: #2d2d44; color: #fff; }}
+                    .admin-main {{ flex: 1; padding: 2rem; background: #f7fafc; }}
+                    .admin-card {{ background: #fff; border-radius: 8px; padding: 1.5rem; box-shadow: 0 1px 3px rgba(0,0,0,0.1); margin-bottom: 1rem; }}
+                    .admin-table {{ width: 100%; border-collapse: collapse; }}
+                    .admin-table th, .admin-table td {{ padding: 0.75rem; text-align: left; border-bottom: 1px solid #e2e8f0; }}
+                    .admin-table th {{ background: #edf2f7; font-weight: 600; }}
+                    .admin-btn {{ padding: 0.5rem 1rem; border: none; border-radius: 4px; cursor: pointer; font-size: 0.875rem; }}
+                    .admin-btn-primary {{ background: #3182ce; color: #fff; }}
+                    .admin-btn-danger {{ background: #e53e3e; color: #fff; }}
+                "</style>
+            </head>
+            <body>
+                <nav class="admin-sidebar">
+                    <h2>"⚡ Yav Admin"</h2>
+                    <ul>
+                        <li><a href="/admin" class="admin-nav-link">"Dashboard"</a></li>
+{}
+                    </ul>
+                </nav>
+                <main class="admin-main">
+                    {{children}}
+                </main>
+            </body>
+        </html>
+    }}
+}}
+"#,
+        sidebar_links.join("\n")
+    );
+    let layout_path = layout_dir.join("admin_layout.rs");
+    fs::write(&layout_path, layout_content)?;
+    println!(
+        "\x1b[32m✔ Created admin layout:\x1b[0m {}",
+        layout_path.display()
+    );
+
+    // --- Admin index page ---
+    let admin_routes = root.join("src").join("routes").join("admin");
+    fs::create_dir_all(&admin_routes)?;
+
+    let model_cards: Vec<String> = filtered
+        .iter()
+        .map(|m| {
+            let snake = to_snake_case(&m.name);
+            let field_count = m.fields.len();
+            format!(
+                r#"                <div class="admin-card">
+                    <h3>"{}"</h3>
+                    <p>"{{format!("{field_count} fields")}}"</p>
+                    <a href="/admin/{snake}" class="admin-btn admin-btn-primary">"Manage"</a>
+                </div>"#,
+                m.name
+            )
+        })
+        .collect();
+
+    let index_content = format!(
+        r#"use yav::prelude::*;
+
+pub fn page() -> Node {{
+    rsx! {{
+        <h1>"Admin Dashboard"</h1>
+        <p>"{{format!("Managing {{}} models", {})}}"</p>
+        <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 1rem;">
+{}
+        </div>
+    }}
+}}
+"#,
+        filtered.len(),
+        model_cards.join("\n")
+    );
+    fs::write(admin_routes.join("page.rs"), index_content)?;
+    println!("\x1b[32m✔ Created admin index:\x1b[0m src/routes/admin/page.rs");
+
+    // --- Per-model CRUD pages ---
+    for model in &filtered {
+        let snake = to_snake_case(&model.name);
+        let model_dir = admin_routes.join(&snake);
+        fs::create_dir_all(&model_dir)?;
+
+        // List page with DataGrid
+        let header_cells: Vec<String> = model
+            .fields
+            .iter()
+            .map(|f| format!(r#"                        <th>"{}""</th>"#, f.name))
+            .collect();
+        let list_content = format!(
+            r#"use yav::prelude::*;
+
+pub fn page() -> Node {{
+    rsx! {{
+        <div class="admin-card">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
+                <h1>"{}"</h1>
+                <a href="/admin/{snake}/new" class="admin-btn admin-btn-primary">"+ New"</a>
+            </div>
+            <table class="admin-table">
+                <thead>
+                    <tr>
+{}
+                        <th>"Actions"</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    // Rows will be populated from database query
+                </tbody>
+            </table>
+        </div>
+    }}
+}}
+"#,
+            model.name,
+            header_cells.join("\n")
+        );
+        fs::write(model_dir.join("page.rs"), list_content)?;
+        println!("\x1b[32m✔ Created admin list:\x1b[0m src/routes/admin/{snake}/page.rs");
+
+        // Detail/edit page
+        let form_fields: Vec<String> = model
+            .fields
+            .iter()
+            .filter(|f| f.name != "id" && f.name != "created_at" && f.name != "updated_at")
+            .map(|f| {
+                let input_type = match f.rust_type.as_str() {
+                    "i32" | "i64" | "u32" | "u64" | "f32" | "f64" => "number",
+                    "bool" => "checkbox",
+                    _ if f.name.contains("email") => "email",
+                    _ if f.name.contains("password") => "password",
+                    _ if f.name.contains("url") || f.name.contains("link") => "url",
+                    _ if f.name.contains("date") => "date",
+                    _ => "text",
+                };
+                format!(
+                    r#"                <div style="margin-bottom: 1rem;">
+                    <label style="display: block; font-weight: 600; margin-bottom: 0.25rem;">"{}"</label>
+                    <input type="{input_type}" name="{}" style="width: 100%; padding: 0.5rem; border: 1px solid #e2e8f0; border-radius: 4px;" />
+                </div>"#,
+                    f.name, f.name
+                )
+            })
+            .collect();
+        let detail_content = format!(
+            r#"use yav::prelude::*;
+
+pub fn page() -> Node {{
+    rsx! {{
+        <div class="admin-card">
+            <h1>"Edit {}"</h1>
+            <form method="post" action="/admin/{snake}">
+{}
+                <div style="display: flex; gap: 0.5rem;">
+                    <button type="submit" class="admin-btn admin-btn-primary">"Save"</button>
+                    <a href="/admin/{snake}" class="admin-btn">"Cancel"</a>
+                </div>
+            </form>
+        </div>
+    }}
+}}
+"#,
+            model.name,
+            form_fields.join("\n")
+        );
+        fs::write(model_dir.join("[id].rs"), detail_content)?;
+        println!("\x1b[32m✔ Created admin detail:\x1b[0m src/routes/admin/{snake}/[id].rs");
+    }
+
+    println!(
+        "\n\x1b[32m✔ Admin dashboard scaffolded!\x1b[0m {} model(s) configured.",
+        filtered.len()
+    );
+    println!("  Add `mod admin;` to your routes module and use `AdminLayout` as the layout.");
+    Ok(())
+}
+
+/// Generate a complete RSX page file from a natural-language specification.
+pub fn generate_ai_page(
+    root: &Path,
+    prompt: &str,
+    explicit_route: Option<&str>,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let lower = prompt.to_ascii_lowercase();
+    let route_slug = explicit_route
+        .map(|s| s.trim_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if lower.contains("dashboard") || lower.contains("kpi") {
+                "dashboard".to_string()
+            } else if lower.contains("chat") || lower.contains("ai") {
+                "chat".to_string()
+            } else if lower.contains("login") || lower.contains("auth") {
+                "login".to_string()
+            } else if lower.contains("pricing") || lower.contains("tarif") {
+                "pricing".to_string()
+            } else {
+                "generated_page".to_string()
+            }
+        });
+
+    let safe_slug: String = route_slug
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '/' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe_slug.contains("..") {
+        return Err("Invalid route path".into());
+    }
+
+    let kpi_count = lower
+        .split_whitespace()
+        .find_map(|w| w.parse::<usize>().ok())
+        .filter(|&n| (1..=8).contains(&n))
+        .unwrap_or(3);
+
+    let wants_kpi = lower.contains("kpi")
+        || lower.contains("stat")
+        || lower.contains("metric")
+        || lower.contains("dashboard");
+    let wants_chart =
+        lower.contains("chart") || lower.contains("graph") || lower.contains("analytics");
+    let wants_table = lower.contains("table") || lower.contains("list") || lower.contains("grid");
+    let wants_chat = lower.contains("chat") || lower.contains("assistant");
+    let wants_form = lower.contains("form") || lower.contains("contact") || lower.contains("login");
+
+    let mut sections = Vec::new();
+    let mut bindings = Vec::new();
+
+    if wants_kpi {
+        let mut cards = Vec::new();
+        for i in 1..=kpi_count {
+            cards.push(format!(
+                "            <StatCard title=\"KPI #{i}\" value=\"1,240\" trend=\"+12%\" />"
+            ));
+        }
+        sections.push(format!(
+            "        <section class=\"grid grid-cols-1 md:grid-cols-{kpi_count} gap-4 mb-8\">\n{}\n        </section>",
+            cards.join("\n")
+        ));
+    }
+
+    if wants_chart {
+        bindings.push(
+            r#"    let chart_node = bar_chart("analytics-chart")
+        .points(vec![
+            ChartPoint::new("Mon", 42.0),
+            ChartPoint::new("Tue", 68.0),
+            ChartPoint::new("Wed", 91.0),
+            ChartPoint::new("Thu", 84.0),
+        ])
+        .render();"#,
+        );
+        sections.push(
+            "        <section class=\"rounded-xl border border-slate-200 dark:border-slate-800 p-6 mb-8\">\n            <h2 class=\"text-lg font-semibold mb-4\">\"Analytics Overview\"</h2>\n            {chart_node}\n        </section>".to_string(),
+        );
+    }
+
+    if wants_table {
+        sections.push(
+            "        <section class=\"rounded-xl border border-slate-200 dark:border-slate-800 p-6 mb-8\">\n            <h2 class=\"text-lg font-semibold mb-4\">\"Records\"</h2>\n            <p class=\"text-sm text-slate-500\">\"Connect your #[derive(Model)] query rows here.\"</p>\n        </section>".to_string(),
+        );
+    }
+
+    if wants_chat {
+        bindings.push(
+            r#"    let chat_node = AiChat::new("/api/ai/stream")
+        .placeholder("Ask the AI assistant...")
+        .render();"#,
+        );
+        sections.push(
+            "        <section class=\"mb-8\">\n            {chat_node}\n        </section>"
+                .to_string(),
+        );
+    }
+
+    if wants_form || sections.is_empty() {
+        sections.push(
+            "        <section class=\"max-w-lg rounded-xl border border-slate-200 dark:border-slate-800 p-6\">\n            <form method=\"post\" class=\"space-y-4\">\n                <input type=\"text\" name=\"name\" placeholder=\"Name\" required class=\"w-full rounded-lg border px-3 py-2\" />\n                <button type=\"submit\" class=\"rounded-lg bg-indigo-600 px-4 py-2 text-white font-medium\">\"Submit\"</button>\n            </form>\n        </section>".to_string(),
+        );
+    }
+
+    let title = to_title_case(&safe_slug);
+    let escaped_prompt = prompt.replace('\\', "\\\\").replace('"', "\\\"");
+    let page_rs = format!(
+        r#"//! Auto-scaffolded page from prompt
+
+use yav::prelude::*;
+
+pub fn page() -> Node {{
+{bindings}
+    rsx! {{
+        <main class="max-w-6xl mx-auto px-6 py-10">
+            <h1 class="text-3xl font-bold tracking-tight mb-2">"{title}"</h1>
+            <p class="text-slate-500 mb-8">"{escaped_prompt}"</p>
+{sections}
+        </main>
+    }}
+}}
+"#,
+        bindings = bindings.join("\n"),
+        sections = sections.join("\n"),
+    );
+
+    let target_file = root
+        .join("src")
+        .join("routes")
+        .join(format!("{safe_slug}.rs"));
+    if let Some(parent) = target_file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&target_file, page_rs)?;
+    println!(
+        "\x1b[32m✔ AI Page scaffolded:\x1b[0m {}",
+        target_file.display()
+    );
+    Ok(target_file)
 }
 
 #[cfg(test)]
