@@ -86,7 +86,18 @@ Builds your project for production:
 - Compiles the optimized Rust release binary.
 
 ```bash
+# Standard production build
 yav build
+
+# Compile for an edge runtime (Cloudflare Workers, Deno Deploy, Vercel Edge)
+yav build --edge cloudflare
+yav build --edge deno
+
+# Aggressive binary size optimization (LTO, opt-level="z", strip, optional UPX compression)
+yav build --size-opt
+
+# Scan source code and tree-shake unused SVG icons at build time
+yav build --tree-shake-icons
 ```
 
 ---
@@ -97,6 +108,9 @@ Checks crates.io, rebuilds the `yav` CLI and upgrades Yav dependencies in the cu
 ```bash
 # Update both the yav CLI and the current project (if inside a Yav project)
 yav update
+
+# Display upstream changelog highlights and breaking changes before updating
+yav update --changelog
 
 # Only check for available updates without modifying files or installing
 yav update --check
@@ -136,7 +150,7 @@ yav check
 ---
 
 ### 7. `yav generate` (alias: `yav g`)
-Scaffolds boilerplate for routes, functional components, or layouts with idiomatic conventions:
+Scaffolds boilerplate for routes, functional components, layouts, administration dashboards, or AI-generated pages:
 
 ```bash
 # Generate a new route handler in src/routes/
@@ -149,6 +163,13 @@ yav g component user-profile
 
 # Generate a layout wrapper in src/layouts/
 yav g layout AdminLayout
+
+# Scaffold a full admin CRUD panel with DataGrid, search, pagination, and modals
+yav g admin
+yav g admin --models User,Product,Order
+
+# AI-assisted page scaffolding from natural-language descriptions
+yav g page "dashboard avec 3 KPI cards, un graphique mensuel et un tableau récapitulatif" --route /analytics
 ```
 
 ---
@@ -242,14 +263,26 @@ yav codegen --openapi --output docs/api.json
 ---
 
 ### 13. `yav analyze`
-Audits your Yav application performance, bundle sizes, static assets, and readiness scorecard:
+Audits your Yav application performance, bundle sizes, static assets, dependencies, and readiness scorecard:
 
 ```bash
+# Standard project audit
 yav analyze
+
+# Inspect compiled target artifacts and per-crate bundle size breakdown
+yav analyze --bundle
+
+# Display dependency tree summary, duplicate versions, and unvetted source warnings
+yav analyze --deps
+
+# Generate a CycloneDX 1.5 Software Bill of Materials (sbom.cdx.json)
+yav analyze --sbom
+yav analyze --sbom --output target/sbom.json
 ```
 * **Route & Component Inventory**: Counts pages, dynamic parameters, and custom components.
 * **Asset & CSS Inspection**: Analyzes stylesheet size and flags unoptimized large images (> 250 KB PNG/JPG vs WebP/AVIF).
 * **Readiness Scorecard**: Verifies ETag caching, Motion runtime status, sitemap/robots, and PWA setup.
+* **Supply Chain Security**: Emits compliant CycloneDX 1.5 JSON SBOMs directly from `Cargo.lock`.
 
 ---
 
@@ -269,7 +302,7 @@ yav pwa --force
 ---
 
 ### 15. `yav test`
-Runs the test suite across the workspace or a specific package, with full argument passthrough to `cargo test`:
+Runs the test suite across the workspace or a specific package, with full argument passthrough to `cargo test` and integrated testing flags:
 
 ```bash
 # Run all tests in the workspace
@@ -286,10 +319,13 @@ yav test -p yav-server
 yav test -- --nocapture
 yav test -- --ignored
 
-# Combine filters and test binary flags
-yav test -p yav-core my_test -- --nocapture
+# Integrated testing flags
+yav test --e2e              # Run end-to-end headless browser tests
+yav test --visual           # Visual regression and pixel diff tests
+yav test --coverage         # Generate HTML code coverage reports
+yav test --snapshot         # Update/verify HTML output snapshots via insta
 ```
-* **Seamless Argument Forwarding**: All trailing arguments and options are forwarded directly to `cargo test`, supporting package selectors (`-p`), test name filters, lib/bin/test targets (`--lib`, `--test <name>`), and runtime flags (`-- --nocapture`).
+* **Seamless Argument Forwarding**: All trailing arguments and options are forwarded directly to `cargo test`.
 * **Visual Status Banner**: Prints formatted summary headers and clear success/failure indicators.
 
 ---
@@ -305,13 +341,27 @@ yav run lint
 ---
 
 ### 17. `yav deploy <target>`
-Scaffolds production deployment configurations for cloud platforms and Linux servers:
+Scaffolds production deployment configurations for cloud platforms, containers, serverless, and native cross-platform targets:
 
 ```bash
-yav deploy fly      # Generates fly.toml for Fly.io
-yav deploy shuttle  # Generates Shuttle.toml for Shuttle.rs
-yav deploy railway  # Generates railway.json for Railway.app
-yav deploy systemd  # Generates hardened <app>.service unit for Linux Systemd
+# Cloud PaaS & Containers
+yav deploy fly          # Generates fly.toml for Fly.io
+yav deploy shuttle      # Generates Shuttle.toml for Shuttle.rs
+yav deploy railway      # Generates railway.json for Railway.app
+yav deploy render       # Generates render.yaml for Render.com
+yav deploy systemd      # Generates hardened <app>.service unit for Linux Systemd
+yav deploy caddy        # Generates production Caddyfile reverse proxy
+yav deploy docker       # Multi-stage Dockerfile with Cargo layer caching
+yav deploy compose      # docker-compose.yml with Postgres & Redis services
+
+# Serverless (AWS Lambda & Cloudflare Workers)
+yav deploy serverless --provider lambda      # AWS Lambda SAM template (template.yaml)
+yav deploy serverless --provider cloudflare  # Cloudflare Worker config (wrangler.toml)
+
+# Native Desktop, Mobile & Terminal
+yav deploy tauri        # Scaffolds Tauri v2 desktop application (src-tauri/)
+yav deploy mobile       # Scaffolds native Mobile WebView bridge (mobile/)
+yav deploy tui          # Scaffolds a Ratatui-based Terminal UI runner (src/bin/tui.rs)
 ```
 
 ---
@@ -327,16 +377,21 @@ yav ext status
 ---
 
 ### 19. `yav doctor`
-Diagnoses your local environment, Rust toolchains, project health, and runtime dependencies:
+Diagnoses your local environment, Rust toolchains, project health, security vulnerabilities, and runtime dependencies:
 - **Rust Toolchain**: Verifies `rustc` and `cargo` versions in `PATH`.
 - **Manifest Health**: Validates `package.yavml` structure, package name, version, and server bindings.
 - **Standalone Tailwind CSS**: Checks whether the cached standalone binary is present or ready for download.
 - **Routes Directory**: Audits `src/routes/` for root `index.rs` or `page.rs`, layouts, and missing route endpoints.
 - **Port Availability**: Checks if the configured HTTP port (e.g. `3000`) is free or currently bound by another process.
-- **Git Repository**: Validates git tracking status and clean working tree.
+- **Security Audit**: Runs `cargo audit` in the background to detect vulnerable dependency advisories.
+- **Automatic Repair (`--fix`)**: Creates missing project directories and initializes a default manifest automatically.
 
 ```bash
+# Diagnostic report
 yav doctor
+
+# Diagnostic report with automated repair of missing directories and manifest
+yav doctor --fix
 ```
 
 ---
@@ -368,4 +423,67 @@ yav export
 
 # Custom output directory and production base URL
 yav export --output build --base-url https://mon-site.fr
+```
+
+---
+
+### 22. `yav bench`
+Runs automated performance benchmarks covering SSR rendering throughput, HTML entity escaping, and router radix trie resolution:
+
+```bash
+# Run the complete benchmark suite
+yav bench
+
+# Target specific benchmark suites
+yav bench --ssr
+yav bench --router
+```
+
+---
+
+### 23. `yav docs`
+Launches the interactive component documentation server and live code playground:
+- **Component Storybook**: Interactive gallery featuring all built-in UI components with live prop controls and code copy.
+- **Live RSX Playground**: Client-side interactive editor for prototyping RSX markup and theme tokens.
+
+```bash
+# Launch documentation server (default: port 4000)
+yav docs --serve
+yav docs --serve --port 8080
+```
+
+---
+
+### 24. `yav workspace`
+Provides first-class Cargo monorepo workspace orchestration for multi-app repositories:
+
+```bash
+# Initialize a new workspace manifest
+yav workspace init my-workspace
+
+# List all discovered member applications and packages
+yav workspace list
+
+# Build all workspace applications in parallel
+yav workspace build
+
+# Check all workspace crates simultaneously
+yav workspace check
+```
+
+---
+
+### 25. `yav migrate`
+Analyzes legacy frontend codebases and scaffolds automatic migration paths to Yav:
+- **Supported Frameworks**: Next.js (App Router & Pages Router), Leptos, and Actix-web.
+- **Route Translation**: Automatically converts file-based routes (e.g. `app/[slug]/page.tsx`) to Yav route conventions (`src/routes/[slug].rs`).
+- **Dependency & Component Mapping**: Maps React/Leptos components to corresponding `yav-ui` primitives.
+
+```bash
+# Analyze a Next.js project and output migration recommendations
+yav migrate nextjs --path ./next-app
+
+# Migrate from Leptos or Actix-web
+yav migrate leptos --path ./leptos-app
+yav migrate actix --path ./actix-app
 ```

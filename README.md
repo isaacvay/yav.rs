@@ -94,7 +94,7 @@ Everything else in this README is detail on one of those five boxes.
 
 ## Before you start
 
-This is **0.1.x**. Some parts are finished, some are library modules you mount
+This is **0.2.x**. Some parts are finished, some are library modules you mount
 yourself, and some are single-process prototypes whose names oversell them.
 The [documentation](#documentation) describes each module's scope and maturity.
 
@@ -112,17 +112,18 @@ flowchart TB
         a1["rsx! and #[component]"]
         a2["SSR, file routing, layouts, forms"]
         a3["sessions, CSRF, CSP nonces, ETag"]
+        a4["HMR, auth middleware, plugin system"]
     end
     subgraph b["Ready: you register them"]
-        b1["GraphQL, Web Push, OTLP, MCP"]
-        b2["federation, CSP reporter, metrics dashboard"]
+        b1["GraphQL & subscriptions, WebSockets, Web Push, OTLP, MCP"]
+        b2["federation, CSP reporter, metrics dashboard, PAdES signer"]
     end
     subgraph c["Local only: in-memory maps and locks"]
         c1["distributed cache / lock / outbox"]
         c2["jobs, email, replica pool, event store"]
     end
-    subgraph d["Experimental"]
-        d1["AI/RAG, pdf_signer, pdf_viewer"]
+    subgraph d["Frontier full-stack"]
+        d1["AI/RAG semantic chunking, ORM #[derive(Model)], Wasm islands"]
     end
     a --> b --> c --> d
 ```
@@ -408,19 +409,26 @@ The complete list, with props and usage, is in
 | Command | What it does |
 |---|---|
 | `yav new <name> [--check]` | Scaffold a project; `--check` verifies it with `cargo check` |
-| `yav dev` | Dev server with live reload and error overlay |
-| `yav build` | Release binary and purged CSS |
+| `yav dev` | Dev server with targeted per-crate compilation, live reload and error overlay |
+| `yav build` | Release binary, purged CSS (`--edge`, `--size-opt`, `--tree-shake-icons`) |
 | `yav export` | Static site generation into `dist/` |
 | `yav routes` | Print the resolved route table |
-| `yav doctor` | Check toolchains and project health (exits non-zero on failures) |
+| `yav doctor [--fix]` | Check toolchains, project health and run `cargo audit` (with auto-repair) |
 | `yav check` | Validate manifest and syntax |
-| `yav test` | Run the test suite |
+| `yav test` | Run the test suite (`--e2e`, `--visual`, `--coverage`, `--snapshot`) |
+| `yav bench` | Run automated SSR and router radix trie benchmarks |
+| `yav docs [--serve]` | Launch interactive component Storybook and live RSX playground |
+| `yav workspace` | Manage multi-app Cargo monorepos (`init`, `list`, `build`, `check`) |
+| `yav migrate <framework>` | Analyze and scaffold migration from Next.js, Leptos, or Actix |
+| `yav generate <target>` | Scaffold routes, components, layouts, admin CRUD dashboards, or AI pages |
 | `yav add <component>` | Add UI templates to the project |
+| `yav analyze` | Inspect routes, CSS, bundle footprint, dependencies, and generate CycloneDX 1.5 SBOM |
 | `yav codegen --ts --openapi` | Emit TypeScript interfaces and an OpenAPI 3.1 spec |
 | `yav icon search` | Query the compiled icon catalog (`list` and `info` too) |
 | `yav db` | Migrations (needs `DATABASE_URL` and a DB client) |
-| `yav deploy <target>` | Generate Fly.io, Railway, Shuttle or systemd config |
+| `yav deploy <target>` | Scaffold Docker, Compose, SAM, Fly.io, Railway, Shuttle, Tauri, or Mobile config |
 | `yav ext install` | Install the editor extension (`status` inspects it) |
+| `yav update` | Update CLI and project dependencies with `--changelog` highlight extraction |
 
 The complete command list is in [`docs/cli.md`](docs/cli.md). `yav codegen --ts`
 emits framework and route types; it does not parse arbitrary Rust structs.

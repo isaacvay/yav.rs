@@ -16,7 +16,7 @@ bundle for validation and CI, not a recommended production default.
 
 ```toml
 [dependencies]
-yav = { version = "0.1.8", features = ["sqlite", "validation", "smtp"] }
+yav = { version = "0.2.0", features = ["sqlite", "validation", "smtp"] }
 ```
 
 ```bash
@@ -72,8 +72,7 @@ enabled; the `roadmap` module itself is always present and may be empty.
   helpers in `yav::server::otel` remain unchanged.
 - **`tagged-cache` is process-local.** It is not a distributed cache and does
   not coordinate invalidation across nodes.
-- **`oauth` stops at the access token.** Full OIDC `id_token` signature and
-  claims validation is not wired on top of the OAuth client.
+- **`oauth` & OIDC:** In addition to OAuth2 token exchange, full OIDC discovery and `id_token` verification (`ES256`/`HS256`) is built into `yav_server::auth::validate_oidc_id_token`.
 - **`icon-minify` performs compile-time allowlist pruning** when
   `YAV_ICON_ALLOWLIST` is non-empty, omitting unlisted icons from the compiled
   `IconData` slices.

@@ -317,3 +317,31 @@ Yav implements Google Zanzibar-style relationship-based access control ([`yav_se
 - **Transitive Permission Resolution**: Evaluates complex authorization paths (e.g. `user` in `team` that owns `organization` that owns `project` that contains `document`) in sub-millisecond memory-bounded traversals.
 - **Fail-Safe Default**: Any undefined relationship or unresolvable tuple path evaluates strictly to `false` (Deny by default).
 
+---
+
+## 17. Unified Authentication Middleware & OIDC Discovery (`yav-server::auth`)
+
+Yav v0.2.0 introduces a modular, enterprise-grade authentication pipeline:
+- **Strategy Pipeline (`AuthStrategy`)**: Supports session cookies, JWT Bearer tokens, API keys, and OAuth2/OIDC providers.
+- **User-Specific Rate Limiting (`UserRateLimiter`)**: Throttles abusive authenticated accounts regardless of IP rotation or proxy hopping.
+- **OpenID Connect Discovery & Token Validation (`validate_oidc_id_token`)**:
+  - Automatically fetches OIDC provider configurations from `/.well-known/openid-configuration`.
+  - Verifies `id_token` JWT signatures against JWKS keys using `ES256` or `HS256`.
+  - Enforces issuer, audience, and expiration constraints.
+
+---
+
+## 18. Cryptographic PAdES PDF Digital Signatures (`yav-server::pdf_signer`)
+
+Yav includes native digital signing conforming to the ISO 32000 PDF standard:
+- **PAdES Baseline**: Generates cryptographic ECDSA P-256 signatures over byte-range structures (`/ByteRange [0 offset1 offset2 len2]`).
+- **Tamper Evidence**: Any post-signing alteration to the document invalidates the byte-range hash check.
+- **Self-Contained Verification**: Embeds standard `/Type /Sig` and `/Filter /Adobe.PPKLite` dictionaries recognized by Adobe Acrobat and standard PDF viewers without external C libraries.
+
+---
+
+## 19. Supply Chain Security & Automated Vulnerability Auditing
+
+- **Automated Dependency Auditing (`yav doctor --fix`)**: Runs `cargo audit` to scan dependencies against the RustSec Advisory Database and flags known vulnerabilities in CI or local environments.
+- **Software Bill of Materials (`yav analyze --sbom`)**: Automatically extracts and serializes the complete dependency graph into standard CycloneDX 1.5 JSON (`sbom.cdx.json`), fulfilling enterprise compliance and FedRAMP supply-chain mandates.
+

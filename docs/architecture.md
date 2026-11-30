@@ -379,6 +379,80 @@ In-memory broadcast channel allowing async server events, background tasks, or p
   - Applies forward migrations (`yav db migrate`) and rolls back previous steps (`yav db rollback`).
   - Computes and verifies SHA-256 checksums in the `_yav_migrations` journal table to guarantee migration history immutability.
 
+### 47. Targeted Hot Module Replacement & Incremental Recompilation (`yav-cli::dev`, `reload`)
+- Sub-second hot-reload developer experience:
+  - Per-crate change detection (`detect_crate_from_path()`) targeting `cargo check -p <crate>` before restarting the server.
+  - Client reload runtime restores cursor selection, synchronizes dynamic `<meta>` tags, and applies smooth morph opacity transitions without losing DOM focus.
+
+### 48. Typed Server Actions & Client-Side Fetch Generator (`yav-macros`, `yav-server::action`)
+- `#[server]` functions automatically emit companion JavaScript client fetchers (`{fn_name}_fetch_js()`):
+  - Provides type-safe async remote procedure calls from client-side scripts.
+  - Progressive enhancement fallback: functions transparently accept standard HTML form POST submissions when JavaScript is disabled.
+
+### 49. Declarative ORM & QueryBuilder (`yav-macros::model_derive`, `yav-server::db`)
+- `#[derive(Model)]` macro generates clean CRUD operations and type-safe query builders:
+  - Model attributes: `#[table("users")]`, `#[primary_key]`, `#[has_many]`, `#[belongs_to]`, and `#[many_to_many]`.
+  - Dynamic `{Struct}QueryBuilder` for fluent query composition (`User::query().where_eq("status", "active").limit(10)`).
+  - Declarative transaction handling with `#[transactional]` on server handlers.
+
+### 50. Cryptographic PAdES Digital PDF Signatures (`yav-server::pdf_signer`)
+- Full ISO 32000-compliant PDF digital signatures:
+  - Uses ECDSA P-256 signatures over byte-range tables (`/ByteRange [offset length ...]`).
+  - Creates self-contained `/Type /Sig` dictionary structures with DER-encoded signatures verifiable in Adobe Acrobat and standard PDF viewers.
+
+### 51. Enterprise OIDC & Unified Authentication Middleware (`yav-server::auth`)
+- Modern plug-and-play authentication layer:
+  - Flexible strategy pipeline (`AuthConfig`, `AuthStrategy`): session cookies, JWT Bearer tokens, and OAuth2/OIDC.
+  - Per-user sliding-window rate limiting (`UserRateLimiter`) distinct from IP-based rate limiting.
+  - OpenID Connect discovery and cryptographic `id_token` verification (`validate_oidc_id_token` supporting `ES256` and `HS256`).
+
+### 52. WebSocket Pub/Sub Topic Channels (`yav-server::ws`)
+- High-throughput named pub/sub channels (`WsChannels`):
+  - Real-time topic subscription (`subscribe`, `publish`, `remove`).
+  - Instant server-to-client live HTML swapping via TurboStream frames over WebSockets.
+
+### 53. Advanced GraphQL Engine & SDL Parsing (`yav-server::graphql`)
+- Schema Definition Language (SDL) first-class parser (`parse_sdl`, `schema_from_sdl`).
+- Real-time GraphQL Subscriptions (`GraphQlSubscriptions`) for streaming query updates over WebSockets.
+- `DataLoader<K, V>` pattern with batching queue (`PendingBatch`) to eliminate N+1 database queries.
+
+### 54. Resumable Uploads & On-the-Fly Image Transformation (`yav-server::resumable_upload`)
+- Disk-spooled chunked upload backend with real-time progress callbacks (`UploadProgress`).
+- Pure-Rust `ImageTransformPipeline` performing responsive downsampling, cropping, and format conversion directly during upload processing.
+
+### 55. Modular Plugin System (`yav-server::plugin`)
+- Pluggable extension framework via `YavPlugin` and `PluginRegistry`:
+  - Lifecycle hooks: `on_startup`, `on_shutdown`, `on_request`, `on_response`, and `on_error`.
+  - Seamlessly mounted directly on `YavApp::plugin()`.
+
+### 56. Design Tokens & Multi-Theme System (`yav-core::theme`)
+- Unified `DesignTokens` data structure generating standard CSS custom properties.
+- Automatic dark-mode overrides and client toggle script (`THEME_TOGGLE_SCRIPT`).
+- Scoped component styling (`ScopedStyle`) and variants builder (`ComponentVariants`).
+
+### 57. Complete Internationalization (i18n) Suite (`yav-core::i18n`)
+- URL locale prefixing and detection (`i18n_path()`, `extract_locale_from_path()`).
+- Automatic text direction classification (`is_rtl_locale()`, `locale_dir()`) for Arabic/Hebrew scripts.
+- ICU pluralization formatting (`plural_icu()`) and static key extraction from RSX templates.
+
+### 58. Integrated Browser DevTools Bridge (`yav-ui::devtools`)
+- In-browser debugging interface accessible via `window.__YAV_DEVTOOLS__`.
+- Real-time inspection of route resolutions, signal scopes, active islands, and performance metrics.
+
+### 59. AI RAG Pipeline & Semantic Chunking (`yav-server::ai`)
+- Intelligent document chunking (`SemanticChunker`) with paragraph boundaries and character overlap.
+- Zero-external-dependency local embeddings (`LocalHashEmbedder`) using 128-dimensional locality-sensitive hashing.
+- Reciprocal Rank Fusion hybrid reranking (`rerank_hybrid`) and verified source attribution (`CitedAnswer`).
+- Client streaming response consumer (`yav:ai-stream`).
+
+### 60. Cross-Platform Deployments & Native Runners (`yav-cli::deploy`)
+- Universal deployment generator:
+  - Multi-stage Dockerfile and Docker Compose stacks.
+  - Serverless AWS Lambda SAM templates and Cloudflare Workers.
+  - Native desktop scaffolding for Tauri v2 (`src-tauri/`).
+  - Native mobile WebView bridge (`mobile/`).
+  - High-performance Terminal UI (TUI) runner using Ratatui (`src/bin/tui.rs`).
+
 
 
 

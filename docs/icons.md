@@ -15,13 +15,13 @@ Lucide-style set (~1,900 variants). Select what you need in `Cargo.toml`:
 
 ```toml
 # Default: Classic only
-yav = "0.1.8"
+yav = "0.2.0"
 
 # All three families (~13,600 variants)
-yav = { version = "0.1.7", features = ["full-icons"] }
+yav = { version = "0.2.0", features = ["full-icons"] }
 
 # Or mix and match
-yav = { version = "0.1.7", features = ["system-icons"] }
+yav = { version = "0.2.0", features = ["system-icons"] }
 ```
 
 Available features: `classic-icons` (default), `minimal-icons`, `system-icons`
