@@ -141,7 +141,7 @@ jobs:
         run: cargo run -p yav-cli --locked -- analyze --sbom --output sbom.cdx.json
 
       - name: Upload benchmark & SBOM artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: yav-ci-metrics-and-sbom
           path: |
