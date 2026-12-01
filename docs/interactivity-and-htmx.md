@@ -22,7 +22,7 @@ pub fn CounterButton(count: u32) -> Node {
                 hx-swap="outerHTML"
                 class="px-4 py-2 bg-primary text-white rounded-lg hover:opacity-90 transition"
             >
-                +1 Incrémenter
+                +1 Increment
             </button>
         </div>
     }
@@ -71,8 +71,8 @@ use yav::prelude::*;
 pub async fn user_profile(htmx: HtmxRequest) -> impl IntoResponse {
     let user_card = rsx! {
         <div class="card p-6">
-            <h2>Profil Utilisateur</h2>
-            <p>Contenu dynamique du profil</p>
+            <h2>User Profile</h2>
+            <p>Dynamic profile content</p>
         </div>
     };
 
@@ -81,7 +81,7 @@ pub async fn user_profile(htmx: HtmxRequest) -> impl IntoResponse {
         HtmlFragment::new(user_card).into_response()
     } else {
         // Return complete page with navigation and head for direct URL navigation
-        HtmlPage::new(user_card).title("Profil").into_response()
+        HtmlPage::new(user_card).title("Profile").into_response()
     }
 }
 ```
@@ -90,7 +90,7 @@ pub async fn user_profile(htmx: HtmxRequest) -> impl IntoResponse {
 
 ## 4. Native Zero-JS Micro-Actions
 
-Yav v0.1.5 introduces a ultra-compact (<2KB), zero-dependency client micro-runtime embedded in `yav-core`. You write declarative `yav:*` attributes directly on HTML tags in `rsx!` without writing a single line of JavaScript.
+Yav includes an ultra-compact (<2KB), zero-dependency client micro-runtime embedded in `yav-core`. You write declarative `yav:*` attributes directly on HTML tags in `rsx!` without writing a single line of JavaScript.
 
 ### A. Popovers, Drawers, Modals & Menus
 Toggle elements, close on outside clicks, and automatically dismiss on window resize:
@@ -116,7 +116,7 @@ rsx! {
         >
             <nav>
                 <a href="/dashboard">"Dashboard"</a>
-                <a href="/settings">"Paramètres"</a>
+                <a href="/settings">"Settings"</a>
             </nav>
         </dialog>
     </div>
@@ -132,7 +132,7 @@ Bind global keyboard shortcuts to open modals, trigger searches, or navigate:
 rsx! {
     // Pressing Cmd+K (Mac) or Ctrl+K (Windows/Linux) opens the command palette
     <button yav:toggle="search-modal" yav:hotkey="cmd+k" class="search-trigger">
-        <span>"Rechercher..."</span>
+        <span>"Search..."</span>
         <kbd>"⌘K"</kbd>
     </button>
 }
@@ -145,8 +145,8 @@ Native clipboard copying with instantaneous button feedback and toast notificati
 rsx! {
     <button
         yav:copy="cargo install yav-cli"
-        yav:copy-label="Copié !"
-        yav:toast="Commande copiée dans le presse-papiers"
+        yav:copy-label="Copied!"
+        yav:toast="Command copied to clipboard"
         class="copy-btn"
     >
         "cargo install yav-cli"
@@ -188,7 +188,7 @@ rsx! {
             yav:filter="input" 
             yav:filter-target=".project-card" 
             yav:filter-empty="#no-results"
-            placeholder="Filtrer les projets..." 
+            placeholder="Filter projects..." 
         />
 
         <div class="projects">
@@ -197,7 +197,7 @@ rsx! {
         </div>
 
         <p id="no-results" hidden class="text-gray-500">
-            "Aucun projet trouvé."
+            "No projects found."
         </p>
     </div>
 }
@@ -243,7 +243,7 @@ let hub = WsBroadcast::new(64);
 // When an event occurs on the server, push a targeted HTML swap:
 let alert_badge = rsx! {
     <span class="badge bg-green-500 text-white animate-pulse">
-        "Nouveau message reçu"
+        "New message received"
     </span>
 };
 
@@ -281,9 +281,9 @@ use yav::prelude::*;
 
 #[derive(FromFormData, ApiSchema)]
 pub struct CreateArticleForm {
-    #[form(required = "Le titre est requis", min = 3)]
+    #[form(required = "Title is required", min = 3)]
     pub title: String,
-    #[form(required = "Le contenu est requis")]
+    #[form(required = "Content is required")]
     pub content: String,
     pub published: bool,
 }
@@ -293,12 +293,13 @@ pub struct CreateArticleForm {
 // 2. pub const fn create_article_url() -> &'static str ("/_actions/create-article")
 // 3. pub fn create_article_handler() -> BoxedHandler
 // 4. pub fn register_create_article(app: YavApp) -> YavApp
+// 5. pub fn create_article_fetch_js() -> &'static str (client JS fetch wrapper)
 #[server("/_actions/create-article")]
 pub async fn create_article(input: CreateArticleForm) -> HtmlFragment {
     // Business logic executed safely on the server
     HtmlFragment::new(rsx! {
         <div class="alert alert-success">
-            "Article créé : " {input.title}
+            "Article created: " {input.title}
         </div>
     })
 }
@@ -308,10 +309,10 @@ pub async fn create_article(input: CreateArticleForm) -> HtmlFragment {
 
 ### B. Declarative Validation (`#[derive(FromFormData)]`)
 Eliminates manual validation code. Supported field attributes:
-- `#[form(required = "Message d'erreur")]`
-- `#[form(email = "Format email invalide")]`
-- `#[form(min = 6, message = "Au moins 6 caractères requis")]`
-- `#[form(max = 120, message = "Au maximum 120 caractères")]`
+- `#[form(required = "Error message")]`
+- `#[form(email = "Invalid email format")]`
+- `#[form(min = 6, message = "At least 6 characters required")]`
+- `#[form(max = 120, message = "At most 120 characters allowed")]`
 - Checkboxes / Booleans automatically parsed from `"true"`, `"1"`, `"on"`, `"yes"`.
 
 ### C. OpenAPI & TypeScript Schema Generation (`#[derive(ApiSchema)]`)

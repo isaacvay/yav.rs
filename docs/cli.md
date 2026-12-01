@@ -12,11 +12,11 @@ Scaffolds a new Yav web project with Tailwind CSS, file-based routes, and recomm
 Without `--check`, the command reports the project as created but **not compiled**. Pass `--check` to run `cargo check` inside the generated directory before reporting success; it exits non-zero if the project does not build. Verification is opt-in because a fresh scaffold resolves its `yav` dependency from the registry and may need network access.
 
 ```bash
-yav new mon-application
-cd mon-application
+yav new my-app
+cd my-app
 
 # or verify the generated project immediately:
-yav new mon-application --check
+yav new my-app --check
 ```
 
 ---
@@ -69,9 +69,9 @@ use crate::components::AuthCard;
 
 rsx! {
     <AuthCard 
-        title="Connexion" 
-        subtitle="Accédez à votre espace membre" 
-        submit_label="Se connecter" 
+        title="Sign In" 
+        subtitle="Access your member dashboard" 
+        submit_label="Log In" 
     />
 }
 ```
@@ -169,7 +169,7 @@ yav g admin
 yav g admin --models User,Product,Order
 
 # AI-assisted page scaffolding from natural-language descriptions
-yav g page "dashboard avec 3 KPI cards, un graphique mensuel et un tableau récapitulatif" --route /analytics
+yav g page "dashboard with 3 KPI cards, a monthly revenue chart and a summary table" --route /analytics
 ```
 
 ---
@@ -422,7 +422,7 @@ Performs **Static Site Generation (SSG)**, crawling and rendering all static rou
 yav export
 
 # Custom output directory and production base URL
-yav export --output build --base-url https://mon-site.fr
+yav export --output build --base-url https://my-site.com
 ```
 
 ---

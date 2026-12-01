@@ -1,6 +1,6 @@
 # Zero-JS Declarative Interactivity & Motion Engine
 
-Yav v0.1.5 introduces a groundbreaking architecture for rich modern web interfaces: **Zero-JS client interactivity powered by native Rust components and declarative HTML5 attributes**.
+Yav introduces a groundbreaking architecture for rich modern web interfaces: **Zero-JS client interactivity powered by native Rust components and declarative HTML5 attributes**.
 
 You can build drawers, modals, command palettes, 3D tilt cards, cursor-following spotlights, magnetic buttons, physical spring gestures, scroll-spy table-of-contents, animated count-ups, and reactive calculators **without writing a single line of JavaScript**.
 
@@ -41,7 +41,7 @@ rsx! {
         >
             <nav>
                 <a href="/docs">"Documentation"</a>
-                <a href="/pricing">"Tarifs"</a>
+                <a href="/pricing">"Pricing"</a>
             </nav>
         </dialog>
     </div>
@@ -58,7 +58,7 @@ rsx! {
 ```rust
 rsx! {
     <button yav:toggle="search-palette" yav:hotkey="cmd+k" class="hotkey-btn">
-        <span>"Rechercher"</span>
+        <span>"Search"</span>
         <kbd>"⌘K"</kbd>
     </button>
 }
@@ -70,8 +70,8 @@ rsx! {
 rsx! {
     <button
         yav:copy="cargo install yav-cli"
-        yav:copy-label="Copié !"
-        yav:toast="Commande copiée dans le presse-papiers"
+        yav:copy-label="Copied!"
+        yav:toast="Command copied to clipboard"
         class="copy-btn"
     >
         "cargo install yav-cli"
@@ -111,7 +111,7 @@ rsx! {
             yav:filter="input" 
             yav:filter-target=".component-item" 
             yav:filter-empty="#empty-msg"
-            placeholder="Filtrer les composants..." 
+            placeholder="Filter components..." 
         />
 
         <div class="list">
@@ -119,7 +119,7 @@ rsx! {
             <div class="component-item" data-filter="Card Surface Layout">"Card"</div>
         </div>
 
-        <p id="empty-msg" hidden>"Aucun composant correspondant."</p>
+        <p id="empty-msg" hidden>"No matching components."</p>
     </div>
 }
 ```
@@ -144,17 +144,17 @@ The cursor runtime (~1.3 KB) tracks pointer position using passive `requestAnima
 rsx! {
     // Basic CSS variables injection
     <div yav:cursor="vars" class="interactive-card">
-        <h3>"Coordonnées CSS Réactives"</h3>
+        <h3>"Reactive CSS Coordinates"</h3>
     </div>
 
     // 3D Tilt with elastic physics
     <div yav:cursor="tilt" yav:tilt-max="12" class="tilt-card">
-        <h3>"Perspective 3D"</h3>
+        <h3>"3D Perspective"</h3>
     </div>
 
     // Magnetic attraction to cursor
     <button yav:cursor="magnetic" yav:magnetic-strength="0.4" class="magnetic-btn">
-        "Aimanté"
+        "Magnetic"
     </button>
 }
 ```
@@ -168,12 +168,12 @@ use yav::ui::{CursorSpotlight, TiltPlate, Magnetic, CursorFollower};
 rsx! {
     <CursorSpotlight radius_px={450} color="rgba(224, 89, 47, 0.15)">
         <TiltPlate max_deg={10.0} glare=true class="p-8 rounded-2xl border">
-            <h2>"Carte Interactive à Effet Spotlight"</h2>
-            <p>"Le halo suit le pointeur et la carte s'incline en 3D."</p>
+            <h2>"Interactive Spotlight Card"</h2>
+            <p>"The spotlight halo follows the pointer while the card tilts in 3D."</p>
 
             <Magnetic strength={0.35}>
                 <button class="btn btn-primary mt-4">
-                    "Bouton Magnétique"
+                    "Magnetic Button"
                 </button>
             </Magnetic>
         </TiltPlate>

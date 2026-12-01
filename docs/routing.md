@@ -106,15 +106,15 @@ pub struct InviteTeamMember {
 #[server("/_actions/invite-user")]
 pub async fn invite_user(input: InviteTeamMember) -> HtmlFragment {
     HtmlFragment::new(rsx! {
-        <div class="alert alert-success">"Invitation envoyée à " {input.email}</div>
+        <div class="alert alert-success">"Invitation sent to " {input.email}</div>
     })
 }
 
 pub async fn get() -> HtmlPage {
     HtmlPage::new(rsx! {
         <form method="POST" action={invite_user_url()}>
-            <input name="email" type="email" placeholder="collègue@entreprise.com" />
-            <button type="submit">"Inviter"</button>
+            <input name="email" type="email" placeholder="colleague@company.com" />
+            <button type="submit">"Invite"</button>
         </form>
     })
 }
@@ -399,8 +399,8 @@ let app = YavApp::new()
     // Cache the /explore page HTML for 60 seconds
     .get_cached("/explore", Duration::from_secs(60), || async {
         HtmlPage::new(rsx! {
-            <h1>"Catalogue Exploratoire"</h1>
-            <p>"Contenu calculé une seule fois toutes les 60 secondes."</p>
+            <h1>"Explore Catalog"</h1>
+            <p>"Content computed once every 60 seconds."</p>
         })
     });
 ```
@@ -432,7 +432,7 @@ let app = YavApp::new()
         let config = use_state::<SiteConfig>().expect("SiteConfig injected");
         HtmlPage::new(rsx! {
             <h1>{config.site_title}</h1>
-            <p>"Contactez-nous à: " {config.support_email}</p>
+            <p>"Contact us at: " {config.support_email}</p>
         })
     });
 ```

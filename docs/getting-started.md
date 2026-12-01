@@ -149,7 +149,7 @@ favicon = "public/favicon.ico"
 | `class:active={bool}` | Class directive | `class:active={is_active}` |
 | `attr={expr}` | Expression attribute | `id={my_id}` |
 | `disabled` | Short boolean attribute | `<input disabled required />` |
-| `"text"` | Text content (no quotes needed for plain text) | `<h1>Titre</h1>` or `"Hello"` |
+| `"text"` | Text content (no quotes needed for plain text) | `<h1>Title</h1>` or `"Hello"` |
 | `{expr}` | Rust expression | `{format!("Hi {}", name)}` |
 | `if cond { } else { }` | Native control flow | `if is_admin { <Badge /> }` |
 | `for x in iter { }` | Native iteration | `for item in items { <li>{item}</li> }` |

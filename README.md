@@ -25,15 +25,15 @@
 
 ---
 
-Yav is a small web framework for server-rendered HTML. Components are Rust
-functions; `rsx!` gives them a JSX-like syntax and expands them into a `Node`
+Yav is a modern, enterprise-grade full-stack web framework for Rust. Components are Rust
+functions; `rsx!` gives them a JSX-like syntax and expands them into an optimized `Node`
 tree at compile time. At request time the renderer walks that tree and escapes
 each value according to where it lands: text, attributes, URLs, `style`,
 `srcdoc`, and JSON-LD blocks all have different rules. Routes come from the
 directory layout. The CLI handles project scaffolding, a standalone Tailwind
-binary, asset hashing, and static export.
+binary, asset hashing, database migrations, and production cloud deployments.
 
-The HTTP layer is [Axum](https://github.com/tokio-rs/axum). There is no
+The HTTP layer is powered by [Axum](https://github.com/tokio-rs/axum). There is no
 JavaScript bundler, no hydration runtime to install, and nothing that needs
 Node.js.
 
@@ -51,7 +51,7 @@ anyway. If you are coming from Next.js or Remix, the routing and component
 model will look familiar, but `node_modules` will not appear in your project.
 
 The difference is easier to see side by side. This is a rough map, not a
-benchmark, and the JS ecosystem is far more mature than a 0.1.x Rust project:
+benchmark, and the JS ecosystem is far more mature than a 0.2.x Rust project:
 
 | | Bare Axum | Typical JS full-stack | Yav |
 |---|---|---|---|
@@ -275,7 +275,7 @@ use yav::ui::{Button, Motion, MotionState, Transition};
 pub fn Hero() -> Node {
     let title = Motion::new()
         .child(rsx! {
-            <h1 class="text-5xl font-black">"Vitesse & Élégance"</h1>
+            <h1 class="text-5xl font-black">"Speed & Elegance"</h1>
         })
         .initial(MotionState::new().opacity(0.0).y(20.0).scale(0.95))
         .animate(MotionState::new().opacity(1.0).y(0.0).scale(1.0))
@@ -284,7 +284,7 @@ pub fn Hero() -> Node {
     rsx! {
         <main class="min-h-screen p-12">
             {title}
-            <Button variant="primary">"Explorer le catalogue"</Button>
+            <Button variant="primary">"Explore Components"</Button>
         </main>
     }
 }

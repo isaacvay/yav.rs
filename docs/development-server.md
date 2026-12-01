@@ -38,13 +38,13 @@ Options:
 The development server automatically classifies changes:
 - **CSS-only changes**: Triggers the standalone Tailwind CLI and dispatches a lightweight `CssReload` event to swap stylesheet links in the DOM without losing JavaScript state or scroll position.
 - **Static assets**: Reloads the browser when files in `public/` are added or changed.
-- **Rust code changes**: Automatically triggers `cargo run`, tracks compilation progress, kills previous processes cleanly across all platforms (Windows process tree termination via `taskkill`, Unix/Linux/macOS process group termination via POSIX signals), and triggers DOM morphing.
+- **Rust code changes**: Automatically identifies the modified crate (`detect_crate_from_path()`) and runs a targeted incremental `cargo check -p <crate>` before restarting the server binary cleanly across all platforms (Windows process tree termination via `taskkill`, Unix/Linux/macOS process group termination via POSIX signals), then triggers DOM morphing.
 
 ### 2. State-Preserving DOM Morphing
 
-When a page reload event fires, the client script fetches the newly rendered HTML from the server and performs a structural **DOM morphing** pass (`morphElement`):
-- Text and element attributes are diffed and updated in-place.
-- Form inputs and textareas that are currently focused or filled retain their user values.
+When a page reload event fires, the client script fetches the newly rendered HTML from the server and performs a structural **DOM morphing** pass (`morphElement`) with smooth opacity transitions:
+- Text, element attributes, and dynamic `<meta>` tags in `<head>` are diffed and updated in-place.
+- Form inputs and textareas that are currently focused or filled retain their user values, as well as cursor and text selection ranges (`selectionStart` / `selectionEnd`).
 - Checkboxes and radio buttons retain their checked state.
 
 ### 3. Dark-Mode Compiler Error Overlay

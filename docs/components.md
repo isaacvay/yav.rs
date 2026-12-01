@@ -78,8 +78,8 @@ pub fn Panel(title: String, children: Vec<Node>) -> Node {
 
 // Usage:
 rsx! {
-    <Panel title="Mon Panneau">
-        <p>Contenu enfant directement imbriqué</p>
+    <Panel title="My Panel">
+        <p>Child content directly nested</p>
     </Panel>
 }
 ```
@@ -89,15 +89,15 @@ Just like in JSX/HTML, you don't need quotes around regular text:
 ```rust
 rsx! {
     <div class="container">
-        <h1>Bienvenue sur Yav</h1>
-        <p>Compteur: {count}</p>
-        <button class="btn btn-primary">Voir détails</button>
+        <h1>Welcome to Yav</h1>
+        <p>Counter: {count}</p>
+        <button class="btn btn-primary">View Details</button>
     </div>
 }
 ```
 
 #### E. Native `if` and `for` Control Flow (No Closure Hack Required)
-In Yav v0.1.5, you write standard Rust control flow directly inside `rsx!` without needing curly braces or `.iter().map(...)` closures:
+In Yav, you write standard Rust control flow directly inside `rsx!` without needing curly braces or `.iter().map(...)` closures:
 
 ```rust
 let is_logged_in = true;
@@ -106,9 +106,9 @@ let roles = ["Admin", "Maintainer", "Author"];
 rsx! {
     <div class="user-panel">
         if is_logged_in {
-            <span class="status online">"Connecté"</span>
+            <span class="status online">"Online"</span>
         } else {
-            <a href="/login" class="btn">"Se connecter"</a>
+            <a href="/login" class="btn">"Log In"</a>
         }
 
         <ul class="role-list">
@@ -173,11 +173,11 @@ Declare page titles, canonical links, and Open Graph tags anywhere in your compo
 rsx! {
     <main>
         <Head>
-            <title>"Page de Paramètres | Yav"</title>
-            <meta name="description" content="Gérez votre compte et préférences." />
+            <title>"Settings Page | Yav"</title>
+            <meta name="description" content="Manage your account and preferences." />
             <link rel="canonical" href="https://yav.rs/settings" />
         </Head>
-        <h1>"Paramètres"</h1>
+        <h1>"Settings"</h1>
     </main>
 }
 ```
@@ -377,8 +377,8 @@ rsx! {
 RSX seamlessly parses colon-separated attributes for client directives, XML namespaces, and island hydration:
 ```rust
 rsx! {
-    <div client:load client:visible="true" xml:lang="fr">
-        "Contenu avec directives de réhydratation"
+    <div client:load client:visible="true" xml:lang="en">
+        "Content with rehydration directives"
     </div>
 }
 ```
@@ -473,21 +473,21 @@ use yav::ui::{Form, FormField, Button};
 rsx! {
     <Form action="/api/register" method="post" class="space-y-4 max-w-md">
         <FormField 
-            label="Adresse Email" 
+            label="Email Address" 
             name="email" 
             input_type="email" 
-            placeholder="vous@domaine.com" 
+            placeholder="you@domain.com" 
             required=true 
             error={errors.first("email").map(str::to_string)}
         />
         <FormField 
-            label="Mot de passe" 
+            label="Password" 
             name="password" 
             input_type="password" 
-            help="8 caractères minimum." 
+            help="8 characters minimum." 
             required=true 
         />
-        <Button btn_type="submit" variant="primary">"Créer mon compte"</Button>
+        <Button btn_type="submit" variant="primary">"Create Account"</Button>
     </Form>
 }
 ```
@@ -503,7 +503,7 @@ rsx! {
     <body>
         <main>
             <Link href="/dashboard" prefetch=true class="text-blue-600 hover:underline">
-                "Accéder au Dashboard"
+                "Go to Dashboard"
             </Link>
         </main>
         {client_router_script()}
@@ -547,8 +547,8 @@ rsx! {
     <ToastContainer position="bottom-right">
         <Toast 
             level=ToastLevel::Success 
-            title="Succès" 
-            message="Vos modifications ont été enregistrées avec succès !" 
+            title="Success" 
+            message="Your changes have been saved successfully!" 
         />
     </ToastContainer>
     {toast_script()}
@@ -568,11 +568,11 @@ rsx! {
 
         // Accessible collapsible FAQ accordion
         <Accordion>
-            <AccordionItem title="Pourquoi choisir Yav ?" open=true>
-                "Yav combine la sécurité mémoire et la rapidité de Rust avec l'ergonomie de Next.js."
+            <AccordionItem title="Why choose Yav?" open=true>
+                "Yav combines Rust's memory safety and performance with the ergonomics of Next.js."
             </AccordionItem>
-            <AccordionItem title="Comment fonctionne le streaming SSR ?">
-                "Le premier chunk part en moins de 5ms, puis les blocs asynchrones remplacent les squelettes."
+            <AccordionItem title="How does streaming SSR work?">
+                "The first chunk arrives in under 5ms, then async blocks replace skeletons."
             </AccordionItem>
         </Accordion>
     </div>
@@ -642,8 +642,8 @@ rsx! {
         <Tooltip 
             placement=Placement::Top 
             delay_ms=150 
-            trigger=Button::new("Survoler moi")
-            content="Informations complémentaires utiles"
+            trigger=Button::new("Hover me")
+            content="Additional useful information"
         />
 
         // Interactive popover modal on click
@@ -652,8 +652,8 @@ rsx! {
             trigger=Button::new("Options")
             content=rsx! {
                 <div class="p-4 space-y-2 w-64">
-                    <h4 class="font-bold text-sm">Paramètres rapides</h4>
-                    <p class="text-xs text-gray-500">Configurez vos préférences sans quitter la page.</p>
+                    <h4 class="font-bold text-sm">Quick Settings</h4>
+                    <p class="text-xs text-gray-500">Configure your preferences without leaving the page.</p>
                 </div>
             }
         />
@@ -708,13 +708,13 @@ let menu = CommandMenu::new()
             .on_select("/dashboard")
     )
     .item(
-        CommandItem::new("cars", "Consulter le catalogue")
+        CommandItem::new("cars", "Browse Catalog")
             .icon("car")
             .shortcut("G C")
-            .on_select("/catalogue")
+            .on_select("/catalog")
     )
     .item(
-        CommandItem::new("settings", "Paramètres du profil")
+        CommandItem::new("settings", "Profile Settings")
             .icon("settings")
             .shortcut("⌘ ,")
             .on_select("/settings")
@@ -765,9 +765,9 @@ Display multi-step checkout, onboarding, or onboarding timelines with stateful s
 use yav::ui::{Stepper, StepItem, StepStatus};
 
 let steps = vec![
-    StepItem::new("Coordonnées", "Informations personnelles").status(StepStatus::Completed),
-    StepItem::new("Paiement", "Choix du mode de règlement").status(StepStatus::Active),
-    StepItem::new("Confirmation", "Récapitulatif final").status(StepStatus::Upcoming),
+    StepItem::new("Contact Info", "Personal information").status(StepStatus::Completed),
+    StepItem::new("Payment", "Choose payment method").status(StepStatus::Active),
+    StepItem::new("Confirmation", "Final summary").status(StepStatus::Upcoming),
 ];
 
 rsx! {
@@ -830,18 +830,18 @@ rsx! {
         // KPI Stat Card with trend
         <div class="grid grid-cols-3 gap-4">
             <StatCard 
-                title="Ventes Totales" 
-                value="€48,250" 
+                title="Total Sales" 
+                value="$48,250" 
                 trend=StatTrend::up("+18.4%") 
                 icon="trending-up" 
-                subtext="vs mois précédent" 
+                subtext="vs last month" 
             />
             <StatCard 
-                title="Taux de Rebond" 
+                title="Bounce Rate" 
                 value="24.1%" 
                 trend=StatTrend::down("-3.2%") 
                 icon="arrow-down-right" 
-                subtext="amélioration" 
+                subtext="improvement" 
             />
         </div>
 
@@ -856,10 +856,10 @@ rsx! {
 
         // Zero-Data Empty State
         <EmptyState 
-            title="Aucun véhicule disponible" 
-            description="Modifiez vos filtres de recherche ou réinitialisez la sélection pour afficher des résultats." 
+            title="No vehicles available" 
+            description="Adjust your search filters or reset the selection to display results." 
             icon="car" 
-            action=Button::new("Réinitialiser les filtres").variant(yav::ui::Variant::Secondary) 
+            action=Button::new("Reset Filters").variant(yav::ui::Variant::Secondary) 
         />
     </div>
 }
@@ -902,13 +902,13 @@ rsx! {
         <CursorSpotlight radius_px={450} class="p-8 rounded-2xl border bg-zinc-950">
             // 3D Tilt perspective card with glare highlight
             <TiltPlate max_deg={10.0} glare=true class="p-6 rounded-xl border bg-zinc-900">
-                <h3>"Carte 3D Interactive"</h3>
-                <p>"S'incline dynamiquement sous le curseur."</p>
+                <h3>"Interactive 3D Card"</h3>
+                <p>"Tilts dynamically under the cursor."</p>
 
                 // Magnetic button that snaps toward the cursor on hover
                 <Magnetic strength={0.4}>
                     <button class="btn btn-primary mt-4">
-                        "Bouton Magnétique"
+                        "Magnetic Button"
                     </button>
                 </Magnetic>
             </TiltPlate>
@@ -1047,7 +1047,7 @@ use yav::ui::charts::{LineChart, BarChart, DonutChart, Sparkline, ChartSeries, D
 // Line Chart
 let line_chart = LineChart::new("monthly-revenue")
     .series(ChartSeries::new("MRR", vec![32000.0, 45000.0, 58000.0, 72000.0, 89000.0]).color("#6366f1"))
-    .labels(vec!["Jan", "Fév", "Mar", "Avr", "Mai"])
+    .labels(vec!["Jan", "Feb", "Mar", "Apr", "May"])
     .height(280)
     .render();
 
@@ -1066,11 +1066,11 @@ Feature-complete table capable of sorting, client/server search filtering, row s
 use yav::ui::datagrid::{DataGrid, DataGridColumn, DataGridRow};
 
 let grid = DataGrid::new("users-grid")
-    .column(DataGridColumn::new("name", "Utilisateur").sortable(true))
-    .column(DataGridColumn::new("role", "Rôle"))
-    .column(DataGridColumn::new("status", "Statut").sortable(true))
-    .row(DataGridRow::new("u1", vec!["Alice Martin".into(), "Admin".into(), "Actif".into()]))
-    .row(DataGridRow::new("u2", vec!["Bob Dupont".into(), "Membre".into(), "En attente".into()]))
+    .column(DataGridColumn::new("name", "User").sortable(true))
+    .column(DataGridColumn::new("role", "Role"))
+    .column(DataGridColumn::new("status", "Status").sortable(true))
+    .row(DataGridRow::new("u1", vec!["Alice Martin".into(), "Admin".into(), "Active".into()]))
+    .row(DataGridRow::new("u2", vec!["Bob Smith".into(), "Member".into(), "Pending".into()]))
     .searchable(true)
     .paginate(10)
     .render();
@@ -1085,15 +1085,15 @@ use yav::ui::kanban::{KanbanBoard, KanbanColumn, KanbanCard};
 let board = KanbanBoard::new("sprint-board")
     .drop_url("/api/kanban/move")
     .column(
-        KanbanColumn::new("todo", "À Faire")
-            .card(KanbanCard::new("ISS-1", "Moteur CRDT", "U").tag("core").assignee("@alice"))
-            .card(KanbanCard::new("ISS-2", "Optimiseur d'images", "V").tag("media").assignee("@bob")),
+        KanbanColumn::new("todo", "To Do")
+            .card(KanbanCard::new("ISS-1", "CRDT Engine", "U").tag("core").assignee("@alice"))
+            .card(KanbanCard::new("ISS-2", "Image Optimizer", "V").tag("media").assignee("@bob")),
     )
     .column(
-        KanbanColumn::new("in_progress", "En Cours")
-            .card(KanbanCard::new("ISS-3", "Tests E2E", "W").tag("qa").assignee("@charlie")),
+        KanbanColumn::new("in_progress", "In Progress")
+            .card(KanbanCard::new("ISS-3", "E2E Tests", "W").tag("qa").assignee("@charlie")),
     )
-    .column(KanbanColumn::new("done", "Terminé"))
+    .column(KanbanColumn::new("done", "Done"))
     .render();
 ```
 
@@ -1112,7 +1112,7 @@ let canvas = FlowCanvas::new("pipeline-editor")
     .edge(FlowEdge::new("n2", "n3").label("Vector Embedding"))
     .render();
 ```
-*Lors du déplacement d'un nœud, le runtime recalcule automatiquement les coordonnées des courbes de Bézier SVG `M x1 y1 C cx1 y1, cx2 y2, x2 y2` et recentre les étiquettes sans aucun décalage.*
+*When dragging a node, the runtime automatically recalculates the SVG Bézier curve coordinates `M x1 y1 C cx1 y1, cx2 y2, x2 y2` and recenters edge labels with zero offset.*
 
 #### 5. Virtualized List (`yav::ui::virtual_list`)
 Smooth 60 FPS scrolling over 100,000+ items with calculated runway offset and dynamic chunk windowing:
@@ -1136,14 +1136,14 @@ let virtual_list = VirtualList::new("audit-log-scroller")
 use yav::ui::rich_editor::{RichTextEditor, AiChat, AiChatMessage};
 
 let editor = RichTextEditor::new("article-body")
-    .placeholder("Rédigez votre article en markdown ou texte riche...")
-    .initial_html("<p>Contenu initial pré-rendu en SSR.</p>")
+    .placeholder("Write your article in markdown or rich text...")
+    .initial_html("<p>Initial SSR pre-rendered content.</p>")
     .render();
 
 let chat = AiChat::new("agent-assistant")
     .stream_url("/api/ai/stream")
-    .message(AiChatMessage::user("Comment configurer un cluster PostgreSQL ?"))
-    .message(AiChatMessage::assistant("Voici les étapes pour initialiser vos répliques..."))
+    .message(AiChatMessage::user("How do I configure a PostgreSQL cluster?"))
+    .message(AiChatMessage::assistant("Here are the steps to initialize your replicas..."))
     .render();
 ```
 
@@ -1237,10 +1237,10 @@ An Excel-like spreadsheet with interactive editing, cell formatting, CSV export,
 use yav::ui::spreadsheet::Spreadsheet;
 
 let mut sheet = Spreadsheet::new(8, 5)
-    .with_title("Budget Prévisionnel Q1")
-    .with_cell(0, 0, "Dépenses Cloud")
+    .with_title("Q1 Budget Forecast")
+    .with_cell(0, 0, "Cloud Expenses")
     .with_cell(0, 1, "1200")
-    .with_cell(1, 0, "Salaires")
+    .with_cell(1, 0, "Salaries")
     .with_cell(1, 1, "8500")
     .with_cell(2, 0, "Total")
     .with_cell(2, 1, "=SUM(B1:B2)");
@@ -1284,8 +1284,8 @@ rsx! {
             MediaChapter::new(360.0, "Benchmarks"),
         ]}
         subtitles={vec![
-            SubtitleTrack::new("Français", "fr", "/subtitles/fr.vtt").default_track(),
-            SubtitleTrack::new("English", "en", "/subtitles/en.vtt"),
+            SubtitleTrack::new("English", "en", "/subtitles/en.vtt").default_track(),
+            SubtitleTrack::new("French", "fr", "/subtitles/fr.vtt"),
         ]}
         autoplay=false
     />
@@ -1302,7 +1302,7 @@ use yav::ui::terminal::{Terminal, AnsiSpan};
 let terminal = Terminal::new("main-shell")
     .title("zsh — production-cluster-01")
     .prompt("root@yav-node-01:~$ ")
-    .line("Initializing Yav kernel v0.1.5...")
+    .line("Initializing Yav kernel v0.2.0...")
     .line("\x1b[32m[OK]\x1b[0m Axum HTTP runtime bound to 0.0.0.0:3000")
     .line("\x1b[33m[WARN]\x1b[0m Storage cache sync pending")
     .height("450px");
@@ -1854,15 +1854,15 @@ The [`Timeline`](../crates/yav-ui/src/timeline.rs) component renders vertical ch
 use yav::prelude::*;
 
 let items = vec![
-    TimelineItem::new("item-1", "Commande validée", "2026-11-05 09:30")
-        .description("Paiement par carte bancaire vérifié.")
+    TimelineItem::new("item-1", "Order Confirmed", "2026-11-05 09:30")
+        .description("Credit card payment verified.")
         .status(TimelineStatus::Success)
         .actor("Alice"),
-    TimelineItem::new("item-2", "Préparation en entrepôt", "2026-11-05 11:15")
-        .description("Colis en cours d'emballage.")
+    TimelineItem::new("item-2", "Warehouse Processing", "2026-11-05 11:15")
+        .description("Package is being prepared.")
         .status(TimelineStatus::Info)
-        .tag("Logistique"),
-    TimelineItem::new("item-3", "Expédition transporteur", "2026-11-05 14:00")
+        .tag("Logistics"),
+    TimelineItem::new("item-3", "Shipped via Carrier", "2026-11-05 14:00")
         .status(TimelineStatus::Pending),
 ];
 
@@ -1892,8 +1892,8 @@ let slider = image_compare_slider(
     "/assets/after-optimization.jpg",
 )
 .initial_position(50.0)
-.before_label("Avant (Original)")
-.after_label("Après (WebP 80%)")
+.before_label("Before (Original)")
+.after_label("After (WebP 80%)")
 .aspect_ratio("16/9");
 
 rsx! {
@@ -1913,12 +1913,12 @@ The [`CookieConsent`](../crates/yav-ui/src/cookie_consent.rs) component renders 
 use yav::prelude::*;
 
 let consent = cookie_consent("gdpr-banner")
-    .title("Respect de votre vie privée")
-    .description("Nous utilisons des cookies pour optimiser votre expérience et mesurer l'audience.")
+    .title("Respecting Your Privacy")
+    .description("We use cookies to enhance your experience and measure site traffic.")
     .privacy_policy_url("/privacy-policy")
-    .accept_all_label("Tout accepter")
-    .reject_optional_label("Refuser les cookies optionnels")
-    .save_preferences_label("Enregistrer mes choix")
+    .accept_all_label("Accept All")
+    .reject_optional_label("Reject Optional Cookies")
+    .save_preferences_label("Save Preferences")
     .storage_key("app_cookie_consent_v1");
 
 rsx! {

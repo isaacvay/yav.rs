@@ -60,7 +60,7 @@ pub async fn form_page(session: Session) -> HtmlPage {
         <form method="POST" action="/submit">
             {csrf.hidden_input()}
             <input name="email" type="email" required />
-            <button type="submit">"Envoyer"</button>
+            <button type="submit">"Submit"</button>
         </form>
     })
 }
@@ -96,11 +96,11 @@ impl FromFormData for RegisterForm {
         let username = form.get_or_empty("username");
         let email = form.get_or_empty("email");
 
-        errors.require("username", username, "Le nom d'utilisateur est requis");
-        errors.require("email", email, "L'adresse email est requise");
+        errors.require("username", username, "Username is required");
+        errors.require("email", email, "Email address is required");
 
         if !email.is_empty() && !email.contains('@') {
-            errors.add("email", "L'adresse email est invalide");
+            errors.add("email", "Invalid email address");
         }
 
         if errors.has_errors() {

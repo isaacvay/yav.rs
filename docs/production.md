@@ -26,13 +26,13 @@ If your website consists entirely or partially of static content (documentation,
 
 ```bash
 # Export all static routes to dist/
-yav export --output dist --base-url https://mon-site.com
+yav export --output dist --base-url https://my-site.com
 ```
 
 Programmatically from Rust:
 ```rust
 let app = YavApp::new().get("/", home_handler).get("/docs", docs_handler);
-let count = app.export_static(Path::new("dist"), "https://mon-site.com").await?;
+let count = app.export_static(Path::new("dist"), "https://my-site.com").await?;
 ```
 The resulting `dist/` directory can be deployed directly to Cloudflare Pages, GitHub Pages, Netlify, or Vercel without requiring a running server process.
 
@@ -156,18 +156,18 @@ Generate pixel-perfect vector PDF 1.4 reports and RFC 4180 CSV exports with OWAS
 use yav::server::export_docs::{PdfDocument, CsvBuilder, pdf_response, csv_response};
 
 // 1. Vector PDF generation:
-let pdf_bytes = PdfDocument::new("Facture #INV-2026-001")
+let pdf_bytes = PdfDocument::new("Invoice #INV-2026-001")
     .author("Acme Corp")
-    .heading("Facture #INV-2026-001")
-    .paragraph("Client: Entreprise ABC")
-    .table_header(vec!["Description", "Quantité", "Prix"])
-    .table_row(vec!["Abonnement Yav Pro", "1", "49.00 €"])
+    .heading("Invoice #INV-2026-001")
+    .paragraph("Client: Acme Enterprises")
+    .table_header(vec!["Description", "Quantity", "Price"])
+    .table_row(vec!["Yav Pro Subscription", "1", "$49.00"])
     .build();
 
 // 2. OWASP-safe CSV generation:
 let csv_data = CsvBuilder::new()
-    .columns(&["Nom", "Email", "Statut"])
-    .row(&["Alice", "alice@example.com", "Actif"])
+    .columns(&["Name", "Email", "Status"])
+    .row(&["Alice", "alice@example.com", "Active"])
     .build();
 ```
 
@@ -289,11 +289,11 @@ Render type-safe HTML emails using RSX components with automatic plain-text extr
 use yav_server::email::{EmailMessage, Mailer};
 use yav::prelude::*;
 
-let email = EmailMessage::new("bienvenue@monsite.fr", "user@example.com", "Bienvenue sur Yav !")
+let email = EmailMessage::new("welcome@my-site.com", "user@example.com", "Welcome to Yav!")
     .render_rsx(rsx! {
         <div style="font-family: sans-serif; padding: 20px;">
-            <h1>"Bienvenue à bord !"</h1>
-            <p>"Votre compte a été activé avec succès."</p>
+            <h1>"Welcome aboard!"</h1>
+            <p>"Your account has been activated successfully."</p>
         </div>
     });
 
@@ -358,17 +358,17 @@ Yav includes a zero-dependency markdown parsing engine tailored for technical do
 use yav_build::markdown::parse_markdown;
 
 let raw_md = r#"---
-title: "Guide de Déploiement"
+title: "Deployment Guide"
 slug: "deployment-guide"
-description: "Déployer Yav en production"
+description: "Deploy Yav to production"
 ---
-# Guide de Déploiement
+# Deployment Guide
 
-Déployez votre application avec **Docker** ou **Fly.io**.
+Deploy your application with **Docker** or **Fly.io**.
 "#;
 
 let parsed = parse_markdown(raw_md);
-assert_eq!(parsed.title, "Guide de Déploiement");
+assert_eq!(parsed.title, "Deployment Guide");
 assert_eq!(parsed.slug, "deployment-guide");
 assert!(parsed.html.contains("<strong>Docker</strong>"));
 ```
@@ -384,11 +384,11 @@ Provide instant 0ms perceived latency for user interactions (likes, bookmarks, c
 <button
     yav:post="/api/posts/42/like"
     yav:optimistic-toggle="text-rose-500,bg-rose-50"
-    yav:rollback-toast="Échec de la mention j'aime. Veuillez réessayer."
+    yav:rollback-toast="Failed to save like. Please try again."
     class="flex items-center gap-2 p-2 rounded-lg border text-slate-400"
 >
     <span>❤️</span>
-    <span yav:optimistic-inc="#like-count">J'aime</span>
+    <span yav:optimistic-inc="#like-count">Like</span>
 </button>
 <span id="like-count" class="font-bold">42</span>
 ```
@@ -511,7 +511,7 @@ let gateway = FederationGateway::new()
     .route("/blog", "https://cms.internal.service")
     // Empty by default is an explicit deny: opt in to the upstream hosts.
     .with_allowed_upstream_hosts(["checkout.internal.service", "cms.internal.service"])
-    .with_fallback("/checkout", "<div class=\"p-4 text-amber-500\">Système de paiement temporairement indisponible</div>");
+    .with_fallback("/checkout", "<div class=\"p-4 text-amber-500\">Payment system temporarily unavailable</div>");
 
 let slots = [
     FederationSlot::new("cart", "/checkout/cart", 5),
@@ -842,8 +842,8 @@ use yav::server::turbo_stream::{TurboStream, TurboAction, TurboMessage};
 
 // 1. Build a multi-action TurboStream batch:
 let stream = TurboStream::new()
-    .replace("chat-messages", "<div id='msg-42'>Message reçu !</div>")
-    .append("notifications", "<div class='toast'>Nouveau message</div>")
+    .replace("chat-messages", "<div id='msg-42'>Message received!</div>")
+    .append("notifications", "<div class='toast'>New message</div>")
     .remove("typing-indicator");
 
 // 2. Format as TurboStream HTML fragment or SSE events:
@@ -926,7 +926,7 @@ let subscription = PushSubscription {
     },
 };
 
-let notification = WebPushNotification::new("Nouvelle commande !", "La commande #42 a été validée.")
+let notification = WebPushNotification::new("New Order!", "Order #42 has been confirmed.")
     .icon("/assets/logo.png")
     .badge("/assets/badge.png")
     .url("/dashboard/orders/42")
@@ -986,7 +986,7 @@ let occurrences = scan_source_code("src/views/login.rs", source);
 
 // 2. Lint locale catalog:
 let mut catalog = HashMap::new();
-catalog.insert("auth.login_success".to_string(), "Connexion réussie".to_string());
+catalog.insert("auth.login_success".to_string(), "Login successful".to_string());
 
 let report = lint_catalog(&occurrences, &catalog);
 assert!(report.missing_keys.contains(&"errors.not_found".to_string()));

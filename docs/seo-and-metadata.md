@@ -116,7 +116,7 @@ use yav::prelude::*;
 let og_url = og_image_url(
     "Supercharge your SSR with Yav.rs",
     Some("Zero-runtime overhead, pure Rust Virtual DOM & Tailwind CSS"),
-    Some("Release v0.1.5"),
+    Some("Release v0.2.0"),
 );
 
 let meta = PageMeta::new()
@@ -145,7 +145,7 @@ Track Google Core Web Vitals (**LCP**, **CLS**, **INP**, **FID**, **FCP**, **TTF
 use yav::prelude::*;
 
 let html = document_shell(
-    "Mon Application",
+    "My Application",
     "",
     render_to_string(&page),
     yav_vitals_script(), // Injects lightweight PerformanceObserver beacon
@@ -185,7 +185,7 @@ let view = rsx! {
         { font }
     </Head>
     <main class="font-inter">
-        <h1>"Typographie stabilisée sans CLS"</h1>
+        <h1>"Zero-CLS Stabilized Typography"</h1>
     </main>
 };
 ```
@@ -240,7 +240,7 @@ use yav::prelude::*;
 
 pub async fn handle_checkout(flash: Flash) -> ActionResult {
     // Process order...
-    flash.success("Votre commande #1234 a été confirmée !");
+    flash.success("Your order #1234 has been confirmed!");
     ActionResponse::redirect("/orders")
 }
 
