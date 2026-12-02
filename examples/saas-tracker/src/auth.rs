@@ -48,6 +48,7 @@ pub struct WorkspaceCtx {
 }
 
 impl WorkspaceCtx {
+    #[allow(clippy::result_large_err)]
     pub fn from_request(req: &Request) -> Result<Self, Response> {
         let Some(user) = CurrentUser::from_request(req) else {
             return Err(redirect("/login"));
@@ -145,4 +146,28 @@ pub fn csrf_from_req(req: &Request) -> String {
         return CsrfToken::from_session(session).as_str().to_string();
     }
     String::new()
+}
+
+pub fn query_param(req: &Request, key: &str) -> Option<String> {
+    let query = req.uri().query()?;
+    yav::router::parse_query_string(query).remove(key)
+}
+
+pub fn flash_from_req(req: &Request) -> Option<(bool, String)> {
+    if let Some(err) = query_param(req, "error").filter(|s| !s.trim().is_empty()) {
+        return Some((true, err));
+    }
+    if query_param(req, "saved").as_deref() == Some("1") {
+        return Some((false, "Workspace settings saved to SQLite.".to_string()));
+    }
+    if query_param(req, "created").as_deref() == Some("1") {
+        return Some((false, "Issue created and logged atomically.".to_string()));
+    }
+    if query_param(req, "deleted").as_deref() == Some("1") {
+        return Some((false, "Issue deleted and audit entry recorded.".to_string()));
+    }
+    if query_param(req, "commented").as_deref() == Some("1") {
+        return Some((false, "Comment posted to issue timeline.".to_string()));
+    }
+    None
 }

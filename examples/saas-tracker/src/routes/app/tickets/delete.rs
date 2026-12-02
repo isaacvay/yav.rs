@@ -12,11 +12,17 @@ pub async fn post(req: Request) -> Response {
     let db = db_from_req(&req);
     let form = match parse_form::<DeleteTicketForm>(req).await {
         Ok(f) => f,
-        Err(e) => return html_response(StatusCode::BAD_REQUEST, escape_html(&e)),
+        Err(e) => {
+            let enc = e.replace(' ', "+");
+            return redirect(&format!("/app/board?error={enc}"));
+        }
     };
 
     match delete_ticket_with_audit(db.as_ref(), &user.name, form.id) {
-        Ok(()) => redirect("/app/board"),
-        Err(e) => html_response(StatusCode::NOT_FOUND, escape_html(&e)),
+        Ok(()) => redirect("/app/board?deleted=1"),
+        Err(e) => {
+            let enc = e.replace(' ', "+");
+            redirect(&format!("/app/board?error={enc}"))
+        }
     }
 }

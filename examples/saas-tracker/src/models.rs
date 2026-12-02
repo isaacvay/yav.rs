@@ -63,6 +63,7 @@ pub struct AuditEntry {
     pub created_at: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 #[transactional]
 pub fn create_ticket_with_audit(
     db: &dyn DatabaseAdapter,
@@ -108,6 +109,7 @@ pub fn create_ticket_with_audit(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 #[transactional]
 pub fn move_ticket_with_audit(
     db: &dyn DatabaseAdapter,
@@ -133,6 +135,7 @@ pub fn move_ticket_with_audit(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 #[transactional]
 pub fn add_comment_with_audit(
     db: &dyn DatabaseAdapter,
@@ -166,6 +169,7 @@ pub fn add_comment_with_audit(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 #[transactional]
 pub fn delete_ticket_with_audit(
     db: &dyn DatabaseAdapter,
@@ -191,6 +195,7 @@ pub fn delete_ticket_with_audit(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 #[transactional]
 pub fn register_user_with_audit(
     db: &dyn DatabaseAdapter,
@@ -231,6 +236,7 @@ pub fn register_user_with_audit(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 #[transactional]
 pub fn update_project_settings(
     db: &dyn DatabaseAdapter,

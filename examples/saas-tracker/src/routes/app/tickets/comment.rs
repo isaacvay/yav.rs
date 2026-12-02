@@ -12,11 +12,17 @@ pub async fn post(req: Request) -> Response {
     let db = db_from_req(&req);
     let form = match parse_form::<CommentForm>(req).await {
         Ok(f) => f,
-        Err(e) => return html_response(StatusCode::BAD_REQUEST, escape_html(&e)),
+        Err(e) => {
+            let enc = e.replace(' ', "+");
+            return redirect(&format!("/app/board?error={enc}"));
+        }
     };
 
     match add_comment_with_audit(db.as_ref(), form.ticket_id, &user.name, &form.body) {
-        Ok(()) => redirect(&format!("/app/tickets/{}", form.ticket_id)),
-        Err(e) => html_response(StatusCode::BAD_REQUEST, escape_html(&e)),
+        Ok(()) => redirect(&format!("/app/tickets/{}?commented=1", form.ticket_id)),
+        Err(e) => {
+            let enc = e.replace(' ', "+");
+            redirect(&format!("/app/tickets/{}?error={enc}", form.ticket_id))
+        }
     }
 }

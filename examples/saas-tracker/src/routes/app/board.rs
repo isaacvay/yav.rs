@@ -1,11 +1,12 @@
 use axum::{extract::Request, response::Response};
 use yav::prelude::*;
 
-use crate::auth::{page_html, WorkspaceCtx};
+use crate::auth::{flash_from_req, page_html, WorkspaceCtx};
 use crate::components::*;
 use crate::layouts::*;
 
 pub async fn get(req: Request) -> Response {
+    let flash = flash_from_req(&req);
     let ctx = match WorkspaceCtx::from_request(&req) {
         Ok(c) => c,
         Err(resp) => return resp,
@@ -37,6 +38,33 @@ pub async fn get(req: Request) -> Response {
     let ticket_count = ctx.tickets.len();
     let csrf_form = ctx.csrf.clone();
 
+    let quick_list = if ctx.tickets.is_empty() {
+        rsx! {
+            <EmptyState
+                title="No issues in this workspace yet"
+                description="Use the form above to create your first tracked issue."
+            />
+        }
+    } else {
+        rsx! {
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {Node::Fragment(
+                    ctx.tickets
+                        .iter()
+                        .map(|t| rsx! {
+                            <TicketQuickCard
+                                id={t.id}
+                                title={t.title.clone()}
+                                priority={t.priority.clone()}
+                                estimate_hours={t.estimate_hours}
+                            />
+                        })
+                        .collect()
+                )}
+            </div>
+        }
+    };
+
     let page = rsx! {
         <WorkspaceLayout
             current_path="/app/board"
@@ -45,6 +73,7 @@ pub async fn get(req: Request) -> Response {
             ticket_count={ticket_count}
             logs={ctx.logs}
             csrf_token={ctx.csrf}
+            flash={flash}
         >
             <div class="flex flex-wrap items-center justify-between gap-4">
                 <div class="space-y-1">
@@ -93,28 +122,16 @@ pub async fn get(req: Request) -> Response {
                 <Button btn_type="submit" variant="primary" label="+ Create Issue" class="w-full justify-center" />
             </form>
 
-            {board}
+            <div class="saas-kanban-wrap">
+                {board}
+            </div>
 
             <section class="space-y-3">
                 <div class="flex items-center justify-between">
                     <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">"Open Issue Details & Comments"</h2>
                     <span class="text-xs font-mono text-slate-400">{format!("{ticket_count} issues")}</span>
                 </div>
-                <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    {Node::Fragment(
-                        ctx.tickets
-                            .iter()
-                            .map(|t| rsx! {
-                                <TicketQuickCard
-                                    id={t.id}
-                                    title={t.title.clone()}
-                                    priority={t.priority.clone()}
-                                    estimate_hours={t.estimate_hours}
-                                />
-                            })
-                            .collect()
-                    )}
-                </div>
+                {quick_list}
             </section>
         </WorkspaceLayout>
     };

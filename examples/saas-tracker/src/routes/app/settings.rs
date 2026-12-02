@@ -1,12 +1,13 @@
 use axum::{extract::Request, response::Response};
 use yav::prelude::*;
 
-use crate::auth::{db_from_req, page_html, parse_form, CurrentUser, WorkspaceCtx};
+use crate::auth::{db_from_req, flash_from_req, page_html, parse_form, CurrentUser, WorkspaceCtx};
 use crate::forms::SettingsForm;
 use crate::layouts::*;
 use crate::models::update_project_settings;
 
 pub async fn get(req: Request) -> Response {
+    let flash = flash_from_req(&req);
     let ctx = match WorkspaceCtx::from_request(&req) {
         Ok(c) => c,
         Err(resp) => return resp,
@@ -35,6 +36,7 @@ pub async fn get(req: Request) -> Response {
             ticket_count={ticket_count}
             logs={ctx.logs}
             csrf_token={ctx.csrf}
+            flash={flash}
         >
             <div class="space-y-6">
                 <div class="space-y-1">
@@ -46,7 +48,7 @@ pub async fn get(req: Request) -> Response {
                     </p>
                 </div>
 
-                <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                <div class="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
                     <form
                         method="post"
                         action="/app/settings"
@@ -83,8 +85,10 @@ pub async fn get(req: Request) -> Response {
                                 masked={true}
                             />
                         </div>
-                        <div class="saas-card p-5 space-y-3">
-                            <h2 class="text-sm font-semibold text-slate-900 dark:text-white">"Access Control"</h2>
+                        <div class="space-y-2.5">
+                            <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 px-1">
+                                "Access Control"
+                            </h2>
                             <TreeView
                                 nodes={vec![
                                     TreeNode::new("RBAC Policy Tree")
@@ -109,15 +113,17 @@ pub async fn post(req: Request) -> Response {
         return redirect("/login");
     };
     if !user.is_admin() {
-        return html_response(
-            StatusCode::FORBIDDEN,
-            "Only workspace admins can update workspace settings.",
+        return redirect(
+            "/app/settings?error=Only+workspace+admins+can+update+workspace+settings.",
         );
     }
     let db = db_from_req(&req);
     let form = match parse_form::<SettingsForm>(req).await {
         Ok(f) => f,
-        Err(e) => return html_response(StatusCode::BAD_REQUEST, escape_html(&e)),
+        Err(e) => {
+            let enc = e.replace(' ', "+");
+            return redirect(&format!("/app/settings?error={enc}"));
+        }
     };
 
     let color = form.accent_color.as_deref().unwrap_or("#4f46e5");
@@ -125,7 +131,10 @@ pub async fn post(req: Request) -> Response {
     let budget = form.monthly_budget_usd.unwrap_or(12_000);
 
     match update_project_settings(db.as_ref(), &user.name, &form.name, color, tags, budget) {
-        Ok(()) => redirect("/app/settings"),
-        Err(e) => html_response(StatusCode::BAD_REQUEST, escape_html(&e)),
+        Ok(()) => redirect("/app/settings?saved=1"),
+        Err(e) => {
+            let enc = e.replace(' ', "+");
+            redirect(&format!("/app/settings?error={enc}"))
+        }
     }
 }

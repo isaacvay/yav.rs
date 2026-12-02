@@ -12,7 +12,10 @@ pub async fn post(req: Request) -> Response {
     let db = db_from_req(&req);
     let form = match parse_form::<CreateTicketForm>(req).await {
         Ok(f) => f,
-        Err(e) => return html_response(StatusCode::BAD_REQUEST, escape_html(&e)),
+        Err(e) => {
+            let enc = e.replace(' ', "+");
+            return redirect(&format!("/app/board?error={enc}"));
+        }
     };
 
     let priority = form.priority.as_deref().unwrap_or("Medium");
@@ -35,7 +38,10 @@ pub async fn post(req: Request) -> Response {
         estimate,
         false,
     ) {
-        Ok(()) => redirect("/app/board"),
-        Err(e) => html_response(StatusCode::BAD_REQUEST, escape_html(&e)),
+        Ok(()) => redirect("/app/board?created=1"),
+        Err(e) => {
+            let enc = e.replace(' ', "+");
+            redirect(&format!("/app/board?error={enc}"))
+        }
     }
 }

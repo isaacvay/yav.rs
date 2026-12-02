@@ -1,10 +1,11 @@
 use axum::{extract::Request, response::Response};
 use yav::prelude::*;
 
-use crate::auth::{page_html, WorkspaceCtx};
+use crate::auth::{flash_from_req, page_html, WorkspaceCtx};
 use crate::layouts::*;
 
 pub async fn index(req: Request) -> Response {
+    let flash = flash_from_req(&req);
     let ctx = match WorkspaceCtx::from_request(&req) {
         Ok(c) => c,
         Err(resp) => return resp,
@@ -19,30 +20,32 @@ pub async fn index(req: Request) -> Response {
     let done_cnt = ctx.tickets.iter().filter(|t| t.column_id == "done").count();
     let total_hours: i64 = ctx.tickets.iter().map(|t| t.estimate_hours).sum();
 
-    let urgent_cnt = ctx
-        .tickets
-        .iter()
-        .filter(|t| t.priority == "Urgent")
-        .count();
-    let high_cnt = ctx.tickets.iter().filter(|t| t.priority == "High").count();
-    let med_cnt = ctx
-        .tickets
-        .iter()
-        .filter(|t| t.priority == "Medium")
-        .count();
-    let low_cnt = ctx.tickets.iter().filter(|t| t.priority == "Low").count();
-
     let bar_data = vec![
         ChartPoint::new("Backlog", todo_cnt as f64),
         ChartPoint::new("In Progress", prog_cnt as f64),
         ChartPoint::new("Done", done_cnt as f64),
     ];
-    let donut_data = vec![
-        ChartPoint::new("Urgent", urgent_cnt.max(1) as f64),
-        ChartPoint::new("High", high_cnt.max(1) as f64),
-        ChartPoint::new("Medium", med_cnt.max(1) as f64),
-        ChartPoint::new("Low", low_cnt.max(1) as f64),
-    ];
+
+    let mut donut_data: Vec<ChartPoint> = ["Urgent", "High", "Medium", "Low"]
+        .into_iter()
+        .filter_map(|prio| {
+            let count = ctx.tickets.iter().filter(|t| t.priority == prio).count();
+            (count > 0).then(|| ChartPoint::new(prio, count as f64))
+        })
+        .collect();
+    if donut_data.is_empty() {
+        donut_data.push(ChartPoint::new("No Issues", 1.0));
+    }
+
+    let mut spark_values: Vec<f64> = ctx
+        .tickets
+        .iter()
+        .map(|t| t.estimate_hours.max(1) as f64)
+        .collect();
+    if spark_values.len() < 2 {
+        spark_values.resize(2, 0.0);
+    }
+
     let activity_events: Vec<ActivityEvent> = ctx
         .logs
         .iter()
@@ -65,7 +68,15 @@ pub async fn index(req: Request) -> Response {
             ticket_count={ticket_count}
             logs={ctx.logs}
             csrf_token={ctx.csrf}
+            flash={flash}
         >
+            <AnnouncementBanner
+                id="ws-release-banner"
+                message="Live SQLite persistence active — GraphQL SSE & LexoRank drag-and-drop connected."
+                cta_label="Open GraphQL IDE"
+                cta_href="/graphql"
+            />
+
             <div class="flex flex-wrap items-center justify-between gap-4">
                 <div class="space-y-1">
                     <h1 class="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
@@ -79,7 +90,7 @@ pub async fn index(req: Request) -> Response {
                 </div>
             </div>
 
-            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div class="saas-kpi-grid grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 <StatCard
                     title="Backlog"
                     value={todo_cnt.to_string()}
@@ -115,9 +126,9 @@ pub async fn index(req: Request) -> Response {
                     <div class="flex items-center justify-between gap-4">
                         <div>
                             <h2 class="font-semibold text-base text-slate-900 dark:text-white">"Issues by Workflow Stage"</h2>
-                            <p class="text-xs text-slate-500 dark:text-slate-400">"Velocity trend & stage distribution"</p>
+                            <p class="text-xs text-slate-500 dark:text-slate-400">"Estimated hours distribution across issues"</p>
                         </div>
-                        <Sparkline values={vec![12.0, 18.0, 15.0, 24.0, 31.0, 42.0]} />
+                        <Sparkline values={spark_values} />
                     </div>
                     <BarChart data={bar_data} />
                 </div>

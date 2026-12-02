@@ -1,10 +1,11 @@
 use axum::{extract::Request, response::Response};
 use yav::prelude::*;
 
-use crate::auth::{page_html, WorkspaceCtx};
+use crate::auth::{flash_from_req, page_html, WorkspaceCtx};
 use crate::layouts::*;
 
 pub async fn get(req: Request) -> Response {
+    let flash = flash_from_req(&req);
     let ctx = match WorkspaceCtx::from_request(&req) {
         Ok(c) => c,
         Err(resp) => return resp,
@@ -41,6 +42,24 @@ pub async fn get(req: Request) -> Response {
         .child(TreeNode::new("ORM & Transactions").badge("sqlx"))
         .child(TreeNode::new("GraphQL & SSE").badge("live"));
 
+    let grid_section = if rows.is_empty() {
+        rsx! {
+            <EmptyState
+                title="No issues recorded yet"
+                description="Create an issue from the Kanban board to populate reports and exports."
+            />
+        }
+    } else {
+        rsx! {
+            <DataGrid
+                id={Some("saas-issues-grid".into())}
+                columns={cols}
+                rows={rows}
+                searchable={Some(true)}
+            />
+        }
+    };
+
     let page = rsx! {
         <WorkspaceLayout
             current_path="/app/issues"
@@ -49,6 +68,7 @@ pub async fn get(req: Request) -> Response {
             ticket_count={ticket_count}
             logs={ctx.logs}
             csrf_token={ctx.csrf}
+            flash={flash}
         >
             <div class="flex flex-wrap items-center justify-between gap-4">
                 <div class="space-y-1">
@@ -67,17 +87,12 @@ pub async fn get(req: Request) -> Response {
                 />
             </div>
 
-            <div class="grid grid-cols-1 lg:grid-cols-4 gap-6">
-                <div class="lg:col-span-3 saas-card p-5 overflow-x-auto">
-                    <DataGrid
-                        id={Some("saas-issues-grid".into())}
-                        columns={cols}
-                        rows={rows}
-                        searchable={Some(true)}
-                    />
+            <div class="grid grid-cols-1 lg:grid-cols-4 gap-6 items-start">
+                <div class="lg:col-span-3 overflow-x-auto">
+                    {grid_section}
                 </div>
-                <div class="saas-card p-5 space-y-3 h-fit">
-                    <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                <div class="space-y-2.5">
+                    <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 px-1">
                         "Module Explorer"
                     </h2>
                     <TreeView nodes={vec![project_node]} />

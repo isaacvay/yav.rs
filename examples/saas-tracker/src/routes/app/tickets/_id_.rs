@@ -1,11 +1,12 @@
 use axum::{extract::Request, response::Response};
 use yav::prelude::*;
 
-use crate::auth::{page_html, WorkspaceCtx};
+use crate::auth::{flash_from_req, page_html, WorkspaceCtx};
 use crate::layouts::*;
 use crate::models::{Ticket, TicketComment};
 
 pub async fn _id_(req: Request) -> Response {
+    let flash = flash_from_req(&req);
     let rctx = RouteContext::from_request(&req);
     let ticket_id = rctx
         .param("id")
@@ -55,6 +56,7 @@ pub async fn _id_(req: Request) -> Response {
             ticket_count={ticket_count}
             logs={ctx.logs}
             csrf_token={ctx.csrf}
+            flash={flash}
         >
             <div class="flex flex-wrap items-center justify-between gap-4">
                 <div class="space-y-1">
@@ -90,7 +92,7 @@ pub async fn _id_(req: Request) -> Response {
 
     page_html(
         page,
-        &format!("{} — Yav SaaS Tracker", ticket.title),
+        format!("{} — Yav SaaS Tracker", ticket.title),
         StatusCode::OK,
     )
 }

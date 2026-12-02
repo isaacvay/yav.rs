@@ -1,10 +1,11 @@
 use axum::{extract::Request, response::Response};
 use yav::prelude::*;
 
-use crate::auth::{page_html, WorkspaceCtx};
+use crate::auth::{flash_from_req, page_html, WorkspaceCtx};
 use crate::layouts::*;
 
 pub async fn get(req: Request) -> Response {
+    let flash = flash_from_req(&req);
     let ctx = match WorkspaceCtx::from_request(&req) {
         Ok(c) => c,
         Err(resp) => return resp,
@@ -44,6 +45,7 @@ pub async fn get(req: Request) -> Response {
             ticket_count={ticket_count}
             logs={ctx.logs}
             csrf_token={ctx.csrf}
+            flash={flash}
         >
             <div class="flex flex-wrap items-center justify-between gap-4">
                 <div class="space-y-1">
@@ -55,7 +57,7 @@ pub async fn get(req: Request) -> Response {
                 <Badge variant="success" pill label={Some(format!("Server Est: ${total_calc}"))} />
             </div>
 
-            <div class="saas-card p-5 overflow-x-auto">
+            <div class="saas-sheet-wrap overflow-x-auto">
                 {sheet_node}
             </div>
         </WorkspaceLayout>
