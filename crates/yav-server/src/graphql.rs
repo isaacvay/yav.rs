@@ -335,7 +335,7 @@ fn split_top_level_fields(body: &str) -> Vec<String> {
     let mut in_quote = false;
     let mut quote_char = '"';
 
-    for ch in body.chars() {
+    for (idx, ch) in body.char_indices() {
         if in_quote {
             current.push(ch);
             if ch == quote_char {
@@ -383,6 +383,19 @@ fn split_top_level_fields(body: &str) -> Vec<String> {
                     fields.push(trimmed.to_string());
                 }
                 current.clear();
+            }
+            ' ' | '\t' if brace_depth == 0 && paren_depth == 0 => {
+                let trimmed = current.trim();
+                let next_non_ws = body[idx + ch.len_utf8()..].trim_start().chars().next();
+                if !trimmed.is_empty()
+                    && !trimmed.ends_with(':')
+                    && !matches!(next_non_ws, Some('(' | '{' | ':' | '@'))
+                {
+                    fields.push(trimmed.to_string());
+                    current.clear();
+                } else {
+                    current.push(ch);
+                }
             }
             _ => {
                 current.push(ch);
@@ -731,6 +744,61 @@ pub async fn graphql_handler_at(
         }
     };
 
+    if payload.query.trim_start().starts_with("subscription") {
+        return match schema.subscribe(&payload.query, payload.variables.as_ref()) {
+            Ok(sub) => {
+                let (tx, stream) = crate::sse::sse_channel(32);
+                let vars = payload.variables;
+                tokio::spawn(async move {
+                    let mut rx = sub.receiver;
+                    let mut seq = 0u64;
+                    while let Some(val) = rx.recv().await {
+                        let projected = if let Some(ref nb) = sub.selection_body {
+                            project_selection_set(val, nb, vars.as_ref(), &sub.fragments)
+                        } else {
+                            val
+                        };
+                        let mut data = serde_json::Map::new();
+                        data.insert(sub.output_key.clone(), projected);
+                        let resp = GraphQlResponse {
+                            data: Some(Value::Object(data)),
+                            errors: None,
+                        };
+                        let payload_json = serde_json::to_string(&resp).unwrap_or_default();
+                        seq += 1;
+                        if tx
+                            .send(
+                                crate::sse::SseMsg::new(payload_json)
+                                    .event("next")
+                                    .id(seq.to_string()),
+                            )
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    let _ = tx
+                        .send(crate::sse::SseMsg::new("complete").event("complete"))
+                        .await;
+                });
+                crate::sse::sse_response(stream)
+            }
+            Err(errors) => {
+                let err_resp = GraphQlResponse {
+                    data: None,
+                    errors: Some(errors),
+                };
+                let body = serde_json::to_string(&err_resp).unwrap_or_default();
+                Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap_or_else(|_| Response::new(Body::empty()))
+            }
+        };
+    }
+
     let res = schema.execute(&payload.query, payload.variables.as_ref());
     let res_json = serde_json::to_string(&res).unwrap_or_default();
 
@@ -793,12 +861,125 @@ impl GraphQlSubscriptions {
     }
 }
 
+/// Active GraphQL subscription stream handle returned by [`GraphQlSchema::subscribe`].
+pub struct GraphQlSubscriptionStream {
+    pub output_key: String,
+    pub selection_body: Option<String>,
+    pub fragments: HashMap<String, String>,
+    pub receiver: tokio::sync::mpsc::Receiver<Value>,
+}
+
 impl GraphQlSchema {
     /// Set root subscription object.
     #[must_use]
     pub fn with_subscriptions(mut self, subs: GraphQlSubscriptions) -> Self {
         self.subscriptions = Some(subs);
         self
+    }
+
+    /// Resolve a GraphQL `subscription { field(...) { ... } }` operation into a live event stream.
+    pub fn subscribe(
+        &self,
+        query: &str,
+        variables: Option<&HashMap<String, Value>>,
+    ) -> Result<GraphQlSubscriptionStream, Vec<GraphQlError>> {
+        let subs = self.subscriptions.as_ref().ok_or_else(|| {
+            vec![GraphQlError {
+                message: "Subscriptions are not enabled on this schema".to_string(),
+            }]
+        })?;
+
+        let trimmed = query.trim();
+        let mut fragments = HashMap::new();
+        let mut op_query = String::new();
+        let mut rest = trimmed;
+        while let Some(frag_pos) = rest.find("fragment ") {
+            op_query.push_str(&rest[..frag_pos]);
+            let after_kw = &rest[frag_pos + "fragment ".len()..];
+            if let Some(brace_open) = after_kw.find('{') {
+                let header = &after_kw[..brace_open];
+                let frag_name = header.split_whitespace().next().unwrap_or("").to_string();
+                let mut depth = 0usize;
+                let mut end_brace = None;
+                for (i, ch) in after_kw[brace_open..].char_indices() {
+                    match ch {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end_brace = Some(brace_open + i);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(end_idx) = end_brace {
+                    if !frag_name.is_empty() {
+                        fragments.insert(
+                            frag_name,
+                            after_kw[brace_open + 1..end_idx].trim().to_string(),
+                        );
+                    }
+                    rest = &after_kw[end_idx + 1..];
+                    continue;
+                }
+            }
+            op_query.push_str(&rest[frag_pos..]);
+            rest = "";
+            break;
+        }
+        op_query.push_str(rest);
+        let op_trimmed = op_query.trim();
+
+        let body_str = if let Some(open_brace) = op_trimmed.find('{') {
+            if let Some(close_brace) = op_trimmed.rfind('}') {
+                &op_trimmed[open_brace + 1..close_brace]
+            } else {
+                op_trimmed
+            }
+        } else {
+            op_trimmed
+        };
+        let expanded_body = expand_fragments(body_str, &fragments);
+
+        let fields = split_top_level_fields(&expanded_body);
+        let first_field = fields
+            .iter()
+            .map(|s| s.trim())
+            .find(|line| !line.is_empty() && !line.starts_with('#'))
+            .ok_or_else(|| {
+                vec![GraphQlError {
+                    message: "Subscription query must select a subscription field".to_string(),
+                }]
+            })?;
+
+        let (output_key, field_name, mut args, nested_body) = parse_field_full(first_field);
+        if let Some(vars) = variables {
+            for val in args.values_mut() {
+                if let Some(s) = val.as_str() {
+                    if let Some(var_name) = s.strip_prefix('$') {
+                        if let Some(resolved) = vars.get(var_name) {
+                            *val = resolved.clone();
+                        }
+                    }
+                }
+            }
+        }
+
+        let field = subs.fields.get(&field_name).ok_or_else(|| {
+            vec![GraphQlError {
+                message: format!("Unknown subscription field '{field_name}'"),
+            }]
+        })?;
+
+        let rx = (field.resolver)(args);
+        Ok(GraphQlSubscriptionStream {
+            output_key,
+            selection_body: nested_body.map(str::to_string),
+            fragments,
+            receiver: rx,
+        })
     }
 }
 
@@ -1248,5 +1429,54 @@ mod tests {
         // quotes and tags are inert data rather than executable JavaScript.
         assert!(html.contains("\\u003c\\/script\\u003e"));
         assert_eq!(html.matches("<script>").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_graphql_subscription_sse_stream() {
+        let query =
+            GraphQlObject::new("Query").field("ok", GraphQlType::Boolean, |_| Ok(json!(true)));
+        let subs = GraphQlSubscriptions::new().field("events", GraphQlType::String, |args| {
+            let topic = args
+                .get("topic")
+                .and_then(|v| v.as_str())
+                .unwrap_or("all")
+                .to_string();
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(json!({ "id": 1, "topic": topic, "secret": "hidden" }))
+                    .await;
+            });
+            rx
+        });
+        let schema = Arc::new(GraphQlSchema::new(query).with_subscriptions(subs));
+
+        let payload = serde_json::json!({
+            "query": "subscription { feed: events(topic: \"deploys\") { id topic } }"
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/graphql")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+
+        let resp = graphql_handler(schema, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/event-stream; charset=utf-8")
+        );
+
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .expect("SSE stream body should collect");
+        let sse_text = String::from_utf8_lossy(&body_bytes);
+        assert!(sse_text.contains("event: next"));
+        assert!(sse_text.contains(r#""feed":{"id":1,"topic":"deploys"}"#));
+        assert!(!sse_text.contains("hidden"));
+        assert!(sse_text.contains("event: complete"));
     }
 }

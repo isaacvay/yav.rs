@@ -1,0 +1,36 @@
+---
+import { Badge, BadgeProps, Button, ButtonProps, KeyValueList, KeyValueListProps, KeyValueRow } from "yav/ui"
+
+props {
+    title: String = "02 / Architecture",
+}
+---
+<div class="max-w-3xl mx-auto px-6 py-16 space-y-8">
+    <div class="space-y-3">
+        <Badge variant="info" pill label={Some(props.title.clone())} />
+        <h1 class="text-3xl sm:text-4xl font-extrabold tracking-tight text-slate-900 dark:text-white">
+            "Single-binary Rust SSR. Zero Virtual DOM."
+        </h1>
+        <p class="text-base text-slate-600 dark:text-slate-300 leading-relaxed">
+            "Rendered cleanly via a `.yav` Single-File Component (`yav_component!`) inside `auto_routes!`, shipping strictly 0 B of client JavaScript on public routes."
+        </p>
+    </div>
+
+    <div class="saas-card p-6">
+        <KeyValueList
+            rows={vec![
+                KeyValueRow::new("HTTP Server & Router", "Axum 0.8 + Tokio + file-based auto_routes!"),
+                KeyValueRow::new("Templating Engine", "Compile-time rsx! + .yav Single-File Components"),
+                KeyValueRow::new("Database & Transactions", "SQLite #[derive(Model)] + #[transactional] rollbacks"),
+                KeyValueRow::new("Security Stack", "Argon2id PasswordHasher · Encrypted Sessions · HMAC CSRF"),
+                KeyValueRow::new("Exports & API", "RFC 4180 CSV · Vector PDF 1.4 · GraphQL + SSE Subscriptions"),
+                KeyValueRow::new("Client Footprint (/)", "0 B JavaScript (YAV_MICRO_ACTIONS tree-shaken)").monospace(true),
+            ]}
+        />
+    </div>
+
+    <div class="flex flex-wrap gap-3">
+        <Button href="/" variant="outline" label="← Back to Landing" />
+        <Button href="/login" variant="primary" label="Open Interactive Demo →" />
+    </div>
+</div>

@@ -1132,13 +1132,21 @@ mod tests {
         let html = yav_core::context::provide_context(
             crate::middleware::CspNonce("nonce-xyz-999".to_string()),
             || {
-                HtmlPage::new(Node::text("Secure Body"))
-                    .script("/app.js")
-                    .render()
+                HtmlPage::new(Node::Element(
+                    yav_core::Element::new("button")
+                        .attr("yav:toggle", "#menu")
+                        .child(Node::text("Toggle")),
+                ))
+                .script("/app.js")
+                .render()
             },
         );
         assert!(html.contains(r#"<script nonce="nonce-xyz-999" src="/app.js"></script>"#));
         assert!(html.contains(r#"<script nonce="nonce-xyz-999" id="yav-micro-actions">"#));
+
+        // Plain static page omits the micro-actions script completely
+        let static_html = HtmlPage::new(Node::text("Static Only")).render();
+        assert!(!static_html.contains("<script"));
     }
 
     #[test]

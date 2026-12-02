@@ -63,6 +63,7 @@ pub mod org_chart;
 pub mod overlay;
 pub mod pdf_viewer;
 pub mod rich_editor;
+pub mod saas;
 pub mod signature_pad;
 pub mod spotlight_tour;
 pub mod spreadsheet;
@@ -173,6 +174,17 @@ pub use overlay::{
 };
 pub use pdf_viewer::{pdf_viewer, PdfAnnotation, PdfViewer};
 pub use rich_editor::{AiChat, AiChatBubble, AiChatProps, RichTextEditor, RichTextEditorProps};
+pub use saas::{
+    activity_feed, announcement_banner, avatar_group, color_picker, copy_field, countdown,
+    key_value_list, notification_center, pricing_table, quota_bar, split_button, status_dot,
+    tag_input, tree_view, ActivityEvent, ActivityFeed, ActivityFeedProps, AnnouncementBanner,
+    AnnouncementBannerProps, AvatarGroup, AvatarGroupItem, AvatarGroupProps, BannerTone,
+    ColorPicker, ColorPickerProps, CopyField, CopyFieldProps, Countdown, CountdownProps,
+    KeyValueList, KeyValueListProps, KeyValueRow, NotificationCenter, NotificationCenterProps,
+    NotificationItem, PricingPlan, PricingTable, PricingTableProps, QuotaBar, QuotaBarProps,
+    ServiceState, SplitAction, SplitButton, SplitButtonProps, StatusDot, StatusDotProps, TagInput,
+    TagInputProps, TreeNode, TreeView, TreeViewProps,
+};
 pub use signature_pad::{signature_pad, SignaturePad};
 pub use spotlight_tour::{spotlight_tour, SpotlightTour, TourPlacement, TourStep};
 pub use spreadsheet::Spreadsheet;
@@ -258,9 +270,9 @@ pub mod prelude {
     pub use crate::datagrid::{data_grid, DataGrid, DataGridColumn, DataGridProps};
     pub use crate::devtools::{DevTools, DevToolsProps};
     pub use crate::feedback::{
-        alert, badge, empty_state, loading, progress_bar, skeleton, Alert, AlertProps, Badge,
-        BadgeProps, EmptyState, EmptyStateProps, Loading, LoadingProps, ProgressBar,
-        ProgressBarProps, Skeleton, SkeletonProps,
+        alert, badge, empty_state, loading, progress_bar, skeleton, Alert, AlertProps,
+        AlertVariant, Badge, BadgeProps, BadgeVariant, EmptyState, EmptyStateProps, Loading,
+        LoadingProps, ProgressBar, ProgressBarProps, Skeleton, SkeletonProps,
     };
     pub use crate::floating::{
         floating_script, popover, tooltip, Placement, Popover, PopoverProps, Tooltip, TooltipProps,
@@ -308,9 +320,10 @@ pub mod prelude {
         Transition, TypewriterCode, TypewriterCodeProps,
     };
     pub use crate::navigation::{
-        breadcrumbs, client_router_script, link, navbar, sidebar, tabs, Breadcrumbs,
-        BreadcrumbsProps, Link, LinkProps, Navbar, NavbarProps, Sidebar, SidebarItem,
-        SidebarItemProps, SidebarProps, Tabs, TabsProps,
+        breadcrumbs, client_router_script, link, nav_item, navbar, navbar_brand, sidebar,
+        sidebar_item, tabs, BreadcrumbItem, Breadcrumbs, BreadcrumbsProps, Link, LinkProps,
+        NavItem, Navbar, NavbarBrand, NavbarProps, Sidebar, SidebarItem, SidebarItemProps,
+        SidebarProps, TabItem, Tabs, TabsProps,
     };
     pub use crate::org_chart::{OrgChart, OrgChartProps, OrgNode, OrgOrientation};
     pub use crate::overlay::{
@@ -320,6 +333,17 @@ pub mod prelude {
     pub use crate::pdf_viewer::{pdf_viewer, PdfAnnotation, PdfViewer};
     pub use crate::rich_editor::{
         AiChat, AiChatBubble, AiChatProps, RichTextEditor, RichTextEditorProps,
+    };
+    pub use crate::saas::{
+        activity_feed, announcement_banner, avatar_group, color_picker, copy_field, countdown,
+        key_value_list, notification_center, pricing_table, quota_bar, split_button, status_dot,
+        tag_input, tree_view, ActivityEvent, ActivityFeed, ActivityFeedProps, AnnouncementBanner,
+        AnnouncementBannerProps, AvatarGroup, AvatarGroupItem, AvatarGroupProps, BannerTone,
+        ColorPicker, ColorPickerProps, CopyField, CopyFieldProps, Countdown, CountdownProps,
+        KeyValueList, KeyValueListProps, KeyValueRow, NotificationCenter, NotificationCenterProps,
+        NotificationItem, PricingPlan, PricingTable, PricingTableProps, QuotaBar, QuotaBarProps,
+        ServiceState, SplitAction, SplitButton, SplitButtonProps, StatusDot, StatusDotProps,
+        TagInput, TagInputProps, TreeNode, TreeView, TreeViewProps,
     };
     pub use crate::signature_pad::{signature_pad, SignaturePad};
     pub use crate::spotlight_tour::{spotlight_tour, SpotlightTour, TourPlacement, TourStep};

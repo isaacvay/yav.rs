@@ -725,6 +725,9 @@ pub use yav_ui::image_compare;
 /// GDPR and ePrivacy cookie consent banner and preference center (`CookieConsent`).
 pub use yav_ui::cookie_consent;
 
+/// SaaS & enterprise productivity widgets (`AvatarGroup`, `StatusDot`, `QuotaBar`, `PricingTable`, `TreeView`, `SplitButton`, `NotificationCenter`, `ActivityFeed`, etc.).
+pub use yav_ui::saas;
+
 /// Mock API server and deterministic fake data generator (`MockServer`, `MockFaker`).
 pub use yav_build::mock_server;
 
@@ -885,6 +888,7 @@ pub mod prelude {
         FormAction,
         FormData,
         FormErrors,
+        FromDbValue,
         FromFormData,
         GeoIpContext,
         GeoPoint,
@@ -992,6 +996,7 @@ pub mod prelude {
         RouteContext,
         RouteTarget,
         SameSite,
+        ScopedTxSession,
         SecurityAuditReport,
         SecurityAuditor,
         SecurityGrade,
@@ -1028,6 +1033,7 @@ pub mod prelude {
         TurboMessage,
         TurboStream,
         TusError,
+        TxSession,
         UploadSession,
         UploadedFile,
         UsageMeter,
@@ -1048,6 +1054,13 @@ pub mod prelude {
         TUS_RESUMABLE_VERSION,
         YAV_TURBO_STREAM_SCRIPT,
     };
+
+    #[cfg(feature = "tagged-cache")]
+    pub use yav_server::roadmap::persistence::MokaCacheAdapter;
+    #[cfg(feature = "postgres")]
+    pub use yav_server::roadmap::persistence::PostgresDatabaseAdapter;
+    #[cfg(feature = "sqlite")]
+    pub use yav_server::roadmap::persistence::SqliteDatabaseAdapter;
 
     // UI Components, Charts, DataGrid, Shadcn Widgets, SEO Metadata, Toast, Islands, Multi-Theme System, DevTools, Calendar, Spreadsheet, DiffViewer, MediaPlayer, 3D Mesh, Vector Map, Gantt, Audio, REPL, Tour, PDF, JSON Tree, HexGrid, SignaturePad, Timeline, ImageCompare, CookieConsent
     pub use yav_ui::prelude::*;

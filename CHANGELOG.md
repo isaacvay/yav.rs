@@ -5,6 +5,24 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-02
+
+### Added
+
+- **SaaS & Enterprise UI Suite (`yav_ui::saas`)**:
+  - 14 new accessible, dark-mode-ready server-rendered components with `rsx!` `<Tag />` JSX adapters (`*Props` + PascalCase constructors): `AvatarGroup`, `StatusDot`, `QuotaBar`, `KeyValueList`, `CopyField`, `TagInput`, `ColorPicker`, `AnnouncementBanner`, `NotificationCenter`, `ActivityFeed`, `PricingTable`, `TreeView`, `SplitButton`, and `Countdown` (bringing `yav-ui` to 117+ `Component` implementations across 58 modules).
+- **Full-Stack SaaS Demo (`examples/saas-tracker`)**:
+  - Scaffolded via `yav new saas-tracker` with `auto_routes!`, `.yav` Single-File Components (`LandingHero.yav`, `StackSpecs.yav`), `#[derive(FromFormData)]`, SQLite `#[derive(Model)]` + `#[transactional]`, Kanban LexoRank board, interactive Spreadsheet, CSV/PDF exports, GraphQL + SSE, and CSRF-enabled E2E coverage.
+- **ORM, Server & CLI Completions**:
+  - Real SQLite (`sqlx`) and PostgreSQL query execution for `#[derive(Model)]` (`find_by_id`, `find_all`, `insert`, `update`, `delete`, `count`, `QueryBuilder`) and real SQLite/Postgres transaction management in `#[transactional]`.
+  - Real `ImageTransformPipeline::apply()` resizing/format conversion, GraphQL SSE subscriptions (`graphql_handler`), `PluginRegistry::on_error`, client-side `Spreadsheet` formula recalculation (`recalcSheet`), `yav build --edge`, `yav bench --http`, and `yav docs --serve`.
+
+### Fixed
+
+- **True 0 B JS Tree-Shaking (`YAV_MICRO_ACTIONS_SCRIPT`)**: Static SSR pages without `yav:*` micro-actions or UI actions now emit strictly `0 B` of client JavaScript.
+- **Automatic `X-CSRF-Token` Forwarding**: `YAV_MICRO_ACTIONS_SCRIPT` (`yav:post`/`put`/`delete`) and `YAV_SIGNALS_RUNTIME_SCRIPT` (Kanban `yav:drop-url`) now automatically attach `X-CSRF-Token` from `<meta name="csrf-token">` or `input[name="_csrf"]`.
+- **Cleaner `yav dev` Output**: Removed premature `Local:` URL before `cargo run` finishes compiling and replaced clickable `Live reload: http://...` with a non-clickable status indicator.
+
 ## [0.2.0] - 2026-11-29
 
 ### Added

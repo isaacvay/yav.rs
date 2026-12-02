@@ -16,7 +16,9 @@ use std::collections::HashSet;
 #[cfg(feature = "tagged-cache")]
 use std::sync::RwLock;
 
-use crate::adapters::{CacheAdapter, DatabaseAdapter};
+#[cfg(feature = "tagged-cache")]
+use crate::adapters::CacheAdapter;
+use crate::adapters::DatabaseAdapter;
 use crate::db::{AppliedMigration, Migrator};
 
 /// Current Unix time in seconds (never panics; falls back to 0 on clock error).
@@ -263,14 +265,172 @@ impl SqliteDatabaseAdapter {
             let mut record = HashMap::new();
             for column in row.columns() {
                 let name = column.name();
-                let value: Option<String> = row
-                    .try_get(name)
-                    .map_err(|e| format!("SQLite query failed: {e}"))?;
-                record.insert(name.to_string(), value.unwrap_or_default());
+                let val_str = if let Ok(v) = row.try_get::<Option<String>, _>(name) {
+                    v.unwrap_or_default()
+                } else if let Ok(v) = row.try_get::<Option<i64>, _>(name) {
+                    v.map(|n| n.to_string()).unwrap_or_default()
+                } else if let Ok(v) = row.try_get::<Option<f64>, _>(name) {
+                    v.map(|n| n.to_string()).unwrap_or_default()
+                } else if let Ok(v) = row.try_get::<Option<bool>, _>(name) {
+                    v.map(|b| b.to_string()).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                record.insert(name.to_string(), val_str);
             }
             collected.push(record);
         }
         Ok(collected)
+    }
+}
+
+/// Pinned single-connection SQLite transaction guard.
+#[cfg(feature = "sqlite")]
+pub struct SqliteTxSession {
+    conn: std::sync::Mutex<Option<sqlx::pool::PoolConnection<sqlx::Sqlite>>>,
+    finished: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "sqlite")]
+impl SqliteTxSession {
+    fn exec_on_conn(&self, sql: &str, params: &[String]) -> Result<u64, String> {
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = guard
+            .as_mut()
+            .ok_or_else(|| "SQLite transaction already closed".to_string())?;
+        let owned_sql = sql.to_string();
+        let owned_params = params.to_vec();
+        crate::roadmap::block_on_shared(async move {
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(owned_sql.as_str()));
+            for p in &owned_params {
+                q = q.bind(p);
+            }
+            q.execute(&mut **conn)
+                .await
+                .map(|r| r.rows_affected())
+                .map_err(|e| format!("SQLite tx execute failed: {e}"))
+        })?
+    }
+
+    fn finish_tx(&self, cmd: &str) -> Result<(), String> {
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut conn) = guard.take() {
+            let owned_cmd = cmd.to_string();
+            return crate::roadmap::block_on_shared(async move {
+                let res = sqlx::query(sqlx::AssertSqlSafe(owned_cmd.as_str()))
+                    .execute(&mut *conn)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| format!("SQLite tx {owned_cmd} failed: {e}"));
+                drop(conn);
+                res
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "sqlite")]
+impl DatabaseAdapter for SqliteTxSession {
+    fn execute(&self, sql: &str, params: &[String]) -> Result<u64, String> {
+        self.exec_on_conn(sql, params)
+    }
+
+    fn query_rows(
+        &self,
+        sql: &str,
+        params: &[String],
+    ) -> Result<Vec<HashMap<String, String>>, String> {
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = guard
+            .as_mut()
+            .ok_or_else(|| "SQLite transaction already closed".to_string())?;
+        let owned_sql = sql.to_string();
+        let owned_params = params.to_vec();
+        crate::roadmap::block_on_shared(async move {
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(owned_sql.as_str()));
+            for p in &owned_params {
+                q = q.bind(p);
+            }
+            let rows = q
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|e| format!("SQLite tx query failed: {e}"))?;
+            use sqlx::{Column, Row};
+            let mut collected = Vec::with_capacity(rows.len());
+            for row in rows {
+                let mut record = HashMap::new();
+                for column in row.columns() {
+                    let name = column.name();
+                    let val_str = if let Ok(v) = row.try_get::<Option<String>, _>(name) {
+                        v.unwrap_or_default()
+                    } else if let Ok(v) = row.try_get::<Option<i64>, _>(name) {
+                        v.map(|n| n.to_string()).unwrap_or_default()
+                    } else if let Ok(v) = row.try_get::<Option<f64>, _>(name) {
+                        v.map(|n| n.to_string()).unwrap_or_default()
+                    } else if let Ok(v) = row.try_get::<Option<bool>, _>(name) {
+                        v.map(|b| b.to_string()).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    record.insert(name.to_string(), val_str);
+                }
+                collected.push(record);
+            }
+            Ok(collected)
+        })?
+    }
+
+    fn health_check(&self) -> bool {
+        self.execute("SELECT 1", &[]).is_ok()
+    }
+}
+
+#[cfg(feature = "sqlite")]
+impl crate::adapters::TxSession for SqliteTxSession {
+    fn commit(&self) -> Result<(), String> {
+        if !self
+            .finished
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.finish_tx("COMMIT")?;
+        }
+        Ok(())
+    }
+
+    fn rollback(&self) -> Result<(), String> {
+        if !self
+            .finished
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.finish_tx("ROLLBACK")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "sqlite")]
+impl Drop for SqliteTxSession {
+    fn drop(&mut self) {
+        let cmd = if !self
+            .finished
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            Some("ROLLBACK")
+        } else {
+            None
+        };
+        let conn_opt = self.conn.get_mut().ok().and_then(Option::take);
+        if let Some(mut conn) = conn_opt {
+            let _ = crate::roadmap::block_on_shared(async move {
+                if let Some(sql) = cmd {
+                    let _ = sqlx::query(sqlx::AssertSqlSafe(sql))
+                        .execute(&mut *conn)
+                        .await;
+                }
+                drop(conn);
+            });
+        }
     }
 }
 
@@ -290,6 +450,25 @@ impl DatabaseAdapter for SqliteDatabaseAdapter {
 
     fn health_check(&self) -> bool {
         self.execute("SELECT 1", &[]).is_ok()
+    }
+
+    fn begin_tx<'a>(&'a self) -> Result<Box<dyn crate::adapters::TxSession + 'a>, String> {
+        let pool = self.pool.clone();
+        let conn = crate::roadmap::block_on_shared(async move {
+            let mut conn = pool
+                .acquire()
+                .await
+                .map_err(|e| format!("SQLite acquire failed: {e}"))?;
+            if let Err(e) = sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await {
+                drop(conn);
+                return Err(format!("SQLite BEGIN failed: {e}"));
+            }
+            Ok(conn)
+        })??;
+        Ok(Box::new(SqliteTxSession {
+            conn: std::sync::Mutex::new(Some(conn)),
+            finished: std::sync::atomic::AtomicBool::new(false),
+        }))
     }
 }
 
@@ -349,14 +528,172 @@ impl PostgresDatabaseAdapter {
             let mut record = HashMap::new();
             for column in row.columns() {
                 let name = column.name();
-                let value: Option<String> = row
-                    .try_get(name)
-                    .map_err(|e| format!("PostgreSQL query failed: {e}"))?;
-                record.insert(name.to_string(), value.unwrap_or_default());
+                let val_str = if let Ok(v) = row.try_get::<Option<String>, _>(name) {
+                    v.unwrap_or_default()
+                } else if let Ok(v) = row.try_get::<Option<i64>, _>(name) {
+                    v.map(|n| n.to_string()).unwrap_or_default()
+                } else if let Ok(v) = row.try_get::<Option<f64>, _>(name) {
+                    v.map(|n| n.to_string()).unwrap_or_default()
+                } else if let Ok(v) = row.try_get::<Option<bool>, _>(name) {
+                    v.map(|b| b.to_string()).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                record.insert(name.to_string(), val_str);
             }
             collected.push(record);
         }
         Ok(collected)
+    }
+}
+
+/// Pinned single-connection PostgreSQL transaction guard.
+#[cfg(feature = "postgres")]
+pub struct PostgresTxSession {
+    conn: std::sync::Mutex<Option<sqlx::pool::PoolConnection<sqlx::Postgres>>>,
+    finished: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "postgres")]
+impl PostgresTxSession {
+    fn exec_on_conn(&self, sql: &str, params: &[String]) -> Result<u64, String> {
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = guard
+            .as_mut()
+            .ok_or_else(|| "PostgreSQL transaction already closed".to_string())?;
+        let owned_sql = sql.to_string();
+        let owned_params = params.to_vec();
+        crate::roadmap::block_on_shared(async move {
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(owned_sql.as_str()));
+            for p in &owned_params {
+                q = q.bind(p);
+            }
+            q.execute(&mut **conn)
+                .await
+                .map(|r| r.rows_affected())
+                .map_err(|e| format!("PostgreSQL tx execute failed: {e}"))
+        })?
+    }
+
+    fn finish_tx(&self, cmd: &str) -> Result<(), String> {
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut conn) = guard.take() {
+            let owned_cmd = cmd.to_string();
+            return crate::roadmap::block_on_shared(async move {
+                let res = sqlx::query(sqlx::AssertSqlSafe(owned_cmd.as_str()))
+                    .execute(&mut *conn)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| format!("PostgreSQL tx {owned_cmd} failed: {e}"));
+                drop(conn);
+                res
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl DatabaseAdapter for PostgresTxSession {
+    fn execute(&self, sql: &str, params: &[String]) -> Result<u64, String> {
+        self.exec_on_conn(sql, params)
+    }
+
+    fn query_rows(
+        &self,
+        sql: &str,
+        params: &[String],
+    ) -> Result<Vec<HashMap<String, String>>, String> {
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = guard
+            .as_mut()
+            .ok_or_else(|| "PostgreSQL transaction already closed".to_string())?;
+        let owned_sql = sql.to_string();
+        let owned_params = params.to_vec();
+        crate::roadmap::block_on_shared(async move {
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(owned_sql.as_str()));
+            for p in &owned_params {
+                q = q.bind(p);
+            }
+            let rows = q
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|e| format!("PostgreSQL tx query failed: {e}"))?;
+            use sqlx::{Column, Row};
+            let mut collected = Vec::with_capacity(rows.len());
+            for row in rows {
+                let mut record = HashMap::new();
+                for column in row.columns() {
+                    let name = column.name();
+                    let val_str = if let Ok(v) = row.try_get::<Option<String>, _>(name) {
+                        v.unwrap_or_default()
+                    } else if let Ok(v) = row.try_get::<Option<i64>, _>(name) {
+                        v.map(|n| n.to_string()).unwrap_or_default()
+                    } else if let Ok(v) = row.try_get::<Option<f64>, _>(name) {
+                        v.map(|n| n.to_string()).unwrap_or_default()
+                    } else if let Ok(v) = row.try_get::<Option<bool>, _>(name) {
+                        v.map(|b| b.to_string()).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    record.insert(name.to_string(), val_str);
+                }
+                collected.push(record);
+            }
+            Ok(collected)
+        })?
+    }
+
+    fn health_check(&self) -> bool {
+        self.execute("SELECT 1", &[]).is_ok()
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl crate::adapters::TxSession for PostgresTxSession {
+    fn commit(&self) -> Result<(), String> {
+        if !self
+            .finished
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.finish_tx("COMMIT")?;
+        }
+        Ok(())
+    }
+
+    fn rollback(&self) -> Result<(), String> {
+        if !self
+            .finished
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.finish_tx("ROLLBACK")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl Drop for PostgresTxSession {
+    fn drop(&mut self) {
+        let cmd = if !self
+            .finished
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            Some("ROLLBACK")
+        } else {
+            None
+        };
+        let conn_opt = self.conn.get_mut().ok().and_then(Option::take);
+        if let Some(mut conn) = conn_opt {
+            let _ = crate::roadmap::block_on_shared(async move {
+                if let Some(sql) = cmd {
+                    let _ = sqlx::query(sqlx::AssertSqlSafe(sql))
+                        .execute(&mut *conn)
+                        .await;
+                }
+                drop(conn);
+            });
+        }
     }
 }
 
@@ -376,6 +713,25 @@ impl DatabaseAdapter for PostgresDatabaseAdapter {
 
     fn health_check(&self) -> bool {
         self.execute("SELECT 1", &[]).is_ok()
+    }
+
+    fn begin_tx<'a>(&'a self) -> Result<Box<dyn crate::adapters::TxSession + 'a>, String> {
+        let pool = self.pool.clone();
+        let conn = crate::roadmap::block_on_shared(async move {
+            let mut conn = pool
+                .acquire()
+                .await
+                .map_err(|e| format!("PostgreSQL acquire failed: {e}"))?;
+            if let Err(e) = sqlx::query("BEGIN").execute(&mut *conn).await {
+                drop(conn);
+                return Err(format!("PostgreSQL BEGIN failed: {e}"));
+            }
+            Ok(conn)
+        })??;
+        Ok(Box::new(PostgresTxSession {
+            conn: std::sync::Mutex::new(Some(conn)),
+            finished: std::sync::atomic::AtomicBool::new(false),
+        }))
     }
 }
 

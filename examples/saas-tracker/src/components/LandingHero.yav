@@ -1,0 +1,53 @@
+---
+import { Badge, BadgeProps, Button, ButtonProps } from "yav/ui"
+
+props {
+    total_tickets: usize = 0,
+}
+---
+<section class="saas-hero-bg rounded-3xl border border-slate-200/80 dark:border-slate-800/80 px-6 py-16 sm:py-20 text-center shadow-saas">
+    <div class="max-w-3xl mx-auto space-y-6">
+        <div class="flex justify-center">
+            <Badge
+                variant="info"
+                pill
+                label="Yav.rs v0.2 · Zero WASM · Single Native Binary · auto_routes! + .yav SFC"
+            />
+        </div>
+        <h1 class="text-4xl sm:text-6xl font-extrabold tracking-tight text-slate-900 dark:text-white leading-[1.08]">
+            "Ship Linear-grade SaaS apps "
+            <span class="bg-gradient-to-r from-indigo-600 via-violet-600 to-cyan-500 bg-clip-text text-transparent">
+                "purely in Rust."
+            </span>
+        </h1>
+        <p class="text-base sm:text-lg text-slate-600 dark:text-slate-300 leading-relaxed max-w-2xl mx-auto">
+            {format!(
+                "Production authentication, CSRF protection, ACID multi-table SQLite workflows across {} live issues, LexoRank Kanban boards, reactive spreadsheets, CSV/PDF reports, and GraphQL SSE — with 0 B client JS on public pages.",
+                props.total_tickets
+            )}
+        </p>
+        <div class="flex flex-wrap justify-center gap-3 pt-2">
+            <Button href="/login" variant="primary" size="lg" label="Launch Live Workspace →" />
+            <Button href="/about" variant="outline" size="lg" label="Inspect Architecture" />
+            <Button href="/graphql" variant="ghost" size="lg" label="GraphQL Explorer" />
+        </div>
+        <div class="pt-6 border-t border-slate-200/70 dark:border-slate-800/70 grid grid-cols-2 sm:grid-cols-4 gap-4 text-left max-w-2xl mx-auto">
+            <div>
+                <div class="text-xs font-mono uppercase tracking-wider text-slate-400">"Public JS"</div>
+                <div class="text-sm font-bold text-slate-900 dark:text-white">"0 B Tree-Shaken"</div>
+            </div>
+            <div>
+                <div class="text-xs font-mono uppercase tracking-wider text-slate-400">"ORM Engine"</div>
+                <div class="text-sm font-bold text-slate-900 dark:text-white">"#[transactional]"</div>
+            </div>
+            <div>
+                <div class="text-xs font-mono uppercase tracking-wider text-slate-400">"UI Library"</div>
+                <div class="text-sm font-bold text-slate-900 dark:text-white">"117+ Widgets"</div>
+            </div>
+            <div>
+                <div class="text-xs font-mono uppercase tracking-wider text-slate-400">"Security"</div>
+                <div class="text-sm font-bold text-slate-900 dark:text-white">"Argon2 + CSRF"</div>
+            </div>
+        </div>
+    </div>
+</section>

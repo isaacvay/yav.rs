@@ -85,6 +85,23 @@ fn naive_pluralize(s: &str) -> String {
     }
 }
 
+fn rust_type_to_sql(ty: &Type) -> &'static str {
+    if let Type::Path(tp) = ty {
+        if let Some(seg) = tp.path.segments.last() {
+            let ident = seg.ident.to_string();
+            return match ident.as_str() {
+                "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" => {
+                    "INTEGER"
+                }
+                "f32" | "f64" => "REAL",
+                "bool" => "BOOLEAN",
+                _ => "TEXT",
+            };
+        }
+    }
+    "TEXT"
+}
+
 fn parse_struct_attrs(input: &DeriveInput) -> ModelConfig {
     let default_table = naive_pluralize(&snake_case(&input.ident.to_string()));
     let mut table_name = default_table;
@@ -150,6 +167,7 @@ fn parse_field_attrs(field: &syn::Field) -> FieldConfig {
                 let _eq: syn::Token![=] = meta.input.parse()?;
                 let lit: LitStr = meta.input.parse()?;
                 config.has_many = Some(lit.value());
+                config.skip = true;
             } else if meta.path.is_ident("belongs_to") {
                 let _eq: syn::Token![=] = meta.input.parse()?;
                 let lit: LitStr = meta.input.parse()?;
@@ -158,6 +176,7 @@ fn parse_field_attrs(field: &syn::Field) -> FieldConfig {
                 let _eq: syn::Token![=] = meta.input.parse()?;
                 let lit: LitStr = meta.input.parse()?;
                 config.many_to_many = Some((lit.value(), String::new()));
+                config.skip = true;
             } else if meta.path.is_ident("through") {
                 let _eq: syn::Token![=] = meta.input.parse()?;
                 let lit: LitStr = meta.input.parse()?;
@@ -252,33 +271,44 @@ pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
 
     let qb_ident = format_ident!("{}QueryBuilder", struct_name);
 
-    // --- Relation accessors ---
+    // --- Build relation methods (query tuple + executable loader) ---
     let mut relation_methods = Vec::new();
 
     for field in &model_fields {
         if let Some(ref target) = field.config.has_many {
-            // has_many: User has_many Post => SELECT * FROM posts WHERE user_id = $1
             let target_table = naive_pluralize(&snake_case(target));
             let fk_col = format!("{}_id", snake_case(&struct_name.to_string()));
             let method_name = format_ident!("{}", target_table);
+            let load_method_name = format_ident!("load_{}", target_table);
             let query_str = format!("SELECT * FROM {target_table} WHERE {fk_col} = $1");
             relation_methods.push(quote! {
                 /// Returns the SQL query for loading the has_many relation.
                 pub fn #method_name(&self) -> (&'static str, ::std::string::String) {
                     (#query_str, self.id.to_string())
                 }
+                /// Executes the has_many relation query against a [`DatabaseAdapter`](::yav::server::adapters::DatabaseAdapter).
+                pub fn #load_method_name(&self, db: &dyn ::yav::server::adapters::DatabaseAdapter) -> ::std::result::Result<::std::vec::Vec<::std::collections::HashMap<::std::string::String, ::std::string::String>>, ::std::string::String> {
+                    let (sql, id_param) = self.#method_name();
+                    db.query_rows(sql, &[id_param])
+                }
             });
         }
         if let Some(ref target) = field.config.belongs_to {
-            // belongs_to: Post belongs_to User => SELECT * FROM users WHERE id = $1
             let target_table = naive_pluralize(&snake_case(target));
             let method_name = format_ident!("{}", snake_case(target));
+            let load_method_name = format_ident!("load_{}", snake_case(target));
             let fk_ident = &field.ident;
             let query_str = format!("SELECT * FROM {target_table} WHERE id = $1");
             relation_methods.push(quote! {
                 /// Returns the SQL query for loading the belongs_to relation.
                 pub fn #method_name(&self) -> (&'static str, ::std::string::String) {
                     (#query_str, self.#fk_ident.to_string())
+                }
+                /// Executes the belongs_to relation query against a [`DatabaseAdapter`](::yav::server::adapters::DatabaseAdapter).
+                pub fn #load_method_name(&self, db: &dyn ::yav::server::adapters::DatabaseAdapter) -> ::std::result::Result<::std::option::Option<::std::collections::HashMap<::std::string::String, ::std::string::String>>, ::std::string::String> {
+                    let (sql, fk_param) = self.#method_name();
+                    let mut rows = db.query_rows(sql, &[fk_param])?;
+                    Ok(rows.drain(..).next())
                 }
             });
         }
@@ -287,7 +317,6 @@ pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
             let self_fk = format!("{}_id", snake_case(&struct_name.to_string()));
             let target_fk = format!("{}_id", snake_case(target));
             let through_table = if through.is_empty() {
-                // Auto-generate join table name from sorted model names
                 let mut names = [snake_case(&struct_name.to_string()), snake_case(target)];
                 names.sort();
                 format!("{}_{}", names[0], naive_pluralize(&names[1]))
@@ -295,6 +324,7 @@ pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
                 through.clone()
             };
             let method_name = format_ident!("{}", target_table);
+            let load_method_name = format_ident!("load_{}", target_table);
             let query_str = format!(
                 "SELECT t.* FROM {target_table} t \
                  INNER JOIN {through_table} j ON j.{target_fk} = t.id \
@@ -304,6 +334,11 @@ pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
                 /// Returns the SQL query for loading the many_to_many relation.
                 pub fn #method_name(&self) -> (&'static str, ::std::string::String) {
                     (#query_str, self.id.to_string())
+                }
+                /// Executes the many_to_many relation query against a [`DatabaseAdapter`](::yav::server::adapters::DatabaseAdapter).
+                pub fn #load_method_name(&self, db: &dyn ::yav::server::adapters::DatabaseAdapter) -> ::std::result::Result<::std::vec::Vec<::std::collections::HashMap<::std::string::String, ::std::string::String>>, ::std::string::String> {
+                    let (sql, id_param) = self.#method_name();
+                    db.query_rows(sql, &[id_param])
                 }
             });
         }
@@ -316,17 +351,68 @@ pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
         .map(|f| f.config.column_name.as_str())
         .collect();
 
+    // --- DDL CREATE TABLE IF NOT EXISTS ---
+    let ddl_cols: Vec<String> = sql_fields
+        .iter()
+        .map(|f| {
+            let sql_ty = rust_type_to_sql(&f._ty);
+            let mut col_def = format!("{} {}", f.config.column_name, sql_ty);
+            if f.config.column_name == *pk {
+                col_def.push_str(" PRIMARY KEY");
+            } else if f.config.unique {
+                col_def.push_str(" UNIQUE");
+            }
+            col_def
+        })
+        .collect();
+    let create_table_sql_str = format!(
+        "CREATE TABLE IF NOT EXISTS {table_name} ({})",
+        ddl_cols.join(", ")
+    );
+
+    // --- Hydration assignments for from_row_map ---
+    let hydrate_fields: Vec<TokenStream> = model_fields
+        .iter()
+        .map(|f| {
+            let ident = &f.ident;
+            if f.config.skip {
+                quote! {
+                    #ident: ::std::default::Default::default()
+                }
+            } else {
+                let col_name = &f.config.column_name;
+                quote! {
+                    #ident: ::yav::server::db::FromDbValue::from_db_value(
+                        row.get(#col_name).map(|s| s.as_str())
+                    ).map_err(|e| format!("column '{}': {e}", #col_name))?
+                }
+            }
+        })
+        .collect();
+
     // --- Build the INSERT query string ---
     let insert_cols_str = insert_cols.join(", ");
     let insert_placeholders_str = insert_placeholders.join(", ");
-    let insert_query_str = format!(
-        "INSERT INTO {table_name} ({insert_cols_str}) VALUES ({insert_placeholders_str}) RETURNING *"
-    );
+    let (insert_query_str, insert_exec_query_str) = if insert_cols.is_empty() {
+        (
+            format!("INSERT INTO {table_name} DEFAULT VALUES RETURNING *"),
+            format!("INSERT INTO {table_name} DEFAULT VALUES"),
+        )
+    } else {
+        (
+            format!("INSERT INTO {table_name} ({insert_cols_str}) VALUES ({insert_placeholders_str}) RETURNING *"),
+            format!("INSERT INTO {table_name} ({insert_cols_str}) VALUES ({insert_placeholders_str})"),
+        )
+    };
 
     // --- Build the UPDATE query string ---
     let update_set_str = update_set_clauses.join(", ");
     let update_query_str =
         format!("UPDATE {table_name} SET {update_set_str} WHERE {pk} = {update_pk_placeholder}");
+
+    let find_by_id_param_sql = format!("SELECT * FROM {table_name} WHERE {pk} = $1");
+    let delete_by_id_param_sql = format!("DELETE FROM {table_name} WHERE {pk} = $1");
+    let count_sql = format!("SELECT COUNT(*) AS cnt FROM {table_name}");
 
     // --- Build tokens ---
     let pk_ident = pk_field.cloned().unwrap_or_else(|| format_ident!("id"));
@@ -356,6 +442,102 @@ pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
             /// Returns columns marked with `#[model(unique)]`.
             pub fn unique_columns() -> &'static [&'static str] {
                 &[ #( #unique_cols ),* ]
+            }
+
+            /// Returns the `CREATE TABLE IF NOT EXISTS` DDL statement for this model.
+            pub fn create_table_sql() -> &'static str {
+                #create_table_sql_str
+            }
+
+            /// Hydrate an instance of this model from a string-keyed database row map.
+            pub fn from_row_map(
+                row: &::std::collections::HashMap<::std::string::String, ::std::string::String>,
+            ) -> ::std::result::Result<Self, ::std::string::String> {
+                Ok(Self {
+                    #( #hydrate_fields ),*
+                })
+            }
+
+            /// Ensure the table for this model exists by running `CREATE TABLE IF NOT EXISTS`.
+            pub fn migrate_up(
+                db: &dyn ::yav::server::adapters::DatabaseAdapter,
+            ) -> ::std::result::Result<u64, ::std::string::String> {
+                db.execute(#create_table_sql_str, &[])
+            }
+
+            /// Execute a parameterized `SELECT` by primary key against a [`DatabaseAdapter`](::yav::server::adapters::DatabaseAdapter).
+            pub fn find_by_id<T: ::std::fmt::Display>(
+                db: &dyn ::yav::server::adapters::DatabaseAdapter,
+                id: T,
+            ) -> ::std::result::Result<::std::option::Option<Self>, ::std::string::String> {
+                let rows = db.query_rows(#find_by_id_param_sql, &[id.to_string()])?;
+                match rows.into_iter().next() {
+                    Some(row) => Self::from_row_map(&row).map(Some),
+                    None => Ok(None),
+                }
+            }
+
+            /// Execute a `SELECT *` with optional `LIMIT` and `OFFSET` against a [`DatabaseAdapter`](::yav::server::adapters::DatabaseAdapter).
+            pub fn find_all(
+                db: &dyn ::yav::server::adapters::DatabaseAdapter,
+                limit: ::std::option::Option<u32>,
+                offset: ::std::option::Option<u32>,
+            ) -> ::std::result::Result<::std::vec::Vec<Self>, ::std::string::String> {
+                let sql = Self::find_all_query(limit, offset);
+                let rows = db.query_rows(&sql, &[])?;
+                rows.into_iter().map(|r| Self::from_row_map(&r)).collect()
+            }
+
+            /// Execute `SELECT COUNT(*) AS cnt` against a [`DatabaseAdapter`](::yav::server::adapters::DatabaseAdapter).
+            pub fn count(
+                db: &dyn ::yav::server::adapters::DatabaseAdapter,
+            ) -> ::std::result::Result<u64, ::std::string::String> {
+                let rows = db.query_rows(#count_sql, &[])?;
+                if let Some(row) = rows.first() {
+                    if let Some(raw) = row.get("cnt").or_else(|| row.values().next()) {
+                        return raw
+                            .trim()
+                            .parse::<u64>()
+                            .map_err(|e| format!("Invalid COUNT(*) result '{raw}': {e}"));
+                    }
+                }
+                Ok(0)
+            }
+
+            /// Insert this record into the database using parameterized bindings.
+            pub fn insert(
+                &self,
+                db: &dyn ::yav::server::adapters::DatabaseAdapter,
+            ) -> ::std::result::Result<u64, ::std::string::String> {
+                let values = vec![
+                    #( self.#insert_field_idents.to_string() ),*
+                ];
+                db.execute(#insert_exec_query_str, &values)
+            }
+
+            /// Update this record in the database by primary key using parameterized bindings.
+            pub fn update(
+                &self,
+                db: &dyn ::yav::server::adapters::DatabaseAdapter,
+            ) -> ::std::result::Result<u64, ::std::string::String> {
+                let (sql, values) = self.update_query();
+                db.execute(sql, &values)
+            }
+
+            /// Delete a record by primary key using parameterized bindings.
+            pub fn delete_by_id<T: ::std::fmt::Display>(
+                db: &dyn ::yav::server::adapters::DatabaseAdapter,
+                id: T,
+            ) -> ::std::result::Result<u64, ::std::string::String> {
+                db.execute(#delete_by_id_param_sql, &[id.to_string()])
+            }
+
+            /// Delete this record from the database by its primary key.
+            pub fn delete(
+                &self,
+                db: &dyn ::yav::server::adapters::DatabaseAdapter,
+            ) -> ::std::result::Result<u64, ::std::string::String> {
+                Self::delete_by_id(db, &self.#pk_ident)
             }
 
             /// Returns a SELECT query to find a row by primary key.
@@ -420,16 +602,13 @@ pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
             #( #relation_methods )*
         }
 
-        /// Lightweight fluent SQL query builder for [`#struct_name`].
-        ///
-        /// This builder generates parameterized SQL strings. It is intentionally
-        /// simple and does **not** execute queries — pass the generated SQL to
-        /// your database driver (sqlx, tokio-postgres, etc.).
+        /// Fluent SQL query builder and executor for [`#struct_name`].
         #[derive(Clone, Debug)]
         pub struct #qb_ident {
             table: &'static str,
             selects: ::std::vec::Vec<::std::string::String>,
             wheres: ::std::vec::Vec<::std::string::String>,
+            params: ::std::vec::Vec<::std::string::String>,
             order_by: ::std::option::Option<::std::string::String>,
             limit: ::std::option::Option<u32>,
             offset: ::std::option::Option<u32>,
@@ -444,6 +623,7 @@ pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
                     table,
                     selects: ::std::vec::Vec::new(),
                     wheres: ::std::vec::Vec::new(),
+                    params: ::std::vec::Vec::new(),
                     order_by: None,
                     limit: None,
                     offset: None,
@@ -458,15 +638,23 @@ pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
                 self
             }
 
-            /// Add a WHERE clause (AND-joined).
+            /// Add a raw WHERE clause (AND-joined).
             pub fn filter(mut self, condition: &str) -> Self {
                 self.wheres.push(condition.to_string());
                 self
             }
 
-            /// Add a WHERE column = 'value' clause.
+            /// Add a parameterized `WHERE column = $N` clause (SQL-injection safe).
+            pub fn where_param(mut self, column: &str, value: impl ::std::fmt::Display) -> Self {
+                self.params.push(value.to_string());
+                let idx = self.params.len();
+                self.wheres.push(format!("{column} = ${idx}"));
+                self
+            }
+
+            /// Add a WHERE column = 'value' clause (use [`where_param`](Self::where_param) for untrusted inputs).
             pub fn where_eq(mut self, column: &str, value: &str) -> Self {
-                self.wheres.push(format!("{column} = '{value}'"));
+                self.wheres.push(format!("{column} = '{}'", value.replace('\'', "''")));
                 self
             }
 
@@ -482,10 +670,20 @@ pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
                 self
             }
 
+            /// Alias for [`take`](Self::take): set SQL `LIMIT`.
+            pub fn limit(self, n: u32) -> Self {
+                self.take(n)
+            }
+
             /// Set OFFSET.
             pub fn skip(mut self, n: u32) -> Self {
                 self.offset = Some(n);
                 self
+            }
+
+            /// Alias for [`skip`](Self::skip): set SQL `OFFSET`.
+            pub fn offset(self, n: u32) -> Self {
+                self.skip(n)
             }
 
             /// Add a JOIN clause.
@@ -498,6 +696,24 @@ pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
             pub fn group(mut self, clause: &str) -> Self {
                 self.group_by = Some(clause.to_string());
                 self
+            }
+
+            /// Build the final parameterized SQL query and bind values.
+            pub fn build_parameterized(self) -> (::std::string::String, ::std::vec::Vec<::std::string::String>) {
+                let params = self.params.clone();
+                let sql = self.build();
+                (sql, params)
+            }
+
+            /// Execute this query against a [`DatabaseAdapter`](::yav::server::adapters::DatabaseAdapter)
+            /// and hydrate matching [`#struct_name`] instances.
+            pub fn fetch_all(
+                self,
+                db: &dyn ::yav::server::adapters::DatabaseAdapter,
+            ) -> ::std::result::Result<::std::vec::Vec<#struct_name>, ::std::string::String> {
+                let (sql, params) = self.build_parameterized();
+                let rows = db.query_rows(&sql, &params)?;
+                rows.into_iter().map(|r| #struct_name::from_row_map(&r)).collect()
             }
 
             /// Build the final SQL query string.

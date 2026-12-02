@@ -224,8 +224,7 @@ pub async fn run(output_dir: &str, base_url: &str) -> Result<(), Box<dyn std::er
 </main>"#,
                     yav_core::escape_html(clean_title)
                 );
-                let html =
-                    yav_core::document_shell(&title, "", &body, yav_core::YAV_MICRO_ACTIONS_SCRIPT);
+                let html = yav_core::document_shell(&title, "", &body, "");
                 let minified = yav_build::minify_html(&html);
                 fs::write(&rel_file, minified)?;
                 exported_count += 1;

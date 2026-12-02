@@ -47,7 +47,7 @@ fn test_head_hoisting_and_document_shell() {
     assert!(doc.contains(r#"<link rel="canonical" href="https://yav.rs" />"#));
     assert!(!doc.contains("data-yav-head"));
     assert!(doc.contains(r#"<html lang="fr">"#));
-    assert!(doc.contains(r#"data-yav-toggle"#) || doc.contains(r#"yav:toggle"#));
+    assert!(!doc.contains("<script"));
 }
 
 #[test]
@@ -387,12 +387,24 @@ fn test_t_macro_with_interpolation() {
 
 #[test]
 fn test_ssr_tree_shaking_cursor_motion_and_signals() {
-    // 1. Plain static page -> 0 optional runtimes injected
+    // 1. Plain static page -> 0 bytes JS (no runtimes injected at all)
     let plain_doc = HtmlPage::new(rsx! { <div><h1>"Simple Page"</h1></div> }).render();
-    assert!(plain_doc.contains("id=\"yav-micro-actions\""));
+    assert!(!plain_doc.contains("<script"));
+    assert!(!plain_doc.contains("id=\"yav-micro-actions\""));
     assert!(!plain_doc.contains("id=\"yav-cursor-runtime\""));
     assert!(!plain_doc.contains("id=\"yav-motion-runtime\""));
     assert!(!plain_doc.contains("id=\"yav-signals-runtime\""));
+
+    // 1b. Interactive micro-action page -> injects micro-actions runtime
+    let action_doc = HtmlPage::new(rsx! {
+        <div>
+            <button yav:toggle="#drawer">"Open"</button>
+            <div id="drawer" class="hidden">"Drawer"</div>
+        </div>
+    })
+    .render();
+    assert!(action_doc.contains("id=\"yav-micro-actions\""));
+    assert!(!action_doc.contains("id=\"yav-cursor-runtime\""));
 
     // 2. Page with CursorSpotlight / TiltPlate / Magnetic -> injects cursor runtime only
     let cursor_doc = HtmlPage::new(rsx! {

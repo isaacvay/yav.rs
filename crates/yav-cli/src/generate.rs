@@ -46,7 +46,7 @@ pub enum GenerateTarget {
     },
     /// AI-assisted RSX page scaffolding from a natural-language description
     Page {
-        /// Page description (e.g. "dashboard avec 3 KPI cards et un graphique")
+        /// Page description (e.g. "analytics dashboard with 3 KPI cards and a bar chart")
         prompt: String,
         /// Target route slug under src/routes/ (optional, inferred from prompt)
         #[arg(short, long)]
@@ -1290,14 +1290,13 @@ pub fn generate_ai_page(
 
     if wants_chart {
         bindings.push(
-            r#"    let chart_node = bar_chart("analytics-chart")
-        .points(vec![
-            ChartPoint::new("Mon", 42.0),
-            ChartPoint::new("Tue", 68.0),
-            ChartPoint::new("Wed", 91.0),
-            ChartPoint::new("Thu", 84.0),
-        ])
-        .render();"#,
+            r#"    let chart_node = bar_chart(vec![
+        ChartPoint::new("Mon", 42.0),
+        ChartPoint::new("Tue", 68.0),
+        ChartPoint::new("Wed", 91.0),
+        ChartPoint::new("Thu", 84.0),
+    ])
+    .render();"#,
         );
         sections.push(
             "        <section class=\"rounded-xl border border-slate-200 dark:border-slate-800 p-6 mb-8\">\n            <h2 class=\"text-lg font-semibold mb-4\">\"Analytics Overview\"</h2>\n            {chart_node}\n        </section>".to_string(),
@@ -1330,7 +1329,7 @@ pub fn generate_ai_page(
 
     let title = to_title_case(&safe_slug);
     let escaped_prompt = prompt.replace('\\', "\\\\").replace('"', "\\\"");
-    let page_rs = format!(
+    let heuristic_rs = format!(
         r#"//! Auto-scaffolded page from prompt
 
 use yav::prelude::*;
@@ -1350,6 +1349,14 @@ pub fn page() -> Node {{
         sections = sections.join("\n"),
     );
 
+    let mut used_llm = false;
+    let page_rs = if let Some(ai_code) = try_generate_page_with_llm(prompt) {
+        used_llm = true;
+        ai_code
+    } else {
+        heuristic_rs
+    };
+
     let target_file = root
         .join("src")
         .join("routes")
@@ -1358,11 +1365,82 @@ pub fn page() -> Node {{
         fs::create_dir_all(parent)?;
     }
     fs::write(&target_file, page_rs)?;
-    println!(
-        "\x1b[32m✔ AI Page scaffolded:\x1b[0m {}",
-        target_file.display()
-    );
+    if used_llm {
+        println!(
+            "\x1b[32m✔ AI Page generated via LLM API:\x1b[0m {}",
+            target_file.display()
+        );
+    } else {
+        println!(
+            "\x1b[32m✔ Page scaffolded (local heuristic — set OPENAI_API_KEY for LLM generation):\x1b[0m {}",
+            target_file.display()
+        );
+    }
     Ok(target_file)
+}
+
+fn try_generate_page_with_llm(prompt: &str) -> Option<String> {
+    let api_key = std::env::var("OPENAI_API_KEY")
+        .or_else(|_| std::env::var("YAV_LLM_API_KEY"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())?;
+    let endpoint = std::env::var("YAV_LLM_ENDPOINT")
+        .unwrap_or_else(|_| "https://api.openai.com/v1/chat/completions".to_string());
+    let model = std::env::var("YAV_LLM_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_string());
+    let prompt_owned = prompt.to_string();
+
+    let handle = std::thread::spawn(move || -> Option<String> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        rt.block_on(async move {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+                .ok()?;
+            let body = serde_json::json!({
+                "model": model,
+                "temperature": 0.2,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": "Return only valid Rust source code for a Yav.rs route file importing `use yav::prelude::*;` and exporting `pub fn page() -> Node` with Tailwind classes inside `rsx! { ... }`. Do not wrap in markdown fences."
+                    },
+                    {
+                        "role": "user",
+                        "content": prompt_owned
+                    }
+                ]
+            });
+            let resp = client
+                .post(&endpoint)
+                .bearer_auth(&api_key)
+                .json(&body)
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let json: serde_json::Value = resp.json().await.ok()?;
+            let content = json["choices"][0]["message"]["content"].as_str()?;
+            let cleaned = content
+                .trim()
+                .trim_start_matches("```rust")
+                .trim_start_matches("```")
+                .trim_end_matches("```")
+                .trim()
+                .to_string();
+            if cleaned.contains("pub fn page()") && cleaned.contains("rsx!") {
+                Some(format!("{cleaned}\n"))
+            } else {
+                None
+            }
+        })
+    });
+
+    handle.join().ok().flatten()
 }
 
 #[cfg(test)]

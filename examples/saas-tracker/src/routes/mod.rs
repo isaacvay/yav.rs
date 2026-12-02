@@ -1,0 +1,9 @@
+pub mod about;
+pub mod app;
+pub mod graphql;
+pub mod health;
+pub mod index;
+pub mod login;
+pub mod logout;
+pub mod not_found;
+pub mod register;

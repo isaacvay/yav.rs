@@ -21,7 +21,7 @@ pub fn UserBadge(name: String, is_admin: bool) -> Node {
             {if is_admin {
                 rsx! { <span class="badge bg-red-500 text-white">Admin</span> }
             } else {
-                rsx! { <span class="badge text-gray-500">Membre</span> }
+                rsx! { <span class="badge text-gray-500">Member</span> }
             }}
         </div>
     }
@@ -1927,6 +1927,27 @@ rsx! {
     </div>
 }
 ```
+
+---
+
+## 59. SaaS & Enterprise Productivity Suite (`yav_ui::saas`)
+
+The [`saas`](../crates/yav-ui/src/saas.rs) module adds 14 accessible, dark-mode-ready components tailored for SaaS workspaces and billing/settings UIs:
+
+- `AvatarGroup` (`avatar_group`, `AvatarGroupItem`) — overlapping member avatar stack with automatic `+N` overflow badge
+- `StatusDot` (`status_dot`, `ServiceState`) — live service status pill (`Operational`, `Degraded`, `Outage`, `Offline`)
+- `QuotaBar` (`quota_bar`) — resource usage bar with threshold coloring (`>=75%` amber, `>=90%` rose)
+- `KeyValueList` (`key_value_list`, `KeyValueRow`) — definition list inspector with optional monospace formatting
+- `CopyField` (`copy_field`) — maskable API key / snippet field with declarative `yav:copy`
+- `TagInput` (`tag_input`) — multi-tag pill input
+- `ColorPicker` (`color_picker`) — preset color swatches paired with a native color input
+- `AnnouncementBanner` (`announcement_banner`, `BannerTone`) — dismissible (`data-dismiss`) announcement bar
+- `NotificationCenter` (`notification_center`, `NotificationItem`) — bell button with unread badge and `yav:toggle` panel
+- `ActivityFeed` (`activity_feed`, `ActivityEvent`) — collaborative workspace event stream
+- `PricingTable` (`pricing_table`, `PricingPlan`) — multi-tier pricing grid (`0 B JS` by default; optional `.interactive(true)` Monthly/Annual toggle)
+- `TreeView` (`tree_view`, `TreeNode`) — zero-JS collapsible tree built on `<details>/<summary>`
+- `SplitButton` (`split_button`, `SplitAction`) — primary CTA combined with a `yav:toggle` action menu
+- `Countdown` (`countdown`) — semantic sprint / launch countdown blocks
 
 ---
 

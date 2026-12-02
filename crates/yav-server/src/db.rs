@@ -709,6 +709,63 @@ impl PoolConfig {
     }
 }
 
+/// Parse stringified database column values returned by [`DatabaseAdapter::query_rows`]
+/// into typed Rust fields for `#[derive(Model)]` hydration.
+pub trait FromDbValue: Sized {
+    fn from_db_value(raw: Option<&str>) -> Result<Self, String>;
+}
+
+impl FromDbValue for String {
+    fn from_db_value(raw: Option<&str>) -> Result<Self, String> {
+        Ok(raw.unwrap_or_default().to_string())
+    }
+}
+
+impl FromDbValue for () {
+    fn from_db_value(_raw: Option<&str>) -> Result<Self, String> {
+        Ok(())
+    }
+}
+
+impl FromDbValue for bool {
+    fn from_db_value(raw: Option<&str>) -> Result<Self, String> {
+        match raw.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "t" | "yes" => Ok(true),
+            "0" | "false" | "f" | "no" | "" => Ok(false),
+            other => Err(format!("invalid bool value '{other}'")),
+        }
+    }
+}
+
+macro_rules! impl_from_db_num {
+    ($($t:ty),*) => {
+        $(
+            impl FromDbValue for $t {
+                fn from_db_value(raw: Option<&str>) -> Result<Self, String> {
+                    let s = raw.unwrap_or("").trim();
+                    if s.is_empty() {
+                        return Ok(0 as $t);
+                    }
+                    s.parse::<$t>()
+                        .map_err(|e| format!("failed to parse '{}': {e}", s))
+                }
+            }
+        )*
+    };
+}
+
+impl_from_db_num!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize, f32, f64);
+
+impl<T: FromDbValue> FromDbValue for Option<T> {
+    fn from_db_value(raw: Option<&str>) -> Result<Self, String> {
+        match raw {
+            None => Ok(None),
+            Some(s) if s.is_empty() || s.eq_ignore_ascii_case("null") => Ok(None),
+            Some(s) => T::from_db_value(Some(s)).map(Some),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

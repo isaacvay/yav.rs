@@ -331,12 +331,12 @@ Yav v0.2.0 introduces a modular, enterprise-grade authentication pipeline:
 
 ---
 
-## 18. Cryptographic PAdES PDF Digital Signatures (`yav-server::pdf_signer`)
+## 18. Cryptographic PDF Digital Signatures (`yav-server::pdf_signer`)
 
-Yav includes native digital signing conforming to the ISO 32000 PDF standard:
-- **PAdES Baseline**: Generates cryptographic ECDSA P-256 signatures over byte-range structures (`/ByteRange [0 offset1 offset2 len2]`).
-- **Tamper Evidence**: Any post-signing alteration to the document invalidates the byte-range hash check.
-- **Self-Contained Verification**: Embeds standard `/Type /Sig` and `/Filter /Adobe.PPKLite` dictionaries recognized by Adobe Acrobat and standard PDF viewers without external C libraries.
+Yav includes pure-Rust PDF digital signing over byte-range structures (`/ByteRange [0 offset1 offset2 len2]`):
+- **ECDSA P-256 & HMAC Signing**: `PadesSigner` computes ECDSA P-256 signatures over PDF byte ranges using `/Type /Sig`, `/Filter /Adobe.PPKLite`, and `/YavPubKey`; `PdfSigner` offers shared-secret HMAC-SHA256 integrity trailers.
+- **Tamper Evidence**: Any post-signing alteration to signed bytes invalidates `PadesSigner::verify`.
+- **Scope Note**: `PadesSigner` embeds raw DER-encoded ECDSA P-256 signatures rather than X.509 / PKCS#7 CMS certificate chains. Use an external PKI/HSM signer if third-party certificate chain validation (e.g., Adobe Acrobat trusted root CAs) is legally required.
 
 ---
 

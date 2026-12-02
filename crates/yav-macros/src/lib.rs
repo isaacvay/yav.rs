@@ -429,21 +429,15 @@ pub fn derive_model(input: TokenStream) -> TokenStream {
     }
 }
 
-/// Mark an async handler as transactional — wraps the body in a SQL transaction.
+/// Mark a function or async handler as transactional — wraps the body in a real SQL transaction.
 ///
-/// The macro rewrites the function to begin a transaction before the body and
-/// commit on `Ok` / rollback on `Err`. The function must return a `Result`.
+/// If the function accepts a database adapter parameter (`db`, `adapter`, `pool`, `conn`, or
+/// a parameter whose type is `DatabaseAdapter` / `SqliteDatabaseAdapter` / `PostgresDatabaseAdapter`),
+/// the macro calls `begin_tx()` on that adapter, rebinds the parameter inside the body to the
+/// pinned single-connection [`TxSession`], commits on `Ok`, and rolls back on `Err` or panic.
 ///
-/// # Example
-/// ```rust,ignore
-/// #[transactional]
-/// async fn transfer(from: i64, to: i64, amount: f64) -> Result<(), AppError> {
-///     // All queries here run inside a single transaction.
-///     debit(from, amount).await?;
-///     credit(to, amount).await?;
-///     Ok(())
-/// }
-/// ```
+/// If no explicit database parameter is present, it checks the SSR request context for a shared
+/// `Arc<dyn DatabaseAdapter>` and manages the transaction automatically if found.
 #[proc_macro_attribute]
 pub fn transactional(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let input_fn = parse_macro_input!(item as syn::ItemFn);
@@ -451,20 +445,84 @@ pub fn transactional(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let vis = &input_fn.vis;
     let sig = &input_fn.sig;
     let body = &input_fn.block;
-    let fn_name = &sig.ident;
-    let _ = fn_name; // suppress unused warning in expansion
+    let is_async = sig.asyncness.is_some();
+
+    let mut db_param_ident: Option<syn::Ident> = None;
+    for arg in &sig.inputs {
+        if let syn::FnArg::Typed(pt) = arg {
+            if let syn::Pat::Ident(pi) = &*pt.pat {
+                let pname = pi.ident.to_string();
+                let ty_matches = matches!(
+                    &*pt.ty,
+                    syn::Type::Reference(tr)
+                        if matches!(
+                            &*tr.elem,
+                            syn::Type::Path(tp) if tp.path.segments.last().is_some_and(|s| {
+                                matches!(
+                                    s.ident.to_string().as_str(),
+                                    "DatabaseAdapter" | "SqliteDatabaseAdapter" | "PostgresDatabaseAdapter"
+                                )
+                            })
+                        )
+                );
+                if matches!(pname.as_str(), "db" | "adapter" | "pool" | "conn") || ty_matches {
+                    db_param_ident = Some(pi.ident.clone());
+                    break;
+                }
+            }
+        }
+    }
+
+    let exec_body = if is_async {
+        quote::quote! { (async { #body }).await }
+    } else {
+        quote::quote! { (|| #body)() }
+    };
+
+    let wrapped = if let Some(db_ident) = db_param_ident {
+        quote::quote! {
+            let __yav_tx = ::yav::server::adapters::DatabaseAdapter::begin_tx(#db_ident)?;
+            let #db_ident: &dyn ::yav::server::adapters::DatabaseAdapter = &*__yav_tx;
+            let __yav_tx_result: ::std::result::Result<_, _> = #exec_body;
+            match __yav_tx_result {
+                ::std::result::Result::Ok(__ok) => {
+                    ::yav::server::adapters::TxSession::commit(&*__yav_tx)?;
+                    ::std::result::Result::Ok(__ok)
+                }
+                ::std::result::Result::Err(__err) => {
+                    let _ = ::yav::server::adapters::TxSession::rollback(&*__yav_tx);
+                    ::std::result::Result::Err(__err)
+                }
+            }
+        }
+    } else {
+        quote::quote! {
+            if let ::std::option::Option::Some(__yav_ctx_db) =
+                ::yav::core::context::use_context::<::std::sync::Arc<dyn ::yav::server::adapters::DatabaseAdapter>>()
+            {
+                let __yav_tx = ::yav::server::adapters::DatabaseAdapter::begin_tx(&*__yav_ctx_db)?;
+                let __yav_tx_result: ::std::result::Result<_, _> = #exec_body;
+                match __yav_tx_result {
+                    ::std::result::Result::Ok(__ok) => {
+                        ::yav::server::adapters::TxSession::commit(&*__yav_tx)?;
+                        ::std::result::Result::Ok(__ok)
+                    }
+                    ::std::result::Result::Err(__err) => {
+                        let _ = ::yav::server::adapters::TxSession::rollback(&*__yav_tx);
+                        ::std::result::Result::Err(__err)
+                    }
+                }
+            } else {
+                let __yav_tx_result: ::std::result::Result<_, _> = #exec_body;
+                __yav_tx_result
+            }
+        }
+    };
 
     let expanded = quote::quote! {
         #(#attrs)*
         #vis #sig {
-            // --- Begin Transaction wrapper ---
-            // The consuming code should have a `pool` or `tx` in scope.
-            // This macro simply wraps the body in a closure that the runtime
-            // can call within a transaction context.
-            let __yav_tx_result: ::std::result::Result<_, _> = (|| async {
-                #body
-            })().await;
-            __yav_tx_result
+            #wrapped
         }
     };
     expanded.into()

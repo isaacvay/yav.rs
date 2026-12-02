@@ -24,6 +24,86 @@ use crate::db::EmbeddedStore;
 use crate::email::{EmailMessage, Mailer};
 use crate::storage::{ObjectMeta, ObjectStorage, PresignedUrlSigner};
 
+/// An active, single-connection database transaction guard.
+///
+/// Implementations roll back automatically on `Drop` if [`TxSession::commit`]
+/// has not been called.
+pub trait TxSession: DatabaseAdapter {
+    /// Commit the transaction explicitly.
+    fn commit(&self) -> Result<(), String>;
+    /// Roll back the transaction explicitly.
+    fn rollback(&self) -> Result<(), String>;
+}
+
+/// Default RAII transaction wrapper for [`DatabaseAdapter`] implementations that
+/// handle `BEGIN` / `COMMIT` / `ROLLBACK` on `self`.
+pub struct ScopedTxSession<'a, A: DatabaseAdapter + ?Sized> {
+    adapter: &'a A,
+    finished: std::sync::atomic::AtomicBool,
+}
+
+impl<'a, A: DatabaseAdapter + ?Sized> ScopedTxSession<'a, A> {
+    pub fn start(adapter: &'a A) -> Result<Self, String> {
+        adapter.execute("BEGIN", &[])?;
+        Ok(Self {
+            adapter,
+            finished: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+}
+
+impl<'a, A: DatabaseAdapter + ?Sized> DatabaseAdapter for ScopedTxSession<'a, A> {
+    fn execute(&self, sql: &str, params: &[String]) -> Result<u64, String> {
+        self.adapter.execute(sql, params)
+    }
+
+    fn query_rows(
+        &self,
+        sql: &str,
+        params: &[String],
+    ) -> Result<Vec<HashMap<String, String>>, String> {
+        self.adapter.query_rows(sql, params)
+    }
+
+    fn health_check(&self) -> bool {
+        self.adapter.health_check()
+    }
+
+    fn begin_tx<'b>(&'b self) -> Result<Box<dyn TxSession + 'b>, String> {
+        Err("Cannot call begin_tx() inside an active ScopedTxSession".to_string())
+    }
+}
+
+impl<'a, A: DatabaseAdapter + ?Sized> TxSession for ScopedTxSession<'a, A> {
+    fn commit(&self) -> Result<(), String> {
+        if !self
+            .finished
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.adapter.execute("COMMIT", &[])?;
+        }
+        Ok(())
+    }
+
+    fn rollback(&self) -> Result<(), String> {
+        if !self
+            .finished
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.adapter.execute("ROLLBACK", &[])?;
+        }
+        Ok(())
+    }
+}
+
+impl<'a, A: DatabaseAdapter + ?Sized> Drop for ScopedTxSession<'a, A> {
+    fn drop(&mut self) {
+        if !self.finished.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = self.adapter.execute("ROLLBACK", &[]);
+        }
+    }
+}
+
 /// Pluggable SQL / NoSQL database driver trait (implementable for Postgres, SQLite, MySQL, Turso).
 pub trait DatabaseAdapter: Send + Sync {
     /// Execute a parameterized statement (`INSERT`, `UPDATE`, `DELETE`, `DDL`) and return affected rows.
@@ -42,6 +122,11 @@ pub trait DatabaseAdapter: Send + Sync {
     /// implementation must override this only after a real connectivity probe.
     fn health_check(&self) -> bool {
         false
+    }
+
+    /// Begin a database transaction and return an RAII [`TxSession`] handle.
+    fn begin_tx<'a>(&'a self) -> Result<Box<dyn TxSession + 'a>, String> {
+        Ok(Box::new(ScopedTxSession::<Self>::start(self)?))
     }
 }
 
@@ -128,6 +213,13 @@ impl DatabaseAdapter for MockDatabaseAdapter {
     /// Always unhealthy: there is no real database to connect to.
     fn health_check(&self) -> bool {
         false
+    }
+
+    fn begin_tx<'a>(&'a self) -> Result<Box<dyn TxSession + 'a>, String> {
+        Err(
+            "MockDatabaseAdapter: no real database driver configured; transaction was NOT started"
+                .into(),
+        )
     }
 }
 

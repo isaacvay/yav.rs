@@ -825,12 +825,19 @@ impl YavApp {
         self
     }
 
-    /// Register a [`YavPlugin`](crate::plugin::YavPlugin) with lifecycle hooks (`on_startup`, `on_request`, `on_response`).
+    /// Register a [`YavPlugin`](crate::plugin::YavPlugin) with lifecycle hooks (`on_startup`, `on_request`, `on_response`, `on_error`).
     #[must_use]
     pub fn plugin(mut self, plugin: impl crate::plugin::YavPlugin) -> Self {
         if let Err(err) = self.plugins.register(plugin) {
             tracing::warn!("Skipping duplicate plugin registration: {err}");
         }
+        self
+    }
+
+    /// Push configuration key-value pairs to all registered plugins (`YavPlugin::on_config`).
+    #[must_use]
+    pub fn with_plugin_config(self, config: &std::collections::HashMap<String, String>) -> Self {
+        self.plugins.configure_all(config);
         self
     }
 
@@ -1504,6 +1511,13 @@ impl YavApp {
                             return plugins.on_response(short);
                         }
                         let resp = next.run(req).await;
+                        if resp.status().is_server_error() {
+                            let err = std::io::Error::other(format!(
+                                "HTTP {} server error response",
+                                resp.status().as_u16()
+                            ));
+                            plugins.on_error(&err);
+                        }
                         plugins.on_response(resp)
                     }
                 },

@@ -263,8 +263,8 @@ rsx! {
         </div>
 
         <p class="mt-4 text-lg">
-            "Total : " 
-            <span yav:text="'€' + (count * unit_price)">"€49"</span>
+            "Total: "
+            <span yav:text="'$' + (count * unit_price)">"$49"</span>
         </p>
 
         <div class="track h-2 bg-zinc-800 rounded mt-4">
@@ -283,12 +283,12 @@ rsx! {
 
 ## 5. SSR Tree-Shaking Guarantee
 
-Every script is tree-shaken on the server before response transmission:
+Every script is tree-shaken on the server before response transmission (`html_needs_micro_actions` and specialized runtime detectors in `yav-core`):
 
-| Feature Present in Rendered HTML | Injected Runtime | Overhead |
-|----------------------------------|------------------|----------|
-| `yav:toggle`, `yav:copy`, `yav:hotkey`, `yav:tab`, `yav:filter` | `yav-micro-actions` | ~2.1 KB |
-| `yav:cursor`, `CursorSpotlight`, `TiltPlate`, `Magnetic` | `yav-cursor-runtime` | ~1.3 KB |
-| `yav:animate`, `yav:reveal`, `CountUp`, `AnimatedBar`, `TypewriterCode` | `yav-motion-runtime` | ~1.8 KB |
-| `yav:state`, `yav:bind`, `yav:text`, `yav:on-click` | `yav-signals-runtime` | ~0.9 KB |
-| *None of the above* | **None** | **0 KB** |
+| Feature Present in Rendered HTML | Injected Runtime | Static Page Footprint |
+|----------------------------------|------------------|-----------------------|
+| `yav:toggle`, `yav:get`/`post`, `yav:copy`, `yav:hotkey`, `yav:tab`, `yav:filter`, `<dialog>` | `yav-micro-actions` | On demand (~15 KB raw) |
+| `yav:cursor`, `CursorSpotlight`, `TiltPlate`, `Magnetic` | `yav-cursor-runtime` | On demand (~3 KB raw) |
+| `yav:animate`, `yav:reveal`, `CountUp`, `AnimatedBar`, `TypewriterCode` | `yav-motion-runtime` | On demand (~9.8 KB raw) |
+| `yav:state`, `yav:bind`, `yav:text`, `yav:on-click`, `KanbanBoard`, `FlowCanvas`, `Spreadsheet`, `AiChat` | `yav-signals-runtime` | On demand (~12 KB raw) |
+| *None of the above (pure HTML / Tailwind CSS)* | **None** | **0 B (zero `<script>` tags)** |

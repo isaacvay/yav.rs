@@ -545,6 +545,190 @@ impl ImageTransformPipeline {
             .collect::<Vec<_>>()
             .join(" → ")
     }
+
+    /// Execute the full transformation pipeline on raw uploaded image bytes.
+    ///
+    /// Decodes the image, applies every [`ImageTransform`] step in order
+    /// (resizing, center-cropping, thumbnailing, translucent badge/glyph
+    /// watermarking, and format conversion), and returns the encoded output
+    /// bytes along with the resulting MIME content-type.
+    pub fn apply(&self, input_bytes: &[u8]) -> Result<(Vec<u8>, &'static str), String> {
+        let detected = image::guess_format(input_bytes).ok();
+        let mut img = image::load_from_memory(input_bytes)
+            .map_err(|e| format!("Failed to decode image payload: {e}"))?;
+
+        let mut target_format = match detected {
+            Some(image::ImageFormat::WebP) => image::ImageFormat::WebP,
+            Some(image::ImageFormat::Jpeg) => image::ImageFormat::Jpeg,
+            _ => image::ImageFormat::Png,
+        };
+
+        for step in &self.transforms {
+            match step {
+                ImageTransform::Resize {
+                    max_width,
+                    max_height,
+                } => {
+                    let w = (*max_width).max(1);
+                    let h = (*max_height).max(1);
+                    img = img.resize(w, h, image::imageops::FilterType::Lanczos3);
+                }
+                ImageTransform::CropCenter { width, height } => {
+                    let iw = img.width();
+                    let ih = img.height();
+                    if iw > 0 && ih > 0 {
+                        let cw = (*width).max(1).min(iw);
+                        let ch = (*height).max(1).min(ih);
+                        let x = (iw - cw) / 2;
+                        let y = (ih - ch) / 2;
+                        img = img.crop_imm(x, y, cw, ch);
+                    }
+                }
+                ImageTransform::Thumbnail(size) => {
+                    let s = (*size).max(1);
+                    img = img.thumbnail(s, s);
+                }
+                ImageTransform::Watermark { text, opacity } => {
+                    img = apply_text_watermark(img, text, *opacity);
+                }
+                ImageTransform::ConvertFormat(fmt) => {
+                    target_format = match fmt.trim().to_ascii_lowercase().as_str() {
+                        "webp" => image::ImageFormat::WebP,
+                        "jpeg" | "jpg" => image::ImageFormat::Jpeg,
+                        "png" => image::ImageFormat::Png,
+                        other => {
+                            return Err(format!("Unsupported output image format: '{other}'"));
+                        }
+                    };
+                }
+            }
+        }
+
+        let mut out = std::io::Cursor::new(Vec::new());
+        let mime = match target_format {
+            image::ImageFormat::WebP => {
+                img.write_to(&mut out, image::ImageFormat::WebP)
+                    .map_err(|e| format!("WebP encode failed: {e}"))?;
+                "image/webp"
+            }
+            image::ImageFormat::Jpeg => {
+                img.to_rgb8()
+                    .write_to(&mut out, image::ImageFormat::Jpeg)
+                    .map_err(|e| format!("JPEG encode failed: {e}"))?;
+                "image/jpeg"
+            }
+            _ => {
+                img.write_to(&mut out, image::ImageFormat::Png)
+                    .map_err(|e| format!("PNG encode failed: {e}"))?;
+                "image/png"
+            }
+        };
+
+        Ok((out.into_inner(), mime))
+    }
+}
+
+fn glyph_3x5(ch: char) -> [u8; 5] {
+    match ch.to_ascii_uppercase() {
+        'A' => [0b010, 0b101, 0b111, 0b101, 0b101],
+        'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
+        'C' => [0b011, 0b100, 0b100, 0b100, 0b011],
+        'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
+        'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
+        'F' => [0b111, 0b100, 0b110, 0b100, 0b100],
+        'G' => [0b011, 0b100, 0b101, 0b101, 0b011],
+        'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
+        'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
+        'J' => [0b001, 0b001, 0b001, 0b101, 0b010],
+        'K' => [0b101, 0b101, 0b110, 0b101, 0b101],
+        'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
+        'M' => [0b101, 0b111, 0b101, 0b101, 0b101],
+        'N' => [0b111, 0b101, 0b101, 0b101, 0b101],
+        'O' => [0b010, 0b101, 0b101, 0b101, 0b010],
+        'P' => [0b110, 0b101, 0b110, 0b100, 0b100],
+        'Q' => [0b010, 0b101, 0b101, 0b111, 0b011],
+        'R' => [0b110, 0b101, 0b110, 0b101, 0b101],
+        'S' => [0b011, 0b100, 0b010, 0b001, 0b110],
+        'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
+        'U' => [0b101, 0b101, 0b101, 0b101, 0b111],
+        'V' => [0b101, 0b101, 0b101, 0b101, 0b010],
+        'W' => [0b101, 0b101, 0b111, 0b111, 0b101],
+        'X' => [0b101, 0b101, 0b010, 0b101, 0b101],
+        'Y' => [0b101, 0b101, 0b010, 0b010, 0b010],
+        'Z' => [0b111, 0b001, 0b010, 0b100, 0b111],
+        '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
+        '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+        '2' => [0b110, 0b001, 0b010, 0b100, 0b111],
+        '3' => [0b110, 0b001, 0b110, 0b001, 0b110],
+        '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+        '5' => [0b111, 0b100, 0b110, 0b001, 0b110],
+        '6' => [0b011, 0b100, 0b111, 0b101, 0b111],
+        '7' => [0b111, 0b001, 0b010, 0b010, 0b010],
+        '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
+        '9' => [0b111, 0b101, 0b111, 0b001, 0b110],
+        '.' => [0b000, 0b000, 0b000, 0b000, 0b010],
+        '-' => [0b000, 0b000, 0b111, 0b000, 0b000],
+        ' ' => [0b000, 0b000, 0b000, 0b000, 0b000],
+        _ => [0b111, 0b101, 0b111, 0b101, 0b111],
+    }
+}
+
+fn apply_text_watermark(img: image::DynamicImage, text: &str, opacity: f32) -> image::DynamicImage {
+    let mut rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 || text.is_empty() {
+        return image::DynamicImage::ImageRgba8(rgba);
+    }
+
+    let alpha = opacity.clamp(0.05, 1.0);
+    let chars: Vec<char> = text.chars().take(24).collect();
+    let scale = if w >= 400 { 2u32 } else { 1u32 };
+    let text_w = (chars.len() as u32) * (4 * scale);
+    let text_h = 5 * scale;
+    let pad = 4 * scale;
+
+    let box_w = (text_w + pad * 2).min(w);
+    let box_h = (text_h + pad * 2).min(h);
+    let start_x = w.saturating_sub(box_w + pad);
+    let start_y = h.saturating_sub(box_h + pad);
+
+    // Subtle dark backing pill for readability
+    let bg_alpha = alpha * 0.45;
+    for py in start_y..(start_y + box_h).min(h) {
+        for px in start_x..(start_x + box_w).min(w) {
+            let p = rgba.get_pixel_mut(px, py);
+            p[0] = ((p[0] as f32) * (1.0 - bg_alpha)) as u8;
+            p[1] = ((p[1] as f32) * (1.0 - bg_alpha)) as u8;
+            p[2] = ((p[2] as f32) * (1.0 - bg_alpha)) as u8;
+        }
+    }
+
+    // Crisp white glyph overlay
+    for (idx, ch) in chars.iter().enumerate() {
+        let rows = glyph_3x5(*ch);
+        let gx = start_x + pad + (idx as u32) * (4 * scale);
+        let gy = start_y + pad;
+        for (ry, row_bits) in rows.iter().enumerate() {
+            for rx in 0..3u32 {
+                if (row_bits & (1 << (2 - rx))) != 0 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let px = gx + rx * scale + sx;
+                            let py = gy + (ry as u32) * scale + sy;
+                            if px < w && py < h {
+                                let p = rgba.get_pixel_mut(px, py);
+                                p[0] = ((p[0] as f32) * (1.0 - alpha) + 255.0 * alpha) as u8;
+                                p[1] = ((p[1] as f32) * (1.0 - alpha) + 255.0 * alpha) as u8;
+                                p[2] = ((p[2] as f32) * (1.0 - alpha) + 255.0 * alpha) as u8;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    image::DynamicImage::ImageRgba8(rgba)
 }
 
 /// Client-side upload progress bar script (embeddable in RSX templates).
@@ -687,5 +871,28 @@ mod tests {
                 max_allowed: MAX_IN_MEMORY_UPLOAD_BYTES
             }
         );
+    }
+
+    #[test]
+    fn test_image_transform_pipeline_apply_real_image() {
+        let img = image::RgbaImage::from_pixel(120, 80, image::Rgba([20, 80, 200, 255]));
+        let mut raw = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut raw, image::ImageFormat::Png)
+            .unwrap();
+
+        let pipeline = ImageTransformPipeline::new()
+            .resize(64, 64)
+            .crop_center(40, 30)
+            .watermark("YAV", 0.7)
+            .convert("webp");
+
+        let (out_bytes, mime) = pipeline
+            .apply(&raw.into_inner())
+            .expect("pipeline apply must succeed");
+        assert_eq!(mime, "image/webp");
+        let decoded = image::load_from_memory(&out_bytes).expect("output webp must decode");
+        assert_eq!(decoded.width(), 40);
+        assert_eq!(decoded.height(), 30);
     }
 }

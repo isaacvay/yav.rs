@@ -107,8 +107,8 @@ pub use action::{ActionValidatorFn, BoxLoaderFn, FormAction, Loader, RouteContex
 #[allow(deprecated)] // legacy compatibility aliases are intentionally re-exported
 pub use adapters::{
     CacheAdapter, DatabaseAdapter, EmbeddedDatabaseAdapter, LlmAdapter, LocalLlmAdapter,
-    MailAdapter, MemoryCacheAdapter, MemoryMailAdapter, MemoryStorageAdapter, ServiceAdapters,
-    StorageAdapter,
+    MailAdapter, MemoryCacheAdapter, MemoryMailAdapter, MemoryStorageAdapter, ScopedTxSession,
+    ServiceAdapters, StorageAdapter, TxSession,
 };
 
 // AI SDK, Streaming UI, Tool Calling & Hybrid RAG
@@ -151,8 +151,8 @@ pub use cache::{CacheEntry, CachePolicy, CacheStats, SsrCache};
 
 // Database Migrator, Parameterized Query Builder & Embedded Store
 pub use db::{
-    AppliedMigration, DbBackend, EmbeddedStore, Migration, MigrationStatus, Migrator, Order,
-    PoolConfig, QueryBuilder,
+    AppliedMigration, DbBackend, EmbeddedStore, FromDbValue, Migration, MigrationStatus, Migrator,
+    Order, PoolConfig, QueryBuilder,
 };
 
 // Transactional Email Engine (RSX -> HTML + Plain Text)
@@ -343,6 +343,7 @@ pub use resumable_upload::{
 pub use web_push::{PushSubscription, VapidSigner, WebPushNotification};
 
 // Axum re-exports for framework convenience
+pub use axum;
 pub use axum::{
     extract::{Path, Query, Request},
     http::{HeaderMap, Method, StatusCode},
@@ -356,8 +357,8 @@ pub mod prelude {
     #[allow(deprecated)] // legacy compatibility aliases are intentionally re-exported
     pub use crate::adapters::{
         CacheAdapter, DatabaseAdapter, EmbeddedDatabaseAdapter, LlmAdapter, LocalLlmAdapter,
-        MailAdapter, MemoryCacheAdapter, MemoryMailAdapter, MemoryStorageAdapter, ServiceAdapters,
-        StorageAdapter,
+        MailAdapter, MemoryCacheAdapter, MemoryMailAdapter, MemoryStorageAdapter, ScopedTxSession,
+        ServiceAdapters, StorageAdapter, TxSession,
     };
     pub use crate::ai::{
         cosine_similarity, reciprocal_rank_fusion, rerank_hybrid, stream_text_sse,
@@ -376,7 +377,7 @@ pub mod prelude {
     };
     pub use crate::cache::{CacheEntry, CachePolicy, CacheStats, SsrCache};
     pub use crate::db::{
-        DbBackend, EmbeddedStore, Migration, Migrator, Order, PoolConfig, QueryBuilder,
+        DbBackend, EmbeddedStore, FromDbValue, Migration, Migrator, Order, PoolConfig, QueryBuilder,
     };
     pub use crate::distributed_cache::{CacheItem, DistributedCache, MemoryL1Store};
     pub use crate::distributed_lock::{DistributedLock, LeaderElector, LockCoordinator};

@@ -134,23 +134,13 @@ pub async fn run_with_options(
         }
     }
 
-    // Edge-specific post-processing
+    // Edge-specific post-processing: generate real deployment configs & entry shims in out_dir
     if let Some(ref target) = edge {
         println!("  • Edge adapter: {target}");
-        match target {
-            EdgeTarget::CloudflareWorkers => {
-                println!("  • wrangler.toml: configure with `wrangler publish`");
-                println!("  • KV namespace: bind to YAV_CACHE for SSR caching");
-            }
-            EdgeTarget::DenoDeploy => {
-                println!("  • Deploy with: `deployctl deploy --project=<name> dist/`");
-            }
-            EdgeTarget::VercelEdge => {
-                println!("  • vercel.json: edge function configuration generated");
-            }
-            EdgeTarget::Generic => {
-                println!("  • Generic WASM edge bundle created");
-            }
+        let out_root = std::path::Path::new(&config.build.out_dir);
+        let generated_files = emit_edge_artifacts(*target, out_root, &config.project.name)?;
+        for path in &generated_files {
+            println!("  • Generated edge artifact: {}", path.display());
         }
     }
 
@@ -174,4 +164,99 @@ pub async fn run_with_options(
     println!("\n\x1b[1;32m✔ {} ready for deployment\x1b[0m", mode);
 
     Ok(())
+}
+
+/// Generate concrete edge runtime configuration & entrypoint artifacts inside `out_dir`.
+pub fn emit_edge_artifacts(
+    target: EdgeTarget,
+    out_dir: &std::path::Path,
+    project_name: &str,
+) -> Result<Vec<std::path::PathBuf>, Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(out_dir)?;
+    let safe_name: String = project_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let mut created = Vec::new();
+
+    match target {
+        EdgeTarget::CloudflareWorkers => {
+            let wrangler = out_dir.join("wrangler.toml");
+            std::fs::write(
+                &wrangler,
+                format!(
+                    "name = \"{safe_name}\"\nmain = \"worker.mjs\"\ncompatibility_date = \"2025-01-01\"\n\n[assets]\ndirectory = \"./assets\"\n"
+                ),
+            )?;
+            let worker = out_dir.join("worker.mjs");
+            std::fs::write(
+                &worker,
+                "export default {\n  async fetch(request, env) {\n    if (env.ORIGIN_URL) {\n      const url = new URL(request.url);\n      const target = new URL(url.pathname + url.search, env.ORIGIN_URL);\n      return fetch(target.toString(), request);\n    }\n    return env.ASSETS ? env.ASSETS.fetch(request) : new Response(\"Yav Edge Worker Ready\", { status: 200 });\n  }\n};\n",
+            )?;
+            created.push(wrangler);
+            created.push(worker);
+        }
+        EdgeTarget::DenoDeploy => {
+            let deno_cfg = out_dir.join("deno.json");
+            std::fs::write(&deno_cfg, "{\n  \"tasks\": {\n    \"start\": \"deno run --allow-net --allow-env main.ts\"\n  }\n}\n")?;
+            let main_ts = out_dir.join("main.ts");
+            std::fs::write(
+                &main_ts,
+                "const origin = Deno.env.get(\"ORIGIN_URL\");\nDeno.serve(async (req: Request) => {\n  if (origin) {\n    const url = new URL(req.url);\n    return fetch(new URL(url.pathname + url.search, origin), req);\n  }\n  return new Response(\"Yav Deno Edge Ready\", { status: 200 });\n});\n",
+            )?;
+            created.push(deno_cfg);
+            created.push(main_ts);
+        }
+        EdgeTarget::VercelEdge => {
+            let api_dir = out_dir.join("api");
+            std::fs::create_dir_all(&api_dir)?;
+            let vercel = out_dir.join("vercel.json");
+            std::fs::write(
+                &vercel,
+                "{\n  \"version\": 2,\n  \"rewrites\": [{ \"source\": \"/(.*)\", \"destination\": \"/api/index.mjs\" }]\n}\n",
+            )?;
+            let handler = api_dir.join("index.mjs");
+            std::fs::write(
+                &handler,
+                "export const config = { runtime: 'edge' };\nexport default async function handler(request) {\n  return new Response('Yav Vercel Edge Ready', { status: 200 });\n}\n",
+            )?;
+            created.push(vercel);
+            created.push(handler);
+        }
+        EdgeTarget::Generic => {
+            let manifest = out_dir.join("edge-manifest.json");
+            std::fs::write(
+                &manifest,
+                format!(
+                    "{{\n  \"framework\": \"yav\",\n  \"project\": \"{safe_name}\",\n  \"target\": \"wasm32-unknown-unknown\"\n}}\n"
+                ),
+            )?;
+            created.push(manifest);
+        }
+    }
+
+    Ok(created)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_emit_edge_artifacts_writes_real_files() {
+        let dir = std::env::temp_dir().join(format!("yav_edge_test_{}", std::process::id()));
+        let files = emit_edge_artifacts(EdgeTarget::CloudflareWorkers, &dir, "My App").unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(dir.join("wrangler.toml").is_file());
+        assert!(dir.join("worker.mjs").is_file());
+        let toml = std::fs::read_to_string(dir.join("wrangler.toml")).unwrap();
+        assert!(toml.contains("name = \"my-app\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

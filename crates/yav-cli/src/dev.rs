@@ -217,8 +217,7 @@ pub async fn run(cli_port: u16) -> Result<(), Box<dyn std::error::Error>> {
     // handle so the main loop can stop it without owning the whole server.
     let (reload_server, reload_port) = ReloadServer::start(35729).await?;
     let reload_shutdown = reload_server.shutdown_handle();
-    println!("\x1b[32m  ➜  Live reload:  http://127.0.0.1:{reload_port}\x1b[0m");
-    println!("\x1b[90m     Live reload enabled automatically for browser sessions\x1b[0m");
+    println!("\x1b[90m  ● Live reload active (port {reload_port})\x1b[0m");
 
     // 3. Initial Tailwind compile if enabled
     let tailwind_mgr = if config.tailwind.enabled {
@@ -258,16 +257,10 @@ pub async fn run(cli_port: u16) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // 4. Start child application server
-    println!("\x1b[34m  ● Starting application server...\x1b[0m");
+    println!("\x1b[34m  ● Building & starting application server (port {server_port})...\x1b[0m\n");
     let mut server_child: Option<tokio::process::Child> =
         match spawn_server(server_port, reload_port) {
-            Ok(child) => {
-                println!(
-                    "\x1b[1;32m  ➜  Local:        http://{}:{}\x1b[0m\n",
-                    config.server.host, server_port
-                );
-                Some(child)
-            }
+            Ok(child) => Some(child),
             Err(e) => {
                 eprintln!("\x1b[31m✖ Failed to spawn cargo run: {e}\x1b[0m");
                 None

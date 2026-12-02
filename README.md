@@ -329,7 +329,7 @@ Rust source; `yav` enables the Classic family by default (~1,900 variants) and
 
 ## What else is in the box
 
-Yav is not a thin wrapper. It ships **82 UI components** across **56 modules**,
+Yav is not a thin wrapper. It ships **117+ UI components** across **58 modules**,
 bundled with **8 themes**, a **~1,900-icon** classic set (and **~13,600** more
 behind the `full-icons` feature), and **57 server modules** for sessions, CSRF,
 auth, jobs, graphs and streaming. A short index first; the component names below
@@ -342,12 +342,12 @@ it are real, taken from `yav-ui`. The full component catalogue lives in
 | UI | `yav-ui`: drawers, charts, grids, editors, 8 themes, motion | ready |
 | Routing | `auto_routes!`, `typed_routes!`, `url_for()` | ready |
 | Server | `YavApp`, sessions, `CsrfConfig`, `SecurityHeadersConfig` | ready |
-| Forms and data | `FromFormData`, `#[server]`, `CsvBuilder`, `PdfDocument` | library |
+| Forms and data | `FromFormData`, `#[derive(Model)]`, `#[transactional]`, `#[server]`, `CsvBuilder`, `PdfDocument` | real ORM/TX over `DatabaseAdapter` |
 | Auth | `JwtManager`, `Totp`, `PasskeyManager`, `RebacGraph`, `PolicyEngine` | library |
 | Observability | `YavApp::otel(true)`, `OtelTracer`, `SecurityAuditor`, `CspReporter` | opt-in automatic HTTP spans; DB/AI spans still manual |
-| Integrations | `GraphQlSchema`, `WebPushNotification`, `FederationGateway`, `McpServer` | library, not mounted |
-| Images | `ImagePipeline`, `WebPEncoder` | WebP output only; no AVIF encoder |
-| Build | `package.yavml`, Tailwind CLI, `yav export` | ready |
+| Integrations | `GraphQlSchema` (+ SSE subscriptions), `WebPushNotification`, `FederationGateway`, `McpServer` | library, mountable handlers |
+| Images | `ImagePipeline`, `ImageTransformPipeline::apply()`, `WebPEncoder` | PNG, JPEG, WebP (Lanczos3 + watermark) |
+| Build | `package.yavml`, Tailwind CLI, `yav export` | ready (0 B JS on static pages) |
 | Local primitives | `DistributedCache`, `DistributedLock`, `TransactionalOutbox`, `DbReplicaPool` | in-memory, single process |
 | Experimental | `ai`, `pdf_signer`, `pdf_viewer` | library modules |
 
@@ -359,12 +359,17 @@ Argon2id, an OTLP exporter, a11y linting, advanced Markdown and Fluent i18n.
 See [Opt-in integrations](docs/opt-in-integrations.md) for the feature names,
 entry points and the boundaries that still apply.
 
-A few things that are easy to misread. The GraphQL executor is a small
-top-level field resolver (no fragments, variables or directives) with a
-hand-written playground page, not GraphiQL 3.x. `pdf_signer` produces an HMAC
-integrity tag, not a PAdES/X.509 signature. `SecurityAuditor` computes a local
-header heuristic, not an OWASP certification. With no Cargo feature enabled,
-the service adapters are explicitly named test mocks and return errors; the
+A few things that are easy to misread. `GraphQlSchema` includes top-level
+resolvers, fragments, `$variables`, `@include`/`@skip` directives, SDL parsing,
+and SSE subscription streaming (`graphql_handler`), backed by an inline GraphiQL
+HTML page rather than full GraphiQL 3.x. `pdf_signer` (`PdfSigner` HMAC /
+`PadesSigner` raw DER ECDSA P-256 over `/ByteRange`) provides self-contained
+tamper detection, not an external X.509 / PKCS#7 CMS certificate chain for
+Adobe Acrobat. `SecurityAuditor` computes a local header heuristic, not an
+OWASP certification. Static pages emit **0 B client JS**; tree-shaken modular
+scripts are injected only when `yav:*` directives or interactive components
+(`KanbanBoard`, `Spreadsheet`, `FlowCanvas`, etc.) appear in the rendered HTML.
+With no Cargo feature enabled, the service adapters are explicitly named test mocks and return errors; the
 opt-in features above replace them with real drivers.
 The metrics dashboard reads real `OtelTracer` counters and shows `0` for
 anything that is not instrumented.
@@ -410,14 +415,14 @@ The complete list, with props and usage, is in
 |---|---|
 | `yav new <name> [--check]` | Scaffold a project; `--check` verifies it with `cargo check` |
 | `yav dev` | Dev server with targeted per-crate compilation, live reload and error overlay |
-| `yav build` | Release binary, purged CSS (`--edge`, `--size-opt`, `--tree-shake-icons`) |
+| `yav build` | Release binary, purged CSS, edge configs (`--edge`, `--size-opt`, `--tree-shake-icons`) |
 | `yav export` | Static site generation into `dist/` |
 | `yav routes` | Print the resolved route table |
 | `yav doctor [--fix]` | Check toolchains, project health and run `cargo audit` (with auto-repair) |
 | `yav check` | Validate manifest and syntax |
 | `yav test` | Run the test suite (`--e2e`, `--visual`, `--coverage`, `--snapshot`) |
-| `yav bench` | Run automated SSR and router radix trie benchmarks |
-| `yav docs [--serve]` | Launch interactive component Storybook and live RSX playground |
+| `yav bench` | Run reproducible SSR, router, `YavApp` dispatch, and `--http` loopback benchmarks |
+| `yav docs [--serve]` | Launch interactive component Storybook gallery and live HTML previewer |
 | `yav workspace` | Manage multi-app Cargo monorepos (`init`, `list`, `build`, `check`) |
 | `yav migrate <framework>` | Analyze and scaffold migration from Next.js, Leptos, or Actix |
 | `yav generate <target>` | Scaffold routes, components, layouts, admin CRUD dashboards, or AI pages |
@@ -445,7 +450,16 @@ emits framework and route types; it does not parse arbitrary Rust structs.
 
 ## Examples
 
-[`examples/dashboard`](examples/dashboard/) is a full application: KPI cards,
+[`examples/saas-tracker`](examples/saas-tracker/) is a full-stack SQLite SaaS issue
+tracker: 0 KB JS static landing page, `#[derive(Model)]` + `#[transactional]`
+commits/rollbacks, CSRF-protected forms, and an interactive `KanbanBoard` with
+LexoRank ordering. Run it separately:
+
+```bash
+cargo test --manifest-path examples/saas-tracker/Cargo.toml
+```
+
+[`examples/dashboard`](examples/dashboard/) is a dashboard application: KPI cards,
 dynamic routes, a component gallery, an icon explorer and a CSRF-protected
 settings form. It is excluded from the workspace, so check it separately:
 

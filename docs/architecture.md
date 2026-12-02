@@ -17,7 +17,7 @@ yav (umbrella re-exports)
 │   └── yav-router
 ├── yav-icons (13,000+ embedded icons: Lucide Classic, MynaUI Minimal, Phosphor System)
 │   └── yav-core
-├── yav-ui (58 enterprise components: Charts, DataGrid, KanbanBoard, FlowCanvas, OrgChart, AudioWaveform, LogViewer, Whiteboard, AiFilterBar, VirtualList, RichTextEditor, AiChat, DevTools, Calendar/Scheduler, Spreadsheet, DiffViewer, MediaPlayer, Image, VectorMap, GanttChart, PdfViewer, SpotlightTour, MediaRecorder, ModelViewer3D, CodePlayground, JsonTreeViewer, HexGrid, SignaturePad, Timeline, ImageCompareSlider, CookieConsent)
+├── yav-ui (117+ UI components across 58 modules: Charts, DataGrid, KanbanBoard, FlowCanvas, OrgChart, AudioWaveform, LogViewer, Whiteboard, AiFilterBar, VirtualList, RichTextEditor, AiChat, DevTools, Calendar/Scheduler, Spreadsheet, DiffViewer, MediaPlayer, Image, VectorMap, GanttChart, PdfViewer, SpotlightTour, MediaRecorder, ModelViewer3D, CodePlayground, JsonTreeViewer, HexGrid, SignaturePad, Timeline, ImageCompareSlider, CookieConsent, plus 14 SaaS components in yav-ui::saas)
 │   ├── yav-core
 │   └── yav-icons
 ├── yav-build (package.yavml manifest, Tailwind CLI, asset pipeline, HTML/CSS minifier, search index, PWA generator)
@@ -390,15 +390,15 @@ In-memory broadcast channel allowing async server events, background tasks, or p
   - Progressive enhancement fallback: functions transparently accept standard HTML form POST submissions when JavaScript is disabled.
 
 ### 49. Declarative ORM & QueryBuilder (`yav-macros::model_derive`, `yav-server::db`)
-- `#[derive(Model)]` macro generates clean CRUD operations and type-safe query builders:
-  - Model attributes: `#[table("users")]`, `#[primary_key]`, `#[has_many]`, `#[belongs_to]`, and `#[many_to_many]`.
-  - Dynamic `{Struct}QueryBuilder` for fluent query composition (`User::query().where_eq("status", "active").limit(10)`).
-  - Declarative transaction handling with `#[transactional]` on server handlers.
+- `#[derive(Model)]` macro generates CRUD execution methods (`migrate_up`, `find_by_id`, `find_all`, `count`, `insert`, `update`, `delete`, `delete_by_id`), DDL (`create_table_sql()`), and parameterized query builders:
+  - Model attributes: `#[model(table = "users")]`, `#[model(primary_key)]`, `#[model(column = "...")]`, `#[model(unique)]`, `#[model(default)]`, `#[model(skip)]`, `#[model(has_many = "Post")]`, `#[model(belongs_to = "User")]`, and `#[model(many_to_many = "Tag", through = "post_tags")]`.
+  - Parameterized `{Struct}QueryBuilder`: `User::select().where_param("status", "active").limit(10).fetch_all(&db)`.
+  - `#[transactional]` wraps functions/handlers accepting a `&dyn DatabaseAdapter` (`SqliteDatabaseAdapter`, `PostgresDatabaseAdapter`, or request context `Arc<dyn DatabaseAdapter>`) in a pinned single-connection transaction (`begin_tx` / `commit` / RAII `rollback`).
 
-### 50. Cryptographic PAdES Digital PDF Signatures (`yav-server::pdf_signer`)
-- Full ISO 32000-compliant PDF digital signatures:
-  - Uses ECDSA P-256 signatures over byte-range tables (`/ByteRange [offset length ...]`).
-  - Creates self-contained `/Type /Sig` dictionary structures with DER-encoded signatures verifiable in Adobe Acrobat and standard PDF viewers.
+### 50. Cryptographic PDF Digital Signatures (`yav-server::pdf_signer`)
+- Pure-Rust ECDSA P-256 PDF signature stamping over byte-range tables (`/ByteRange [offset length ...]`):
+  - Generates `/Type /Sig` and `/Filter /Adobe.PPKLite` dictionaries with raw DER ECDSA P-256 signatures in `/Contents` and `/YavPubKey` for self-contained verification via `PadesSigner::verify`.
+  - *Scope note*: emits raw ECDSA P-256 signatures rather than full ASN.1 PKCS#7 / CMS X.509 certificate chains (external third-party viewers such as Adobe Acrobat require PKCS#7/X.509 PKI trust chains).
 
 ### 51. Enterprise OIDC & Unified Authentication Middleware (`yav-server::auth`)
 - Modern plug-and-play authentication layer:
@@ -413,7 +413,7 @@ In-memory broadcast channel allowing async server events, background tasks, or p
 
 ### 53. Advanced GraphQL Engine & SDL Parsing (`yav-server::graphql`)
 - Schema Definition Language (SDL) first-class parser (`parse_sdl`, `schema_from_sdl`).
-- Real-time GraphQL Subscriptions (`GraphQlSubscriptions`) for streaming query updates over WebSockets.
+- Real-time GraphQL Subscriptions (`GraphQlSubscriptions`) streaming `event: next` / `event: complete` updates over Server-Sent Events (`graphql-sse`) directly from `graphql_handler`.
 - `DataLoader<K, V>` pattern with batching queue (`PendingBatch`) to eliminate N+1 database queries.
 
 ### 54. Resumable Uploads & On-the-Fly Image Transformation (`yav-server::resumable_upload`)

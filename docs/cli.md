@@ -89,7 +89,8 @@ Builds your project for production:
 # Standard production build
 yav build
 
-# Compile for an edge runtime (Cloudflare Workers, Deno Deploy, Vercel Edge)
+# Build release binary and emit edge runtime deployment configs/shims into `dist/`
+# (`cloudflare`: wrangler.toml + worker.mjs, `deno`: deno.json + main.ts, `vercel`: vercel.json + api/index.mjs)
 yav build --edge cloudflare
 yav build --edge deno
 
