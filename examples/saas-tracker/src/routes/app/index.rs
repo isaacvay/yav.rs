@@ -73,7 +73,10 @@ pub async fn index(req: Request) -> Response {
                     </h1>
                     <p class="text-sm text-slate-500 dark:text-slate-400">{proj_desc}</p>
                 </div>
-                <Countdown days={4} hours={11} minutes={22} seconds={0} label="Current Sprint Ends In" />
+                <div class="flex flex-wrap items-center gap-3">
+                    <Countdown days={4} hours={11} minutes={22} seconds={0} label="Sprint Ends" />
+                    <Button href="/app/board" variant="primary" size="sm" label="+ New Issue" />
+                </div>
             </div>
 
             <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -108,7 +111,7 @@ pub async fn index(req: Request) -> Response {
             </div>
 
             <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                <div class="lg:col-span-2 saas-card p-6 space-y-4">
+                <div class="lg:col-span-2 saas-card p-6 space-y-4 overflow-hidden">
                     <div class="flex items-center justify-between gap-4">
                         <div>
                             <h2 class="font-semibold text-base text-slate-900 dark:text-white">"Issues by Workflow Stage"</h2>
@@ -118,7 +121,7 @@ pub async fn index(req: Request) -> Response {
                     </div>
                     <BarChart data={bar_data} />
                 </div>
-                <div class="saas-card p-6 space-y-5">
+                <div class="saas-card p-6 space-y-5 overflow-hidden">
                     <div>
                         <h2 class="font-semibold text-base text-slate-900 dark:text-white">"Priority Mix & Quotas"</h2>
                         <p class="text-xs text-slate-500 dark:text-slate-400">"Live capacity thresholds"</p>
@@ -132,12 +135,15 @@ pub async fn index(req: Request) -> Response {
             </div>
 
             <section class="saas-card p-6 space-y-4">
-                <div class="flex items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center justify-between gap-2">
                     <div>
                         <h2 class="font-semibold text-base text-slate-900 dark:text-white">"Transactional Activity Stream"</h2>
                         <p class="text-xs text-slate-500 dark:text-slate-400">"Persisted atomically in SQLite `audit_logs` via `#[transactional]`"</p>
                     </div>
-                    <Button href="/app/board" variant="outline" size="sm" label="Open Kanban →" />
+                    <div class="flex items-center gap-2">
+                        <Button href="/app/issues" variant="outline" size="sm" label="All Issues & Export" />
+                        <Button href="/app/board" variant="primary" size="sm" label="Open Kanban →" />
+                    </div>
                 </div>
                 <ActivityFeed events={activity_events} />
             </section>

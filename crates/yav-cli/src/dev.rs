@@ -258,14 +258,41 @@ pub async fn run(cli_port: u16) -> Result<(), Box<dyn std::error::Error>> {
 
     // 4. Start child application server
     println!("\x1b[34m  ● Building & starting application server (port {server_port})...\x1b[0m\n");
-    let mut server_child: Option<tokio::process::Child> =
-        match spawn_server(server_port, reload_port) {
-            Ok(child) => Some(child),
-            Err(e) => {
-                eprintln!("\x1b[31m✖ Failed to spawn cargo run: {e}\x1b[0m");
-                None
-            }
-        };
+    let mut server_child: Option<tokio::process::Child> = match spawn_server(
+        server_port,
+        reload_port,
+    ) {
+        Ok(child) => {
+            let ready_host = config.server.host.clone();
+            tokio::spawn(async move {
+                let addr = format!("{ready_host}:{server_port}");
+                for _ in 0..600 {
+                    if tokio::net::TcpStream::connect(&addr).await.is_ok() {
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                        println!();
+                        println!(
+                            "  \x1b[1;32m┌──────────────────────────────────────────────┐\x1b[0m"
+                        );
+                        println!(
+                                "  \x1b[1;32m│\x1b[0m  Server ready! Open in your browser:         \x1b[1;32m│\x1b[0m"
+                            );
+                        println!("  \x1b[1;32m│\x1b[0m  ➜  \x1b[1;36mhttp://{addr}\x1b[0m");
+                        println!(
+                            "  \x1b[1;32m└──────────────────────────────────────────────┘\x1b[0m"
+                        );
+                        println!();
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+            });
+            Some(child)
+        }
+        Err(e) => {
+            eprintln!("\x1b[31m✖ Failed to spawn cargo run: {e}\x1b[0m");
+            None
+        }
+    };
 
     // 5. Setup file system watcher
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<PathBuf>>();

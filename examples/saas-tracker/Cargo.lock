@@ -1672,7 +1672,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "saas-tracker"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "axum",
  "serde",
@@ -2716,7 +2716,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "yav"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "yav-build",
  "yav-core",
@@ -2729,7 +2729,7 @@ dependencies = [
 
 [[package]]
 name = "yav-build"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "flate2",
  "reqwest",
@@ -2743,21 +2743,21 @@ dependencies = [
 
 [[package]]
 name = "yav-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "yav-icons"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "yav-core",
 ]
 
 [[package]]
 name = "yav-macros"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2766,7 +2766,7 @@ dependencies = [
 
 [[package]]
 name = "yav-router"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde",
  "tracing",
@@ -2775,7 +2775,7 @@ dependencies = [
 
 [[package]]
 name = "yav-server"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "aes-gcm",
  "axum",
@@ -2804,7 +2804,7 @@ dependencies = [
 
 [[package]]
 name = "yav-ui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde_json",
  "yav-core",

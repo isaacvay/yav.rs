@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-02
+
+### Improved
+
+- **Isolated Ready URL Banner in `yav dev`**:
+  - `yav dev` now probes the local application TCP port after spawning `cargo run` and prints the clickable `http://...` URL on its own clearly framed line only once the server is listening, preventing confusion with build logs.
+- **SaaS Tracker Full-Bleed Dashboard Polish (`examples/saas-tracker`)**:
+  - Streamlined `WorkspaceLayout` to a dedicated full-bleed left sidebar rail + clean top bar (removing duplicate desktop navigation) and added scoped `.yav-*` adaptive light/dark styling in `src/styles/app.css` without modifying `yav-ui`.
+
 ## [0.2.1] - 2026-12-02
 
 ### Added

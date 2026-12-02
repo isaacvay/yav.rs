@@ -26,7 +26,7 @@ html, body {
   color: #ffffff;
 }
 
-/* Form controls contrast & polish across light/dark modes */
+/* Unified form controls across light and dark modes */
 input[type="text"],
 input[type="email"],
 input[type="password"],
@@ -37,7 +37,7 @@ select,
 textarea {
   background-color: #ffffff;
   color: #0f172a;
-  border-color: #cbd5e1;
+  border: 1px solid #cbd5e1;
   transition: border-color 150ms ease, box-shadow 150ms ease;
 }
 
@@ -65,7 +65,7 @@ textarea:focus {
 /* Subtle SaaS ambience for public hero */
 .saas-hero-bg {
   background-image:
-    radial-gradient(ellipse 70% 50% at 50% -10%, rgba(79, 70, 229, 0.14), transparent 70%),
+    radial-gradient(ellipse 75% 55% at 50% -10%, rgba(79, 70, 229, 0.14), transparent 70%),
     linear-gradient(to right, rgba(148, 163, 184, 0.08) 1px, transparent 1px),
     linear-gradient(to bottom, rgba(148, 163, 184, 0.08) 1px, transparent 1px);
   background-size: 100% 100%, 40px 40px, 40px 40px;
@@ -73,27 +73,62 @@ textarea:focus {
 
 html.dark .saas-hero-bg {
   background-image:
-    radial-gradient(ellipse 70% 50% at 50% -10%, rgba(99, 102, 241, 0.22), transparent 70%),
+    radial-gradient(ellipse 75% 55% at 50% -10%, rgba(99, 102, 241, 0.22), transparent 70%),
     linear-gradient(to right, rgba(255, 255, 255, 0.04) 1px, transparent 1px),
     linear-gradient(to bottom, rgba(255, 255, 255, 0.04) 1px, transparent 1px);
   background-size: 100% 100%, 40px 40px, 40px 40px;
 }
 
-/* SaaS elevated card helper */
+/* Elevated surface cards */
 .saas-card {
-  border-radius: 1rem;
-  border: 1px solid rgba(226, 232, 240, 0.9);
+  border-radius: 0.875rem;
+  border: 1px solid rgba(226, 232, 240, 0.95);
   background: #ffffff;
-  box-shadow: 0 1px 2px 0 rgba(15, 23, 42, 0.04), 0 8px 24px -6px rgba(15, 23, 42, 0.05);
+  box-shadow: 0 1px 2px 0 rgba(15, 23, 42, 0.03), 0 6px 20px -6px rgba(15, 23, 42, 0.05);
 }
 
 html.dark .saas-card {
-  border-color: rgba(30, 41, 59, 0.9);
+  border-color: rgba(30, 41, 59, 0.95);
   background: #0f172a;
-  box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.3), 0 10px 30px -10px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.3), 0 10px 28px -10px rgba(0, 0, 0, 0.45);
 }
 
-/* Kanban polish */
+/* ── SaaS-level styling overrides for yav-ui components (strictly scoped to saas-tracker) ── */
+
+/* Sidebar cleanup inside full-bleed shell */
+.saas-sidebar .yav-sidebar {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 0;
+}
+
+/* Stat cards uniform height & clean hover */
+.yav-stat-card {
+  height: 100%;
+  border-radius: 0.875rem !important;
+  border-color: rgba(226, 232, 240, 0.95) !important;
+  box-shadow: 0 1px 2px 0 rgba(15, 23, 42, 0.03), 0 6px 20px -6px rgba(15, 23, 42, 0.05);
+  transition: transform 150ms ease, border-color 150ms ease;
+}
+
+html.dark .yav-stat-card {
+  border-color: rgba(30, 41, 59, 0.95) !important;
+}
+
+.yav-stat-card:hover {
+  border-color: rgba(99, 102, 241, 0.45) !important;
+}
+
+/* Charts SVG fluid sizing */
+.yav-chart svg,
+.yav-bar-chart svg,
+.yav-donut-chart svg {
+  max-width: 100%;
+  height: auto;
+}
+
+/* Kanban board */
 .yav-kanban {
   display: grid;
   grid-template-columns: repeat(1, minmax(0, 1fr));
@@ -107,25 +142,108 @@ html.dark .saas-card {
 }
 
 .yav-kanban-column {
-  border-radius: 1rem;
+  border-radius: 0.875rem;
   border: 1px solid #e2e8f0;
-  background: #f8fafc;
+  background: #f1f5f9;
   padding: 1rem;
   min-height: 22rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
 }
 
 html.dark .yav-kanban-column {
   border-color: #1e293b;
-  background: rgba(15, 23, 42, 0.72);
+  background: rgba(15, 23, 42, 0.65);
+}
+
+.yav-kanban-column-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+  min-height: 16rem;
 }
 
 .yav-kanban-card {
+  border-radius: 0.75rem !important;
   cursor: grab;
   transition: transform 140ms ease, box-shadow 140ms ease, border-color 140ms ease;
 }
 
 .yav-kanban-card:hover {
   transform: translateY(-1px);
-  border-color: #6366f1;
-  box-shadow: 0 6px 16px -4px rgba(79, 70, 229, 0.14);
+  border-color: #6366f1 !important;
+  box-shadow: 0 6px 16px -4px rgba(79, 70, 229, 0.16);
+}
+
+/* DataGrid table polish */
+.yav-datagrid table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.875rem;
+}
+
+.yav-datagrid th {
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #64748b;
+  border-bottom: 1px solid #e2e8f0;
+  padding: 0.75rem 1rem;
+  text-align: left;
+}
+
+html.dark .yav-datagrid th {
+  color: #94a3b8;
+  border-bottom-color: #1e293b;
+}
+
+.yav-datagrid td {
+  padding: 0.75rem 1rem;
+  border-bottom: 1px solid #f1f5f9;
+}
+
+html.dark .yav-datagrid td {
+  border-bottom-color: rgba(30, 41, 59, 0.6);
+}
+
+.yav-datagrid tbody tr:hover {
+  background: rgba(99, 102, 241, 0.04);
+}
+
+/* Spreadsheet adaptive light/dark polish */
+.yav-spreadsheet {
+  border-color: #e2e8f0 !important;
+  box-shadow: none !important;
+  background: #ffffff;
+}
+
+html.dark .yav-spreadsheet {
+  border-color: #1e293b !important;
+  background: #0f172a;
+}
+
+.yav-spreadsheet td[data-cell],
+.yav-spreadsheet th {
+  font-family: var(--mono);
+  font-size: 0.8125rem;
+}
+
+/* Announcement banner */
+.yav-announcement-banner {
+  border: 1px solid rgba(79, 70, 229, 0.22);
+  border-radius: 0.75rem;
+}
+
+/* Activity feed items */
+.yav-activity-feed > div,
+.yav-activity-feed li {
+  border-radius: 0.75rem;
+}
+
+/* Notification dropdown elevation */
+.yav-notification-center [role="menu"],
+.yav-notification-center > div[id] {
+  z-index: 60;
 }

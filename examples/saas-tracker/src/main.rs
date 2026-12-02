@@ -18,10 +18,11 @@ async fn main() {
     let count = Ticket::count(db.as_ref()).unwrap_or(0);
     let app = build_app(db, true);
 
-    println!(
-        "  ➜  SaaS Tracker: http://{}:{} (DB: {db_url}, {count} tickets)",
-        app.host, app.port
-    );
-    println!("  ➜  Demo admin:   demo@yav.rs / yav-saas-2026");
+    println!();
+    println!("  \x1b[1;36mSaaS Tracker\x1b[0m initialized (DB: {db_url}, {count} tickets)");
+    println!("  Demo admin: demo@yav.rs / yav-saas-2026");
+    println!();
+    println!("  ➜  \x1b[1;32mhttp://{}:{}\x1b[0m", app.host, app.port);
+    println!();
     app.serve().await.unwrap();
 }
