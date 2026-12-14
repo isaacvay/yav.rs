@@ -186,6 +186,20 @@ pub fn install_extension(force: bool) -> Result<Vec<String>, Box<dyn std::error:
             continue;
         }
 
+        // Remove older yav-vscode-* versions so stale grammars/snippets don't stay side-by-side
+        if let Ok(entries) = std::fs::read_dir(&target.extensions_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with("yav-framework.yav-vscode-")
+                    && name_str != EXTENSION_DIR_NAME
+                    && entry.path().is_dir()
+                {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+
         write_extension_bundle(&dest)?;
         installed_editors.push(format!("{} -> {}", target.name, dest.display()));
     }

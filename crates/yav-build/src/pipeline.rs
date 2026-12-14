@@ -244,7 +244,18 @@ impl BuildPipeline {
                 tracing::info!("Compiling Tailwind CSS from '{}'", input_css.display());
                 let tailwind = TailwindManager::new(&self.config.tailwind.version);
 
-                let content_paths = vec![self.root_dir.join("src"), self.root_dir.join("public")];
+                let mut content_paths = vec![
+                    self.root_dir.join("src"),
+                    self.root_dir.join(&self.config.build.public_dir),
+                ];
+                if let Ok(manifest) = crate::manifest::PackageYav::discover_in(&self.root_dir) {
+                    for dir in manifest.assets.static_dirs {
+                        let p = self.root_dir.join(dir);
+                        if !content_paths.contains(&p) {
+                            content_paths.push(p);
+                        }
+                    }
+                }
 
                 let minify = is_prod && self.config.build.minify;
                 tailwind

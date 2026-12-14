@@ -2,8 +2,8 @@
 
 ## Prerequisites
 
-- [Rust](https://rustup.rs/) **1.88 or newer** (this is the verified MSRV; the
-  locked dependency graph includes crates that require rustc 1.88)
+- [Rust](https://rustup.rs/) **1.94 or newer** (this is the verified MSRV; the
+  locked dependency graph includes crates that require rustc 1.94)
 - No Node.js required
 
 ## Installation

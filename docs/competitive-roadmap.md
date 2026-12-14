@@ -19,7 +19,7 @@ Implemented and shipped in `v0.2.0`:
 
 Dependency deviations from the initial recommendation: no `fred`, `apalis`, `ammonia`, `rig`, `qdrant-client`, `lancedb`, `openidconnect` or `tracing-opentelemetry` was kept in the final graph. Redis caching is left to the existing adapter trait, durable jobs are implemented directly on SQL, LLM access uses the existing `reqwest` dependency, and the OTel SDK bridge exposes a provider and propagator rather than a subscriber layer the framework cannot own. This keeps the default dependency surface and MSRV stable.
 
-All shipped features are forwarded through the `yav` facade crate, so an application only needs `yav = { version = "0.2.0", features = ["sqlite"] }`. The feature list, entry points and remaining boundaries are documented in [`docs/opt-in-integrations.md`](opt-in-integrations.md).
+All shipped features are forwarded through the `yav` facade crate, so an application only needs `yav = { version = "0.2.5", features = ["sqlite"] }`. The feature list, entry points and remaining boundaries are documented in [`docs/opt-in-integrations.md`](opt-in-integrations.md).
 
 ## 1. Baseline
 
@@ -165,7 +165,7 @@ Rules for reviewers:
 - `yav new` must still compile with no external service configured.
 - A new dependency must be justified by a test that fails without it.
 - Heavy integrations are opt-in features, not default features.
-- Preserve `rust-version = "1.88"` or update it explicitly in the same commit.
+- Preserve `rust-version = "1.94"` or update it explicitly in the same commit.
 - Preserve `reqwest` with `default-features = false, features = ["rustls-tls"]`;
   do not let a new crate silently add `native-tls`/OpenSSL.
 

@@ -179,11 +179,12 @@ pub use saas::{
     key_value_list, notification_center, pricing_table, quota_bar, split_button, status_dot,
     tag_input, tree_view, ActivityEvent, ActivityFeed, ActivityFeedProps, AnnouncementBanner,
     AnnouncementBannerProps, AvatarGroup, AvatarGroupItem, AvatarGroupProps, BannerTone,
-    ColorPicker, ColorPickerProps, CopyField, CopyFieldProps, Countdown, CountdownProps,
-    KeyValueList, KeyValueListProps, KeyValueRow, NotificationCenter, NotificationCenterProps,
-    NotificationItem, PricingPlan, PricingTable, PricingTableProps, QuotaBar, QuotaBarProps,
-    ServiceState, SplitAction, SplitButton, SplitButtonProps, StatusDot, StatusDotProps, TagInput,
-    TagInputProps, TreeNode, TreeView, TreeViewProps,
+    ColorPicker, ColorPickerProps, CommandPalette, CommandPaletteItem, CommandPaletteProps,
+    CopyField, CopyFieldProps, Countdown, CountdownProps, FormModal, FormModalProps, KeyValueList,
+    KeyValueListProps, KeyValueRow, NotificationCenter, NotificationCenterProps, NotificationItem,
+    PricingPlan, PricingTable, PricingTableProps, QuotaBar, QuotaBarProps, ServiceState,
+    SplitAction, SplitButton, SplitButtonProps, StatusDot, StatusDotProps, TagInput, TagInputProps,
+    TreeNode, TreeView, TreeViewProps,
 };
 pub use signature_pad::{signature_pad, SignaturePad};
 pub use spotlight_tour::{spotlight_tour, SpotlightTour, TourPlacement, TourStep};
@@ -191,9 +192,9 @@ pub use spreadsheet::Spreadsheet;
 pub use stepper::{stepper, StepItem, StepStatus, Stepper, StepperProps};
 pub use terminal::{parse_ansi, AnsiSpan, Terminal, TerminalProps};
 pub use theme::{
-    anti_fouc_script, reduced_motion_style, theme_selector, theme_toggle, BorderRadii,
-    ColorPalette, SpacingScale, Theme, ThemePreset, ThemeSelector, ThemeSelectorProps, ThemeToggle,
-    ThemeToggleProps, Typography,
+    anti_fouc_script, reduced_motion_style, semantic_tokens_style, theme_selector, theme_toggle,
+    BorderRadii, ColorPalette, SpacingScale, Theme, ThemePreset, ThemeSelector, ThemeSelectorProps,
+    ThemeToggle, ThemeToggleProps, Typography,
 };
 pub use timeline::{timeline, Timeline, TimelineItem, TimelineStatus};
 pub use toast::{toast_script, Toast, ToastContainer, ToastContainerProps, ToastLevel, ToastProps};
@@ -339,7 +340,8 @@ pub mod prelude {
         key_value_list, notification_center, pricing_table, quota_bar, split_button, status_dot,
         tag_input, tree_view, ActivityEvent, ActivityFeed, ActivityFeedProps, AnnouncementBanner,
         AnnouncementBannerProps, AvatarGroup, AvatarGroupItem, AvatarGroupProps, BannerTone,
-        ColorPicker, ColorPickerProps, CopyField, CopyFieldProps, Countdown, CountdownProps,
+        ColorPicker, ColorPickerProps, CommandPalette, CommandPaletteItem, CommandPaletteProps,
+        CopyField, CopyFieldProps, Countdown, CountdownProps, FormModal, FormModalProps,
         KeyValueList, KeyValueListProps, KeyValueRow, NotificationCenter, NotificationCenterProps,
         NotificationItem, PricingPlan, PricingTable, PricingTableProps, QuotaBar, QuotaBarProps,
         ServiceState, SplitAction, SplitButton, SplitButtonProps, StatusDot, StatusDotProps,
@@ -351,8 +353,9 @@ pub mod prelude {
     pub use crate::stepper::{stepper, StepItem, StepStatus, Stepper, StepperProps};
     pub use crate::terminal::{parse_ansi, AnsiSpan, Terminal, TerminalProps};
     pub use crate::theme::{
-        anti_fouc_script, reduced_motion_style, theme_selector, theme_toggle, Theme, ThemePreset,
-        ThemeSelector, ThemeSelectorProps, ThemeToggle, ThemeToggleProps,
+        anti_fouc_script, reduced_motion_style, semantic_tokens_style, theme_selector,
+        theme_toggle, Theme, ThemePreset, ThemeSelector, ThemeSelectorProps, ThemeToggle,
+        ThemeToggleProps,
     };
     pub use crate::timeline::{timeline, Timeline, TimelineItem, TimelineStatus};
     pub use crate::toast::{

@@ -8,7 +8,6 @@ use clap::Subcommand;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use tokio::task::JoinSet;
 use yav_build::hash_bytes;
 
 #[derive(Subcommand, Debug, Clone)]
@@ -62,9 +61,23 @@ pub fn discover_members(root: &Path) -> Vec<PathBuf> {
                 {
                     for item in arr {
                         if let Some(s) = item.as_str() {
-                            let p = root.join(s);
-                            if p.is_dir() {
-                                members.push(p);
+                            if let Some(prefix) = s.strip_suffix("/*") {
+                                if let Ok(sub) = fs::read_dir(root.join(prefix)) {
+                                    for e in sub.flatten() {
+                                        let p = e.path();
+                                        if p.is_dir()
+                                            && (p.join("Cargo.toml").is_file()
+                                                || p.join("package.yavml").is_file())
+                                        {
+                                            members.push(p);
+                                        }
+                                    }
+                                }
+                            } else {
+                                let p = root.join(s);
+                                if p.is_dir() {
+                                    members.push(p);
+                                }
                             }
                         }
                     }
@@ -146,11 +159,14 @@ fn init_workspace(root: &Path, name: &str) -> Result<(), Box<dyn std::error::Err
         )?;
     }
 
+    let cli_ver = env!("CARGO_PKG_VERSION");
     let shared_cargo = root.join("packages").join("shared-ui").join("Cargo.toml");
     if !shared_cargo.exists() {
         fs::write(
             shared_cargo,
-            "[package]\nname = \"shared-ui\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nyav = \"0.2\"\n",
+            format!(
+                "[package]\nname = \"shared-ui\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nyav = \"{cli_ver}\"\n"
+            ),
         )?;
         fs::write(
             shared_ui.join("lib.rs"),
@@ -162,7 +178,13 @@ fn init_workspace(root: &Path, name: &str) -> Result<(), Box<dyn std::error::Err
     if !web_cargo.exists() {
         fs::write(
             web_cargo,
-            "[package]\nname = \"web\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nyav = \"0.2\"\nshared-ui = { path = \"../../packages/shared-ui\" }\ntokio = { version = \"1\", features = [\"full\"] }\n",
+            format!(
+                "[package]\nname = \"web\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nyav = \"{cli_ver}\"\nshared-ui = {{ path = \"../../packages/shared-ui\" }}\ntokio = {{ version = \"1\", features = [\"full\"] }}\n"
+            ),
+        )?;
+        fs::write(
+            root.join("apps").join("web").join("package.yavml"),
+            "[package]\nname = \"web\"\nversion = \"0.1.0\"\n\n[server]\nhost = \"127.0.0.1\"\nport = 3000\n",
         )?;
         fs::write(
             apps_web.join("main.rs"),
@@ -189,6 +211,25 @@ fn list_workspace(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn root_lockfile_fingerprint(root: &Path) -> String {
+    let mut combined = Vec::new();
+    for name in ["Cargo.toml", "Cargo.lock", "yav.toml"] {
+        if let Ok(bytes) = fs::read(root.join(name)) {
+            combined.extend_from_slice(&bytes);
+        }
+    }
+    hash_bytes(&combined)
+}
+
+fn read_cargo_pkg_name(member: &Path) -> Option<String> {
+    let raw = fs::read_to_string(member.join("Cargo.toml")).ok()?;
+    let val = raw.parse::<toml::Value>().ok()?;
+    val.get("package")
+        .and_then(|p| p.get("name"))
+        .and_then(|n| n.as_str())
+        .map(ToString::to_string)
+}
+
 async fn build_workspace(root: &Path, no_cache: bool) -> Result<(), Box<dyn std::error::Error>> {
     let members = discover_members(root);
     if members.is_empty() {
@@ -207,13 +248,31 @@ async fn build_workspace(root: &Path, no_cache: bool) -> Result<(), Box<dyn std:
         WorkspaceCache::default()
     };
 
-    let mut set = JoinSet::new();
+    let target_dir = std::env::var("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| root.join("target"));
+    let target_debug_exists = target_dir.join("debug").is_dir();
+
+    // Include root lockfile + shared packages hashes so shared crate edits invalidate dependent apps
+    let root_fp = root_lockfile_fingerprint(root);
+    let mut shared_hashes = String::new();
+    for m in &members {
+        if m.to_string_lossy().replace('\\', "/").contains("packages/") {
+            shared_hashes.push_str(&hash_member_sources(m));
+        }
+    }
+    let shared_fp = hash_bytes(shared_hashes.as_bytes());
+
+    let mut dirty_members: Vec<(String, String, PathBuf, Option<String>)> = Vec::new();
     let mut skipped = 0usize;
 
     for member in members {
         let key = member.to_string_lossy().to_string();
-        let current_hash = hash_member_sources(&member);
-        if !no_cache && cache.hashes.get(&key) == Some(&current_hash) {
+        let member_hash = hash_member_sources(&member);
+        let effective_hash = hash_bytes(format!("{member_hash}:{root_fp}:{shared_fp}").as_bytes());
+        let has_artifacts = target_debug_exists || member.join("target/debug").is_dir();
+
+        if !no_cache && has_artifacts && cache.hashes.get(&key) == Some(&effective_hash) {
             println!(
                 "  \x1b[90m⚡ Cache HIT (skipped):\x1b[0m {}",
                 member.display()
@@ -221,27 +280,43 @@ async fn build_workspace(root: &Path, no_cache: bool) -> Result<(), Box<dyn std:
             skipped += 1;
             continue;
         }
-        let m_clone = member.clone();
-        set.spawn(async move {
-            let status = tokio::process::Command::new("cargo")
-                .arg("build")
-                .current_dir(&m_clone)
-                .status()
-                .await;
-            (key, current_hash, status)
-        });
+        let pkg_name = read_cargo_pkg_name(&member);
+        dirty_members.push((key, effective_hash, member, pkg_name));
     }
 
     let mut built = 0usize;
-    while let Some(res) = set.join_next().await {
-        let (key, hash, status) = res?;
-        let st = status?;
-        if !st.success() {
-            return Err(format!("Workspace build failed for {key}").into());
+    if root.join("Cargo.toml").is_file() && dirty_members.iter().all(|(_, _, _, p)| p.is_some()) {
+        // Build all stale workspace crates in one Cargo invocation so Cargo parallelizes units without lock contention
+        let mut cmd = tokio::process::Command::new("cargo");
+        cmd.arg("build").current_dir(root);
+        for (_, _, _, pkg) in &dirty_members {
+            if let Some(name) = pkg {
+                cmd.args(["-p", name]);
+            }
         }
-        cache.hashes.insert(key.clone(), hash);
-        built += 1;
-        println!("  \x1b[32m✔ Built:\x1b[0m {key}");
+        let status = cmd.status().await?;
+        if !status.success() {
+            return Err("Workspace cargo build failed".into());
+        }
+        for (key, hash, _, _) in dirty_members {
+            cache.hashes.insert(key.clone(), hash);
+            built += 1;
+            println!("  \x1b[32m✔ Built:\x1b[0m {key}");
+        }
+    } else {
+        for (key, hash, member, _) in dirty_members {
+            let status = tokio::process::Command::new("cargo")
+                .arg("build")
+                .current_dir(&member)
+                .status()
+                .await?;
+            if !status.success() {
+                return Err(format!("Workspace build failed for {key}").into());
+            }
+            cache.hashes.insert(key.clone(), hash);
+            built += 1;
+            println!("  \x1b[32m✔ Built:\x1b[0m {key}");
+        }
     }
 
     fs::create_dir_all(&cache_dir)?;

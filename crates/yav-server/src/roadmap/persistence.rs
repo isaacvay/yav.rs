@@ -30,8 +30,10 @@ fn now_epoch() -> u64 {
 }
 
 /// Split a SQL section into individual statements while respecting `'...'` string
-/// literals, `"..."` quoted identifiers, `--` line comments and `/* ... */` blocks.
-fn split_sql_statements(sql: &str) -> Vec<String> {
+/// literals, `"..."` quoted identifiers, PostgreSQL `$tag$...$tag$` dollar-quoting,
+/// `CREATE TRIGGER/FUNCTION/PROCEDURE ... BEGIN ... END;` blocks, `--` line comments,
+/// and `/* ... */` blocks.
+pub fn split_sql_statements(sql: &str) -> Vec<String> {
     let mut statements = Vec::new();
     let mut current = String::new();
     let chars: Vec<char> = sql.chars().collect();
@@ -40,6 +42,40 @@ fn split_sql_statements(sql: &str) -> Vec<String> {
     let mut in_double = false;
     let mut in_line_comment = false;
     let mut in_block_comment = false;
+    let mut dollar_tag: Option<String> = None;
+    let mut compound_depth: usize = 0;
+
+    fn extract_dollar_tag(chars: &[char], start: usize) -> Option<(String, usize)> {
+        if chars.get(start) != Some(&'$') {
+            return None;
+        }
+        let mut j = start + 1;
+        while j < chars.len() {
+            let c = chars[j];
+            if c == '$' {
+                let tag: String = chars[start..=j].iter().collect();
+                return Some((tag, j + 1));
+            }
+            if !(c.is_ascii_alphanumeric() || c == '_') {
+                return None;
+            }
+            j += 1;
+        }
+        None
+    }
+
+    fn is_ident_char(c: char) -> bool {
+        c.is_ascii_alphanumeric() || c == '_'
+    }
+
+    fn current_defines_routine(buf: &str) -> bool {
+        let lower = buf.to_ascii_lowercase();
+        let trimmed = lower.trim_start();
+        trimmed.starts_with("create")
+            && (trimmed.contains("trigger")
+                || trimmed.contains("function")
+                || trimmed.contains("procedure"))
+    }
 
     while i < chars.len() {
         let ch = chars[i];
@@ -60,6 +96,19 @@ fn split_sql_statements(sql: &str) -> Vec<String> {
             } else {
                 i += 1;
             }
+            continue;
+        }
+        if let Some(ref tag) = dollar_tag {
+            let tag_chars: Vec<char> = tag.chars().collect();
+            if i + tag_chars.len() <= chars.len() && chars[i..i + tag_chars.len()] == tag_chars[..]
+            {
+                current.push_str(tag);
+                i += tag_chars.len();
+                dollar_tag = None;
+                continue;
+            }
+            current.push(ch);
+            i += 1;
             continue;
         }
         if in_single {
@@ -111,7 +160,35 @@ fn split_sql_statements(sql: &str) -> Vec<String> {
             i += 1;
             continue;
         }
-        if ch == ';' {
+        if ch == '$' {
+            if let Some((tag, next_i)) = extract_dollar_tag(&chars, i) {
+                current.push_str(&tag);
+                dollar_tag = Some(tag);
+                i = next_i;
+                continue;
+            }
+        }
+
+        // Track compound BEGIN/CASE ... END blocks inside CREATE TRIGGER/FUNCTION/PROCEDURE
+        if is_ident_char(ch) && (i == 0 || !is_ident_char(chars[i - 1])) {
+            let mut end_idx = i + 1;
+            while end_idx < chars.len() && is_ident_char(chars[end_idx]) {
+                end_idx += 1;
+            }
+            let word: String = chars[i..end_idx].iter().collect();
+            if current_defines_routine(&current) {
+                if word.eq_ignore_ascii_case("begin") || word.eq_ignore_ascii_case("case") {
+                    compound_depth += 1;
+                } else if word.eq_ignore_ascii_case("end") {
+                    compound_depth = compound_depth.saturating_sub(1);
+                }
+            }
+            current.push_str(&word);
+            i = end_idx;
+            continue;
+        }
+
+        if ch == ';' && compound_depth == 0 {
             let trimmed = current.trim().to_string();
             if !trimmed.is_empty() {
                 statements.push(trimmed);
@@ -132,17 +209,110 @@ fn split_sql_statements(sql: &str) -> Vec<String> {
 }
 
 impl Migrator {
+    fn ensure_migrations_table(&self, adapter: &dyn DatabaseAdapter) -> Result<(), String> {
+        adapter
+            .execute(
+                "CREATE TABLE IF NOT EXISTS _yav_migrations (version TEXT PRIMARY KEY, checksum TEXT NOT NULL, applied_at_epoch BIGINT NOT NULL)",
+                &[],
+            )
+            .map(|_| ())
+    }
+
+    fn load_db_applied(
+        &self,
+        adapter: &dyn DatabaseAdapter,
+    ) -> Result<Vec<AppliedMigration>, String> {
+        self.ensure_migrations_table(adapter)?;
+        let rows = adapter.query_rows(
+            "SELECT version, checksum, applied_at_epoch FROM _yav_migrations ORDER BY version ASC",
+            &[],
+        )?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let version = row.get("version")?.clone();
+                let checksum = row.get("checksum")?.clone();
+                let applied_at_epoch = row
+                    .get("applied_at_epoch")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                Some(AppliedMigration {
+                    version,
+                    checksum,
+                    applied_at_epoch,
+                })
+            })
+            .collect())
+    }
+
+    /// Compute migration status from the live `_yav_migrations` database table
+    /// (falling back/syncing with `.yav_migrations.json` when the DB table is empty).
+    pub fn status_with_adapter(
+        &self,
+        adapter: &dyn DatabaseAdapter,
+    ) -> Result<Vec<crate::db::MigrationStatus>, String> {
+        let discovered = self.discover()?;
+        let db_applied = self.load_db_applied(adapter)?;
+        let applied = if db_applied.is_empty() {
+            self.load_applied().unwrap_or_default()
+        } else {
+            db_applied
+        };
+        let applied_map: HashMap<&str, &AppliedMigration> =
+            applied.iter().map(|a| (a.version.as_str(), a)).collect();
+
+        Ok(discovered
+            .into_iter()
+            .map(|m| {
+                if let Some(app) = applied_map.get(m.version.as_str()) {
+                    crate::db::MigrationStatus {
+                        version: m.version,
+                        applied: true,
+                        checksum_valid: app.checksum == m.checksum,
+                    }
+                } else {
+                    crate::db::MigrationStatus {
+                        version: m.version,
+                        applied: false,
+                        checksum_valid: true,
+                    }
+                }
+            })
+            .collect())
+    }
+
     /// Apply every pending migration through a real [`DatabaseAdapter`].
     ///
-    /// For each discovered migration:
-    /// 1. an already-applied migration with a different checksum is an error;
-    /// 2. the `-- Up` section is split into statements and executed in order;
-    /// 3. immediately after every statement in a migration succeeds, the migration is journaled.
-    ///
-    /// Returns the versions that were newly applied.
+    /// Executes only the discovered `-- Up` SQL statements against `adapter`
+    /// and journals the applied version in `.yav_migrations.json`.
     pub fn apply_all_with(&self, adapter: &dyn DatabaseAdapter) -> Result<Vec<String>, String> {
+        self.apply_all_internal(adapter, false)
+    }
+
+    /// Apply every pending migration and also synchronize the `_yav_migrations` table in `adapter`.
+    pub fn apply_all_with_db_journal(
+        &self,
+        adapter: &dyn DatabaseAdapter,
+    ) -> Result<Vec<String>, String> {
+        self.apply_all_internal(adapter, true)
+    }
+
+    fn apply_all_internal(
+        &self,
+        adapter: &dyn DatabaseAdapter,
+        sync_db_table: bool,
+    ) -> Result<Vec<String>, String> {
         let discovered = self.discover()?;
-        let mut applied = self.load_applied()?;
+        let mut applied = if sync_db_table {
+            let db_applied = self.load_db_applied(adapter)?;
+            if db_applied.is_empty() {
+                self.load_applied()?
+            } else {
+                db_applied
+            }
+        } else {
+            self.load_applied()?
+        };
         let mut newly_applied = Vec::new();
 
         for migration in discovered {
@@ -160,10 +330,21 @@ impl Migrator {
                 adapter.execute(&statement, &[])?;
             }
 
+            let epoch = now_epoch();
+            if sync_db_table {
+                let safe_ver = migration.version.replace('\'', "''");
+                let safe_sum = migration.checksum.replace('\'', "''");
+                adapter.execute(
+                    &format!(
+                        "INSERT INTO _yav_migrations (version, checksum, applied_at_epoch) VALUES ('{safe_ver}', '{safe_sum}', {epoch}) ON CONFLICT (version) DO UPDATE SET checksum = '{safe_sum}', applied_at_epoch = {epoch}"
+                    ),
+                    &[],
+                )?;
+            }
             applied.push(AppliedMigration {
                 version: migration.version.clone(),
                 checksum: migration.checksum.clone(),
-                applied_at_epoch: now_epoch(),
+                applied_at_epoch: epoch,
             });
             self.record_applied(&applied)?;
             newly_applied.push(migration.version);
@@ -173,17 +354,37 @@ impl Migrator {
     }
 
     /// Roll back the most recently applied migration through a [`DatabaseAdapter`].
-    ///
-    /// Named `*_with_adapter` because `Migrator::rollback_last_with` already
-    /// exists in `db.rs` for closure-based executors. The checksum of the
-    /// journaled entry is verified against the migration on disk before any
-    /// `-- Down` statement is executed.
     pub fn rollback_last_with_adapter(
         &self,
         adapter: &dyn DatabaseAdapter,
     ) -> Result<Option<String>, String> {
+        self.rollback_last_internal(adapter, false)
+    }
+
+    /// Roll back the most recently applied migration and delete its row from `_yav_migrations`.
+    pub fn rollback_last_with_db_journal(
+        &self,
+        adapter: &dyn DatabaseAdapter,
+    ) -> Result<Option<String>, String> {
+        self.rollback_last_internal(adapter, true)
+    }
+
+    fn rollback_last_internal(
+        &self,
+        adapter: &dyn DatabaseAdapter,
+        sync_db_table: bool,
+    ) -> Result<Option<String>, String> {
         let discovered = self.discover()?;
-        let mut applied = self.load_applied()?;
+        let mut applied = if sync_db_table {
+            let db_applied = self.load_db_applied(adapter)?;
+            if db_applied.is_empty() {
+                self.load_applied()?
+            } else {
+                db_applied
+            }
+        } else {
+            self.load_applied()?
+        };
         let Some(last) = applied.pop() else {
             return Ok(None);
         };
@@ -200,6 +401,13 @@ impl Migrator {
             }
         }
 
+        if sync_db_table {
+            let safe_ver = last.version.replace('\'', "''");
+            adapter.execute(
+                &format!("DELETE FROM _yav_migrations WHERE version = '{safe_ver}'"),
+                &[],
+            )?;
+        }
         self.record_applied(&applied)?;
         Ok(Some(last.version))
     }

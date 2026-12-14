@@ -244,35 +244,138 @@ pub fn auto_routes_impl(input: AutoRoutesInput) -> syn::Result<TokenStream> {
                     .to_string_lossy()
                     .to_string();
                 let (fm, template) = crate::file_component::split_frontmatter(&content);
-                let fm_tokens: TokenStream = if let Some(fm_str) = fm {
-                    let transpiled = crate::file_component::transpile_frontmatter(fm_str);
-                    transpiled.parse().unwrap_or_default()
+                let transpiled_fm = fm
+                    .map(crate::file_component::transpile_frontmatter)
+                    .unwrap_or_default();
+
+                let mut fm_non_action_items: Vec<syn::Item> = Vec::new();
+                let mut yav_action_fns: Vec<syn::ItemFn> = Vec::new();
+                let mut fm_uses_parsed_items = false;
+                if let Ok(parsed_fm) = syn::parse_file(&transpiled_fm) {
+                    fm_uses_parsed_items = true;
+                    for item in parsed_fm.items {
+                        if let syn::Item::Fn(ref f) = item {
+                            let fname = f.sig.ident.to_string();
+                            if matches!(fname.as_str(), "post" | "put" | "delete" | "patch") {
+                                yav_action_fns.push(f.clone());
+                                continue;
+                            }
+                        }
+                        fm_non_action_items.push(item);
+                    }
+                }
+                let fm_tokens: TokenStream = if fm_uses_parsed_items {
+                    quote! { #( #fm_non_action_items )* }
+                } else if !transpiled_fm.is_empty() {
+                    transpiled_fm.parse().unwrap_or_default()
                 } else {
                     TokenStream::new()
                 };
+
+                let layouts = find_layout_modules(&routes_dir, &rel_path_str);
+                let middlewares = find_middleware_modules(&routes_dir, &rel_path_str);
+                let error_boundaries = find_error_modules(&routes_dir, &rel_path_str);
+                let loading_mod = find_loading_module(&routes_dir, &rel_path_str);
+                let pattern = url_pattern.as_str();
+
                 if let Ok(tpl_tokens) = template.parse::<TokenStream>() {
                     if let Ok(rsx_node) = crate::parser::parse_rsx(tpl_tokens) {
                         let generated = crate::codegen::generate(rsx_node);
-                        let pattern = url_pattern.as_str();
 
-                        // Nested layout hierarchy wrapping
-                        let layouts = find_layout_modules(&routes_dir, &rel_path_str);
                         let mut wrapped_node = quote! { #generated };
-                        for layout_mod in layouts {
+                        for layout_mod in &layouts {
                             wrapped_node = quote! {
                                 routes::#( #layout_mod )::* ::layout(#wrapped_node)
                             };
                         }
 
-                        registrations.push(quote! {
-                            .get(#pattern, |_req: ::axum::extract::Request| async move {
+                        let base_handler = quote! {
+                            ::yav::server::BoxedHandler::new(|_req: ::axum::extract::Request| async move {
                                 const _: &[u8] = include_bytes!(#abs_str);
                                 #fm_tokens
                                 let __node = #wrapped_node;
                                 ::yav::server::HtmlPage::new(__node)
                             })
+                        };
+                        let mut wrapped_handler = base_handler;
+                        if let Some(ref lmod) = loading_mod {
+                            wrapped_handler = quote! {
+                                #wrapped_handler.with_streaming_loading(routes::#( #lmod )::* ::loading)
+                            };
+                        }
+                        for mw_mod in &middlewares {
+                            wrapped_handler = quote! {
+                                #wrapped_handler.with_middleware(routes::#( #mw_mod )::* ::middleware)
+                            };
+                        }
+                        for err_mod in &error_boundaries {
+                            wrapped_handler = quote! {
+                                #wrapped_handler.with_error_boundary(routes::#( #err_mod )::* ::error)
+                            };
+                        }
+
+                        registrations.push(quote! {
+                            .route(#pattern, ::axum::http::Method::GET, #wrapped_handler)
                         });
                     }
+                }
+
+                for action_fn in yav_action_fns {
+                    let fn_ident = &action_fn.sig.ident;
+                    let method_name = fn_ident.to_string().to_ascii_uppercase();
+                    let method_ident =
+                        syn::Ident::new(&method_name, proc_macro2::Span::call_site());
+                    let param_count = action_fn.sig.inputs.len();
+                    let single_non_req = param_count == 1
+                        && !is_axum_request_param(action_fn.sig.inputs.first().unwrap());
+
+                    let action_boxed = if param_count == 2 {
+                        quote! {
+                            {
+                                #fm_tokens
+                                #action_fn
+                                ::yav::server::BoxedHandler::from_extractor2(#fn_ident)
+                            }
+                        }
+                    } else if single_non_req {
+                        quote! {
+                            {
+                                #fm_tokens
+                                #action_fn
+                                ::yav::server::BoxedHandler::from_extractor1(#fn_ident)
+                            }
+                        }
+                    } else if param_count == 0 {
+                        quote! {
+                            {
+                                #fm_tokens
+                                #action_fn
+                                ::yav::server::BoxedHandler::from_zero_arg(#fn_ident)
+                            }
+                        }
+                    } else {
+                        quote! {
+                            {
+                                #fm_tokens
+                                #action_fn
+                                ::yav::server::BoxedHandler::new(#fn_ident)
+                            }
+                        }
+                    };
+                    let mut wrapped_action = action_boxed;
+                    for mw_mod in &middlewares {
+                        wrapped_action = quote! {
+                            #wrapped_action.with_middleware(routes::#( #mw_mod )::* ::middleware)
+                        };
+                    }
+                    for err_mod in &error_boundaries {
+                        wrapped_action = quote! {
+                            #wrapped_action.with_error_boundary(routes::#( #err_mod )::* ::error)
+                        };
+                    }
+                    registrations.push(quote! {
+                        .route(#pattern, ::axum::http::Method::#method_ident, #wrapped_action)
+                    });
                 }
             } else if let Ok(syntax_file) = syn::parse_file(&content) {
                 let mod_path_segments: Vec<syn::Ident> = rel_path_str
@@ -283,6 +386,8 @@ pub fn auto_routes_impl(input: AutoRoutesInput) -> syn::Result<TokenStream> {
 
                 let layouts = find_layout_modules(&routes_dir, &rel_path_str);
                 let middlewares = find_middleware_modules(&routes_dir, &rel_path_str);
+                let error_boundaries = find_error_modules(&routes_dir, &rel_path_str);
+                let loading_mod = find_loading_module(&routes_dir, &rel_path_str);
 
                 let stem = rel_path_str
                     .split('/')
@@ -365,11 +470,15 @@ pub fn auto_routes_impl(input: AutoRoutesInput) -> syn::Result<TokenStream> {
                             if let Some((pattern, method_ident)) = method_and_pattern {
                                 let fn_path =
                                     quote! { routes::#( #mod_path_segments )::* :: #fn_ident };
+                                let is_get = method_ident == "GET";
+                                let has_wraps = !middlewares.is_empty()
+                                    || !error_boundaries.is_empty()
+                                    || (is_get && loading_mod.is_some());
                                 let handler_expr = if param_count == 2 {
                                     quote! { ::yav::server::BoxedHandler::from_extractor2(#fn_path) }
                                 } else if single_non_req {
                                     quote! { ::yav::server::BoxedHandler::from_extractor1(#fn_path) }
-                                } else if !middlewares.is_empty() {
+                                } else if has_wraps {
                                     if param_count == 0 {
                                         quote! { ::yav::server::BoxedHandler::from_zero_arg(#fn_path) }
                                     } else {
@@ -380,9 +489,21 @@ pub fn auto_routes_impl(input: AutoRoutesInput) -> syn::Result<TokenStream> {
                                 };
 
                                 let mut mw_wrapped = handler_expr;
+                                if is_get {
+                                    if let Some(ref lmod) = loading_mod {
+                                        mw_wrapped = quote! {
+                                            #mw_wrapped.with_streaming_loading(routes::#( #lmod )::* ::loading)
+                                        };
+                                    }
+                                }
                                 for mw_mod in &middlewares {
                                     mw_wrapped = quote! {
                                         #mw_wrapped.with_middleware(routes::#( #mw_mod )::* ::middleware)
+                                    };
+                                }
+                                for err_mod in &error_boundaries {
+                                    mw_wrapped = quote! {
+                                        #mw_wrapped.with_error_boundary(routes::#( #err_mod )::* ::error)
                                     };
                                 }
 
@@ -718,6 +839,91 @@ fn find_middleware_modules(routes_dir: &Path, rel_path: &str) -> Vec<Vec<syn::Id
     middlewares
 }
 
+fn find_error_modules(routes_dir: &Path, rel_path: &str) -> Vec<Vec<syn::Ident>> {
+    let mut errors = Vec::new();
+    let rel = Path::new(rel_path);
+    let mut current = rel.parent();
+
+    while let Some(dir) = current {
+        let dir_str = dir.to_string_lossy().replace('\\', "/");
+        if !dir_str.is_empty() {
+            let err_rs = routes_dir.join(dir).join("_error.rs");
+            let alt_err_rs = routes_dir.join(dir).join("error.rs");
+            if err_rs.exists() || alt_err_rs.exists() {
+                let err_file_name = if err_rs.exists() { "_error" } else { "error" };
+                let mut segments: Vec<syn::Ident> =
+                    dir_str.split('/').map(sanitize_module_ident).collect();
+                segments.push(syn::Ident::new(
+                    err_file_name,
+                    proc_macro2::Span::call_site(),
+                ));
+                errors.push(segments);
+            }
+        }
+        current = dir.parent();
+    }
+
+    let root_err_rs = routes_dir.join("_error.rs");
+    let alt_root_err_rs = routes_dir.join("error.rs");
+    if root_err_rs.exists() || alt_root_err_rs.exists() {
+        let root_name = if root_err_rs.exists() {
+            "_error"
+        } else {
+            "error"
+        };
+        errors.push(vec![syn::Ident::new(
+            root_name,
+            proc_macro2::Span::call_site(),
+        )]);
+    }
+
+    errors
+}
+
+fn find_loading_module(routes_dir: &Path, rel_path: &str) -> Option<Vec<syn::Ident>> {
+    let rel = Path::new(rel_path);
+    let mut current = rel.parent();
+
+    while let Some(dir) = current {
+        let dir_str = dir.to_string_lossy().replace('\\', "/");
+        if !dir_str.is_empty() {
+            let load_rs = routes_dir.join(dir).join("_loading.rs");
+            let alt_load_rs = routes_dir.join(dir).join("loading.rs");
+            if load_rs.exists() || alt_load_rs.exists() {
+                let load_file_name = if load_rs.exists() {
+                    "_loading"
+                } else {
+                    "loading"
+                };
+                let mut segments: Vec<syn::Ident> =
+                    dir_str.split('/').map(sanitize_module_ident).collect();
+                segments.push(syn::Ident::new(
+                    load_file_name,
+                    proc_macro2::Span::call_site(),
+                ));
+                return Some(segments);
+            }
+        }
+        current = dir.parent();
+    }
+
+    let root_load_rs = routes_dir.join("_loading.rs");
+    let alt_root_load_rs = routes_dir.join("loading.rs");
+    if root_load_rs.exists() || alt_root_load_rs.exists() {
+        let root_name = if root_load_rs.exists() {
+            "_loading"
+        } else {
+            "loading"
+        };
+        return Some(vec![syn::Ident::new(
+            root_name,
+            proc_macro2::Span::call_site(),
+        )]);
+    }
+
+    None
+}
+
 fn is_axum_request_param(arg: &syn::FnArg) -> bool {
     if let syn::FnArg::Typed(pat_type) = arg {
         if let syn::Type::Path(type_path) = &*pat_type.ty {
@@ -992,6 +1198,99 @@ mod tests {
         assert!(generated.contains("routes :: sitemap :: sitemap"));
         assert!(generated.contains("\"/robots.txt\""));
         assert!(generated.contains("routes :: robots :: robots"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_auto_routes_impl_wires_folder_error_boundary_and_yav_middleware() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "yav_routes_macro_err_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(temp_dir.join("admin"));
+        fs::write(
+            temp_dir.join("admin/middleware.rs"),
+            "pub async fn middleware(req: Request, next: BoxedHandler) -> Response { next.call(req).await }",
+        )
+        .unwrap();
+        fs::write(
+            temp_dir.join("admin/error.rs"),
+            "pub fn error(status: StatusCode) -> String { format!(\"Err {status}\") }",
+        )
+        .unwrap();
+        fs::write(
+            temp_dir.join("admin/panel.yav"),
+            "<section>\"Admin Panel\"</section>",
+        )
+        .unwrap();
+
+        let input_path = syn::LitStr::new(
+            temp_dir.to_str().unwrap().replace('\\', "/").as_str(),
+            proc_macro2::Span::call_site(),
+        );
+        let app_expr: syn::Expr = syn::parse_str("app").unwrap();
+        let input = AutoRoutesInput {
+            app_expr,
+            path: Some(input_path),
+        };
+
+        let generated = auto_routes_impl(input).unwrap().to_string();
+        assert!(generated.contains("\"/admin/panel\""));
+        assert!(generated.contains("with_middleware"));
+        assert!(generated.contains("with_error_boundary"));
+        assert!(generated.contains("routes :: admin :: error :: error"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_auto_routes_impl_wires_loading_and_yav_post_frontmatter() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "yav_routes_macro_yav_post_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(temp_dir.join("billing"));
+        fs::write(
+            temp_dir.join("billing/loading.rs"),
+            "pub fn loading() -> String { \"Loading...\".into() }",
+        )
+        .unwrap();
+        fs::write(
+            temp_dir.join("billing/upgrade.yav"),
+            r#"---
+pub async fn post(form: FormData) -> ActionResponse {
+    let _ = form;
+    ActionResponse::redirect("/billing")
+}
+---
+<section>"Upgrade"</section>"#,
+        )
+        .unwrap();
+
+        let input_path = syn::LitStr::new(
+            temp_dir.to_str().unwrap().replace('\\', "/").as_str(),
+            proc_macro2::Span::call_site(),
+        );
+        let app_expr: syn::Expr = syn::parse_str("app").unwrap();
+        let input = AutoRoutesInput {
+            app_expr,
+            path: Some(input_path),
+        };
+
+        let generated = auto_routes_impl(input).unwrap().to_string();
+        assert!(generated.contains("with_streaming_loading"));
+        assert!(generated.contains("routes :: billing :: loading :: loading"));
+        assert!(generated.contains("Method :: POST"));
+        assert!(generated.contains("from_extractor1 (post)"));
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

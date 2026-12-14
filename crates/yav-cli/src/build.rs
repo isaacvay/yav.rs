@@ -11,9 +11,13 @@ use yav_build::{scan_used_icons, BuildOptions, BuildPipeline};
 /// Command-line flags for `yav build`.
 #[derive(Args, Debug, Clone, Default)]
 pub struct BuildArgs {
-    /// Compile for an edge runtime (`cloudflare`, `deno`, `vercel`, `generic`)
+    /// Emit edge deployment configs & proxy/static bundles (`cloudflare`, `deno`, `vercel`, `generic`)
     #[arg(long, value_name = "TARGET", num_args = 0..=1, default_missing_value = "generic")]
     pub edge: Option<String>,
+
+    /// Cross-compile for an explicit Cargo target triple (e.g. `wasm32-wasip1`, `x86_64-unknown-linux-musl`)
+    #[arg(long, value_name = "TRIPLE")]
+    pub target: Option<String>,
 
     /// Enable aggressive binary size optimization (LTO, opt-level="z", strip, optional UPX)
     #[arg(long)]
@@ -58,12 +62,28 @@ impl std::fmt::Display for EdgeTarget {
 /// Executes the `yav build` command with parsed [`BuildArgs`].
 pub async fn run(args: &BuildArgs) -> Result<(), Box<dyn std::error::Error>> {
     let edge = args.edge.as_deref().map(EdgeTarget::parse);
-    run_with_options(edge, args.size_opt, args.tree_shake_icons).await
+    run_with_all_options(
+        edge,
+        args.target.clone(),
+        args.size_opt,
+        args.tree_shake_icons,
+    )
+    .await
 }
 
 /// Executes `yav build` with explicit options.
+#[allow(dead_code)]
 pub async fn run_with_options(
     edge: Option<EdgeTarget>,
+    size_opt: bool,
+    tree_shake_icons: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    run_with_all_options(edge, None, size_opt, tree_shake_icons).await
+}
+
+async fn run_with_all_options(
+    edge: Option<EdgeTarget>,
+    target_triple: Option<String>,
     size_opt: bool,
     tree_shake_icons: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -93,6 +113,9 @@ pub async fn run_with_options(
     if let Some(ref target) = edge {
         println!("  ● Edge target: \x1b[1;33m{target}\x1b[0m");
     }
+    if let Some(ref triple) = target_triple {
+        println!("  ● Target triple: \x1b[1;33m{triple}\x1b[0m");
+    }
     if size_opt {
         println!("  ● Size optimization: \x1b[32mon\x1b[0m (LTO=fat, opt-level=z, strip=symbols)");
     }
@@ -108,27 +131,39 @@ pub async fn run_with_options(
     let opts = BuildOptions {
         size_opt,
         tree_shake_icons,
-        target_triple: edge.map(|_| "wasm32-unknown-unknown".to_string()),
+        // Do NOT force `wasm32-unknown-unknown` on standard axum/tokio binaries;
+        // edge builds emit proxy/static worker bundles paired with the native SSR binary
+        // unless `--target <triple>` is explicitly requested.
+        target_triple,
     };
 
     let summary = pipeline.run_prod_build_with_options(&opts).await?;
 
     if size_opt {
         let bin_name = &config.project.name;
-        let exe_path = std::path::Path::new("target/release").join(if cfg!(windows) {
+        let target_base = std::env::var("CARGO_TARGET_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from("target"));
+        let exe_path = target_base.join("release").join(if cfg!(windows) {
             format!("{bin_name}.exe")
         } else {
             bin_name.clone()
         });
         if exe_path.is_file() {
-            let upx = tokio::process::Command::new("upx")
+            match tokio::process::Command::new("upx")
                 .args(["--best", "--lzma"])
                 .arg(&exe_path)
                 .status()
-                .await;
-            if let Ok(st) = upx {
-                if st.success() {
+                .await
+            {
+                Ok(st) if st.success() => {
                     println!("  • UPX compression applied to {}", exe_path.display());
+                }
+                Ok(_) => {
+                    println!("  \x1b[33m! UPX compression skipped (non-zero exit)\x1b[0m");
+                }
+                Err(_) => {
+                    println!("  \x1b[90m• UPX not installed in PATH — LTO/strip optimizations still applied\x1b[0m");
                 }
             }
         }
@@ -142,6 +177,7 @@ pub async fn run_with_options(
         for path in &generated_files {
             println!("  • Generated edge artifact: {}", path.display());
         }
+        println!("  \x1b[90mℹ Set ORIGIN_URL on your edge provider to proxy SSR routes to the compiled Rust binary.\x1b[0m");
     }
 
     println!(
@@ -191,24 +227,76 @@ pub fn emit_edge_artifacts(
             std::fs::write(
                 &wrangler,
                 format!(
-                    "name = \"{safe_name}\"\nmain = \"worker.mjs\"\ncompatibility_date = \"2025-01-01\"\n\n[assets]\ndirectory = \"./assets\"\n"
+                    "name = \"{safe_name}\"\nmain = \"worker.mjs\"\ncompatibility_date = \"2025-01-01\"\n\n[assets]\ndirectory = \".\"\nbinding = \"ASSETS\"\n"
                 ),
             )?;
             let worker = out_dir.join("worker.mjs");
             std::fs::write(
                 &worker,
-                "export default {\n  async fetch(request, env) {\n    if (env.ORIGIN_URL) {\n      const url = new URL(request.url);\n      const target = new URL(url.pathname + url.search, env.ORIGIN_URL);\n      return fetch(target.toString(), request);\n    }\n    return env.ASSETS ? env.ASSETS.fetch(request) : new Response(\"Yav Edge Worker Ready\", { status: 200 });\n  }\n};\n",
+                r#"export default {
+  async fetch(request, env) {
+    if (env.ASSETS) {
+      const assetRes = await env.ASSETS.fetch(request);
+      if (assetRes && assetRes.status !== 404) {
+        return assetRes;
+      }
+    }
+    if (env.ORIGIN_URL) {
+      const url = new URL(request.url);
+      const target = new URL(url.pathname + url.search, env.ORIGIN_URL);
+      const headers = new Headers(request.headers);
+      headers.set("x-forwarded-host", url.host);
+      return fetch(target.toString(), {
+        method: request.method,
+        headers,
+        body: request.method === "GET" || request.method === "HEAD" ? undefined : request.body,
+        redirect: "manual",
+      });
+    }
+    return new Response(
+      "Yav Edge Worker: configure ORIGIN_URL secret or run `yav export` for pure static hosting.",
+      { status: 503, headers: { "content-type": "text/plain; charset=utf-8" } }
+    );
+  }
+};
+"#,
             )?;
             created.push(wrangler);
             created.push(worker);
         }
         EdgeTarget::DenoDeploy => {
             let deno_cfg = out_dir.join("deno.json");
-            std::fs::write(&deno_cfg, "{\n  \"tasks\": {\n    \"start\": \"deno run --allow-net --allow-env main.ts\"\n  }\n}\n")?;
+            std::fs::write(&deno_cfg, "{\n  \"tasks\": {\n    \"start\": \"deno run --allow-net --allow-env --allow-read main.ts\"\n  }\n}\n")?;
             let main_ts = out_dir.join("main.ts");
             std::fs::write(
                 &main_ts,
-                "const origin = Deno.env.get(\"ORIGIN_URL\");\nDeno.serve(async (req: Request) => {\n  if (origin) {\n    const url = new URL(req.url);\n    return fetch(new URL(url.pathname + url.search, origin), req);\n  }\n  return new Response(\"Yav Deno Edge Ready\", { status: 200 });\n});\n",
+                r#"import { serveDir } from "jsr:@std/http/file-server";
+
+const origin = Deno.env.get("ORIGIN_URL");
+
+Deno.serve(async (req: Request) => {
+  const staticRes = await serveDir(req, { fsRoot: ".", quiet: true });
+  if (staticRes.status !== 404) {
+    return staticRes;
+  }
+  if (origin) {
+    const url = new URL(req.url);
+    const target = new URL(url.pathname + url.search, origin);
+    const headers = new Headers(req.headers);
+    headers.set("x-forwarded-host", url.host);
+    return fetch(target, {
+      method: req.method,
+      headers,
+      body: req.method === "GET" || req.method === "HEAD" ? undefined : req.body,
+      redirect: "manual",
+    });
+  }
+  return new Response(
+    "Yav Deno Edge: set ORIGIN_URL env var for SSR routes or pre-export with `yav export`.",
+    { status: 503 }
+  );
+});
+"#,
             )?;
             created.push(deno_cfg);
             created.push(main_ts);
@@ -224,7 +312,28 @@ pub fn emit_edge_artifacts(
             let handler = api_dir.join("index.mjs");
             std::fs::write(
                 &handler,
-                "export const config = { runtime: 'edge' };\nexport default async function handler(request) {\n  return new Response('Yav Vercel Edge Ready', { status: 200 });\n}\n",
+                r#"export const config = { runtime: "edge" };
+
+export default async function handler(request) {
+  const origin = typeof process !== "undefined" ? process.env?.ORIGIN_URL : undefined;
+  if (origin) {
+    const url = new URL(request.url);
+    const target = new URL(url.pathname + url.search, origin);
+    const headers = new Headers(request.headers);
+    headers.set("x-forwarded-host", url.host);
+    return fetch(target.toString(), {
+      method: request.method,
+      headers,
+      body: request.method === "GET" || request.method === "HEAD" ? undefined : request.body,
+      redirect: "manual",
+    });
+  }
+  return new Response(
+    "Yav Vercel Edge: set ORIGIN_URL env var or run `yav export --target vercel` for pure static hosting.",
+    { status: 503 }
+  );
+}
+"#,
             )?;
             created.push(vercel);
             created.push(handler);
@@ -234,7 +343,7 @@ pub fn emit_edge_artifacts(
             std::fs::write(
                 &manifest,
                 format!(
-                    "{{\n  \"framework\": \"yav\",\n  \"project\": \"{safe_name}\",\n  \"target\": \"wasm32-unknown-unknown\"\n}}\n"
+                    "{{\n  \"framework\": \"yav\",\n  \"project\": \"{safe_name}\",\n  \"mode\": \"ssr-proxy-with-static-assets\",\n  \"nativeBinaryRequired\": true\n}}\n"
                 ),
             )?;
             created.push(manifest);

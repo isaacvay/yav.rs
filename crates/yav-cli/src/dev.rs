@@ -30,13 +30,32 @@ pub struct ChangeSet {
     pub changed_crate: Option<String>,
 }
 
-/// Classifies a list of changed file paths into reload/rebuild actions.
+/// Classifies a list of changed file paths into reload/rebuild actions using default `public` dirs.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn classify_changes<'a>(paths: impl IntoIterator<Item = &'a Path>) -> ChangeSet {
+    let default_public = [Path::new("public")];
+    classify_changes_with_dirs(paths, &default_public, Path::new("public/styles.css"))
+}
+
+/// Classifies changed paths honoring configured static/public directories and CSS output path.
+pub fn classify_changes_with_dirs<'a>(
+    paths: impl IntoIterator<Item = &'a Path>,
+    static_dirs: &[&Path],
+    css_output: &Path,
+) -> ChangeSet {
     let mut set = ChangeSet::default();
+    let css_out_norm = css_output.to_string_lossy().replace('\\', "/");
     for path in paths {
         let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
         let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let in_public = path.components().any(|c| c.as_os_str() == "public");
+        let path_norm = path.to_string_lossy().replace('\\', "/");
+        let in_static_dir = static_dirs.iter().any(|dir| {
+            let dir_name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            path.starts_with(dir)
+                || (!dir_name.is_empty() && path.components().any(|c| c.as_os_str() == dir_name))
+        });
+        let is_generated_css =
+            path_norm.ends_with(&css_out_norm) || (in_static_dir && file_name == "styles.css");
 
         if ext == "rs"
             || ext == "yavml"
@@ -53,9 +72,9 @@ pub fn classify_changes<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Change
             if set.changed_crate.is_none() {
                 set.changed_crate = detect_crate_from_path(path);
             }
-        } else if ext == "css" && (!in_public || file_name != "styles.css") {
+        } else if ext == "css" && !is_generated_css {
             set.css_changed = true;
-        } else if in_public && ext != "css" {
+        } else if in_static_dir && !is_generated_css {
             set.public_changed = true;
         }
     }
@@ -213,11 +232,26 @@ pub async fn run(cli_port: u16) -> Result<(), Box<dyn std::error::Error>> {
 
     println!("\n  \x1b[1;36myav dev\x1b[0m \x1b[90m— Development Server\x1b[0m\n");
 
+    // Passive, non-blocking update check (caches for 24h, never auto-updates)
+    tokio::spawn(async {
+        if let Some(notice) = check_for_update_notification().await {
+            println!("{notice}");
+        }
+    });
+
     // 2. Start Live Reload SSE Server. Keep an explicit cloneable shutdown
     // handle so the main loop can stop it without owning the whole server.
     let (reload_server, reload_port) = ReloadServer::start(35729).await?;
     let reload_shutdown = reload_server.shutdown_handle();
     println!("\x1b[90m  ● Live reload active (port {reload_port})\x1b[0m");
+
+    let mut watch_static_dirs: Vec<PathBuf> = vec![PathBuf::from(&config.build.public_dir)];
+    for d in &manifest.assets.static_dirs {
+        let p = PathBuf::from(d);
+        if !watch_static_dirs.contains(&p) {
+            watch_static_dirs.push(p);
+        }
+    }
 
     // 3. Initial Tailwind compile if enabled
     let tailwind_mgr = if config.tailwind.enabled {
@@ -236,7 +270,10 @@ pub async fn run(cli_port: u16) -> Result<(), Box<dyn std::error::Error>> {
             if mgr.is_cached() {
                 let spinner = crate::spinner::Spinner::start("Compiling initial Tailwind CSS");
                 let start = std::time::Instant::now();
-                let content_paths = vec![Path::new("src"), Path::new("public")];
+                let mut content_paths: Vec<&Path> = vec![Path::new("src")];
+                for dir in &watch_static_dirs {
+                    content_paths.push(dir.as_path());
+                }
                 if let Err(e) = mgr
                     .run_build(input_css, output_css, &content_paths, false)
                     .await
@@ -312,11 +349,13 @@ pub async fn run(cli_port: u16) -> Result<(), Box<dyn std::error::Error>> {
             .watch(Path::new("src"), notify::RecursiveMode::Recursive)?;
         println!("\x1b[90m  ● Watching src/ for changes\x1b[0m");
     }
-    if Path::new("public").is_dir() {
-        debouncer
-            .watcher()
-            .watch(Path::new("public"), notify::RecursiveMode::Recursive)?;
-        println!("\x1b[90m  ● Watching public/ for changes\x1b[0m");
+    for dir in &watch_static_dirs {
+        if dir.is_dir() {
+            debouncer
+                .watcher()
+                .watch(dir, notify::RecursiveMode::Recursive)?;
+            println!("\x1b[90m  ● Watching {}/ for changes\x1b[0m", dir.display());
+        }
     }
     if Path::new("package.yavml").is_file() {
         debouncer.watcher().watch(
@@ -368,7 +407,12 @@ pub async fn run(cli_port: u16) -> Result<(), Box<dyn std::error::Error>> {
                 };
 
                 let ref_paths: Vec<&Path> = paths.iter().map(|p| p.as_path()).collect();
-                let changes = classify_changes(ref_paths);
+                let static_refs: Vec<&Path> = watch_static_dirs.iter().map(PathBuf::as_path).collect();
+                let changes = classify_changes_with_dirs(
+                    ref_paths,
+                    &static_refs,
+                    Path::new(&config.tailwind.output_css),
+                );
 
                 if changes.rust_changed {
                     let is_manifest_change = paths.iter().any(|p| {
@@ -390,13 +434,28 @@ pub async fn run(cli_port: u16) -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
 
-                    // Rebuild Tailwind CSS so utility classes newly added in Rust templates are extracted
-                    if let Some(ref mgr) = tailwind_mgr {
-                        let input_css = Path::new(&config.tailwind.input_css);
-                        let output_css = Path::new(&config.tailwind.output_css);
-                        let content_paths = vec![Path::new("src"), Path::new("public")];
-                        if let Err(e) = mgr.run_build(input_css, output_css, &content_paths, false).await {
-                            eprintln!("\x1b[33m! Tailwind compilation warning: {e}\x1b[0m");
+                    // Rebuild Tailwind CSS only when template/source files changed and input CSS exists
+                    let has_template_or_code_edit = paths.iter().any(|p| {
+                        matches!(
+                            p.extension().and_then(|s| s.to_str()),
+                            Some("rs" | "yav" | "rsx" | "html")
+                        )
+                    });
+                    if has_template_or_code_edit {
+                        if let Some(ref mgr) = tailwind_mgr {
+                            let input_css = Path::new(&config.tailwind.input_css);
+                            if input_css.is_file() {
+                                let output_css = Path::new(&config.tailwind.output_css);
+                                let mut content_paths: Vec<&Path> = vec![Path::new("src")];
+                                for dir in &watch_static_dirs {
+                                    content_paths.push(dir.as_path());
+                                }
+                                if let Err(e) =
+                                    mgr.run_build(input_css, output_css, &content_paths, false).await
+                                {
+                                    eprintln!("\x1b[33m! Tailwind compilation warning: {e}\x1b[0m");
+                                }
+                            }
                         }
                     }
 
@@ -471,7 +530,10 @@ pub async fn run(cli_port: u16) -> Result<(), Box<dyn std::error::Error>> {
                         let spinner = crate::spinner::Spinner::start("Stylesheet modified. Rebuilding Tailwind CSS");
                         let input_css = Path::new(&config.tailwind.input_css);
                         let output_css = Path::new(&config.tailwind.output_css);
-                        let content_paths = vec![Path::new("src"), Path::new("public")];
+                        let mut content_paths: Vec<&Path> = vec![Path::new("src")];
+                        for dir in &watch_static_dirs {
+                            content_paths.push(dir.as_path());
+                        }
                         match mgr.run_build(input_css, output_css, &content_paths, false).await {
                             Ok(()) => {
                                 spinner.finish_with_success("Tailwind CSS rebuilt! Hot swapping stylesheets...");
@@ -513,6 +575,101 @@ pub async fn run(cli_port: u16) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+const UPDATE_CHECK_TTL_SECS: u64 = 24 * 60 * 60;
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn update_cache_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+
+    home.map(|h| {
+        PathBuf::from(h)
+            .join(".yav")
+            .join("cache")
+            .join("update-check.json")
+    })
+}
+
+fn parse_cached_update_json(raw: &str, now_secs: u64) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let checked_at = val.get("checked_at")?.as_u64()?;
+    if now_secs.saturating_sub(checked_at) > UPDATE_CHECK_TTL_SECS {
+        return None;
+    }
+    let latest = val.get("latest")?.as_str()?.trim();
+    if latest.is_empty() {
+        return None;
+    }
+    Some(latest.to_string())
+}
+
+fn write_cached_update_json(path: &Path, latest: &str, now_secs: u64) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let payload = serde_json::json!({
+        "checked_at": now_secs,
+        "latest": latest,
+    });
+    if let Ok(serialized) = serde_json::to_string(&payload) {
+        let _ = std::fs::write(path, serialized);
+    }
+}
+
+fn format_update_notice(current: &str, latest: &str) -> String {
+    format!(
+        "\x1b[33m  ℹ Update available:\x1b[0m yav-cli \x1b[90m{current}\x1b[0m → \x1b[1;32m{latest}\x1b[0m \x1b[90m(run `yav update` to upgrade)\x1b[0m"
+    )
+}
+
+fn update_notifier_disabled() -> bool {
+    std::env::var_os("CI").is_some()
+        || std::env::var("YAV_NO_UPDATE_NOTIFIER")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Checks crates.io at most once every 24h and formats a passive update notice if newer.
+async fn check_for_update_notification() -> Option<String> {
+    if update_notifier_disabled() {
+        return None;
+    }
+
+    let now = now_unix_secs();
+    let cache_path = update_cache_path();
+    let cached = cache_path
+        .as_deref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|raw| parse_cached_update_json(&raw, now));
+
+    let latest = match cached {
+        Some(ver) => ver,
+        None => {
+            let fetched = crate::update_cmd::fetch_latest_crate_version("yav-cli").await?;
+            if let Some(ref path) = cache_path {
+                write_cached_update_json(path, &fetched, now);
+            }
+            fetched
+        }
+    };
+
+    if crate::update_cmd::is_newer_version(crate::update_cmd::CURRENT_CLI_VERSION, &latest) {
+        Some(format_update_notice(
+            crate::update_cmd::CURRENT_CLI_VERSION,
+            &latest,
+        ))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -570,5 +727,27 @@ mod tests {
         let changes = classify_changes([path]);
         assert!(changes.rust_changed);
         assert_eq!(changes.changed_crate, Some("yav-ui".to_string()));
+    }
+
+    #[test]
+    fn test_update_cache_freshness_and_notice_formatting() {
+        let now = 1_700_000_000u64;
+        let fresh = format!(r#"{{"checked_at":{},"latest":"0.9.9"}}"#, now - 3600);
+        assert_eq!(
+            parse_cached_update_json(&fresh, now),
+            Some("0.9.9".to_string())
+        );
+
+        let stale = format!(
+            r#"{{"checked_at":{},"latest":"0.9.9"}}"#,
+            now - UPDATE_CHECK_TTL_SECS - 10
+        );
+        assert_eq!(parse_cached_update_json(&stale, now), None);
+
+        let notice = format_update_notice("0.2.2", "0.2.3");
+        assert!(notice.contains("Update available"));
+        assert!(notice.contains("0.2.2"));
+        assert!(notice.contains("0.2.3"));
+        assert!(notice.contains("yav update"));
     }
 }

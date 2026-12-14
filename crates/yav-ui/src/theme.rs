@@ -735,6 +735,33 @@ pub fn reduced_motion_style() -> Node {
     reduced_motion_style_with_nonce(None)
 }
 
+/// Returns a CSS `<style>` node defining unified Yav semantic design tokens
+/// (`--yav-surface`, `--yav-border`, `--yav-accent`, `--yav-fg`, `--yav-muted`)
+/// for consistent light and `.dark` mode styling across all components.
+pub fn semantic_tokens_style() -> Node {
+    let css = r#":root {
+  --yav-surface: #ffffff;
+  --yav-surface-alt: #f8fafc;
+  --yav-border: #e2e8f0;
+  --yav-accent: #4f46e5;
+  --yav-fg: #0f172a;
+  --yav-muted: #64748b;
+}
+html.dark {
+  --yav-surface: #0f172a;
+  --yav-surface-alt: #020617;
+  --yav-border: #1e293b;
+  --yav-accent: #6366f1;
+  --yav-fg: #f8fafc;
+  --yav-muted: #94a3b8;
+}"#;
+    Node::Element(
+        Element::new("style")
+            .attr("data-yav-semantic-tokens", "true")
+            .child(Node::raw(css)),
+    )
+}
+
 /// A dark mode toggle button with Sun / Moon icons and local storage persistence.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ThemeToggle {

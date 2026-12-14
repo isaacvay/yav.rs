@@ -62,6 +62,7 @@ pub fn collect_checks(root: &Path) -> Vec<DoctorCheck> {
     // 3. package.yavml / project manifest
     let yavml = root.join("package.yavml");
     let cargo_toml = root.join("Cargo.toml");
+    let discovered_manifest = PackageYav::discover_in(root).ok();
     if yavml.is_file() {
         match PackageYav::load(&yavml) {
             Ok(pkg) => {
@@ -96,27 +97,55 @@ pub fn collect_checks(root: &Path) -> Vec<DoctorCheck> {
         });
     }
 
-    // 4. Standalone Tailwind CSS binary
-    let mgr = TailwindManager::new("3.4.17");
+    // 4. Standalone Tailwind CSS binary & input stylesheet
+    let tw_version = discovered_manifest
+        .as_ref()
+        .map(|m| m.tailwind.version.as_str())
+        .unwrap_or("3.4.17");
+    let mgr = TailwindManager::new(tw_version);
     if let Ok(bin_path) = mgr.binary_path() {
         if bin_path.is_file() {
             checks.push(DoctorCheck {
                 name: "Tailwind CSS Engine",
                 ok: true,
-                detail: format!("Cached at {}", bin_path.display()),
+                detail: format!("v{tw_version} cached at {}", bin_path.display()),
             });
         } else {
             checks.push(DoctorCheck {
                 name: "Tailwind CSS Engine",
                 ok: true,
-                detail: "Will auto-download on next `yav dev` or `yav build`".to_string(),
+                detail: format!(
+                    "v{tw_version} will auto-download on next `yav dev` or `yav build`"
+                ),
             });
         }
     } else {
         checks.push(DoctorCheck {
             name: "Tailwind CSS Engine",
             ok: true,
-            detail: "Will auto-download on next `yav dev` or `yav build`".to_string(),
+            detail: format!("v{tw_version} will auto-download on next `yav dev` or `yav build`"),
+        });
+    }
+
+    // 4b. Port Availability check
+    if let Some(ref pkg) = discovered_manifest {
+        let host = if pkg.server.host == "0.0.0.0" {
+            "127.0.0.1"
+        } else {
+            pkg.server.host.as_str()
+        };
+        let port = pkg.server.port;
+        let port_free = std::net::TcpListener::bind((host, port)).is_ok();
+        checks.push(DoctorCheck {
+            name: "Server Port",
+            ok: true,
+            detail: if port_free {
+                format!("{host}:{port} is available")
+            } else {
+                format!(
+                    "{host}:{port} is currently in use (`yav dev` will auto-pick next free port)"
+                )
+            },
         });
     }
 

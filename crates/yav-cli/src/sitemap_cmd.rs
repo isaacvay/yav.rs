@@ -4,12 +4,20 @@
 //! `public/sitemap.xml` and `public/robots.txt` files for production builds.
 
 use std::{fs, path::Path};
+use yav_build::PackageYav;
 
-/// Generates static sitemap.xml and robots.txt into `public/`.
+/// Generates static sitemap.xml and robots.txt into `[build].public_dir` (default `public/`).
+#[allow(dead_code)]
 pub fn run(base_url: &str) -> Result<(), Box<dyn std::error::Error>> {
+    run_with_options(base_url, false)
+}
+
+/// Generates static sitemap.xml and robots.txt, preserving existing `robots.txt` unless `force` is set.
+pub fn run_with_options(base_url: &str, force: bool) -> Result<(), Box<dyn std::error::Error>> {
     let base = base_url.trim_end_matches('/');
     let routes_dir = Path::new("src/routes");
-    let public_dir = Path::new("public");
+    let manifest = PackageYav::discover_in(Path::new(".")).unwrap_or_default();
+    let public_dir = Path::new(&manifest.build.public_dir);
 
     if !public_dir.exists() {
         fs::create_dir_all(public_dir)?;
@@ -43,13 +51,23 @@ pub fn run(base_url: &str) -> Result<(), Box<dyn std::error::Error>> {
         urls.len()
     );
 
-    // 2. Generate robots.txt
-    let robots_txt = format!("User-agent: *\nAllow: /\n\nSitemap: {base}/sitemap.xml\n");
+    // 2. Generate robots.txt (preserve custom robots.txt unless --force is passed)
     let robots_path = public_dir.join("robots.txt");
-    fs::write(&robots_path, robots_txt)?;
-    println!("  generated {}", robots_path.display());
+    if robots_path.exists() && !force {
+        println!(
+            "ℹ️  {} already exists (preserved custom rules; pass --force to overwrite).",
+            robots_path.display()
+        );
+    } else {
+        let robots_txt = format!("User-agent: *\nAllow: /\n\nSitemap: {base}/sitemap.xml\n");
+        fs::write(&robots_path, robots_txt)?;
+        println!("  generated {}", robots_path.display());
+    }
 
-    println!("✨ Search engine discovery files created in public/");
+    println!(
+        "✨ Search engine discovery files created in {}/",
+        public_dir.display()
+    );
     Ok(())
 }
 
@@ -79,9 +97,15 @@ fn scan_routes_recursive(dir: &Path, prefix: &str, urls: &mut Vec<String>, base_
                     || stem == "error"
                     || stem == "template"
                     || stem == "not_found"
+                    || stem == "sitemap"
+                    || stem == "robots"
                     || stem.starts_with('_')
                     || stem.starts_with('.')
                 {
+                    continue;
+                }
+                let methods = crate::routes_cmd::detect_http_methods(&path);
+                if !methods.split(',').any(|m| m.trim() == "GET") {
                     continue;
                 }
                 if stem == "index" || stem == "page" {

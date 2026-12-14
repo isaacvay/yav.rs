@@ -56,51 +56,88 @@ pub fn inspect_routes(routes_dir: &Path) -> Vec<RouteRow> {
     rows
 }
 
-fn detect_http_methods(file_path: &Path) -> String {
-    let ext = file_path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    if ext == "yav" || ext == "rsx" {
-        return "GET".to_string();
-    }
+/// Detect HTTP methods exported by a route file (`.rs`, `.yav`, `.rsx`).
+///
+/// Parses Rust items via `syn` (including `.yav`/`.rsx` Rust frontmatter) and falls
+/// back to signature scanning if a file is mid-edit with incomplete syntax.
+pub(crate) fn detect_http_methods(file_path: &Path) -> String {
     let content = match fs::read_to_string(file_path) {
         Ok(c) => c,
         Err(_) => return "GET".to_string(),
     };
+    let ext = file_path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let rust_src = if ext == "yav" || ext == "rsx" {
+        extract_sfc_rust_section(&content)
+    } else {
+        content.as_str()
+    };
+
     let mut methods = Vec::new();
-    for line in content.lines() {
-        let trimmed = line.trim();
-        let after_fn = trimmed
-            .strip_prefix("pub async fn ")
-            .or_else(|| trimmed.strip_prefix("pub fn "));
-        if let Some(rest) = after_fn {
-            let name: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            if (name == "get"
-                || name.ends_with("_get")
-                || name == "page"
-                || name == "index"
-                || name == "handler")
-                && !methods.contains(&"GET")
-            {
-                methods.push("GET");
-            } else if (name == "post" || name.ends_with("_post")) && !methods.contains(&"POST") {
-                methods.push("POST");
-            } else if (name == "put" || name.ends_with("_put")) && !methods.contains(&"PUT") {
-                methods.push("PUT");
-            } else if (name == "delete" || name.ends_with("_delete"))
-                && !methods.contains(&"DELETE")
-            {
-                methods.push("DELETE");
-            } else if (name == "patch" || name.ends_with("_patch")) && !methods.contains(&"PATCH") {
-                methods.push("PATCH");
+
+    if let Ok(parsed) = syn::parse_file(rust_src) {
+        for item in &parsed.items {
+            if let syn::Item::Fn(func) = item {
+                if matches!(func.vis, syn::Visibility::Public(_)) {
+                    record_fn_http_method(&func.sig.ident.to_string(), &mut methods);
+                }
             }
         }
     }
+
+    if methods.is_empty() {
+        for line in rust_src.lines() {
+            let trimmed = line.trim();
+            let after_fn = trimmed
+                .strip_prefix("pub async fn ")
+                .or_else(|| trimmed.strip_prefix("pub fn "));
+            if let Some(rest) = after_fn {
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                record_fn_http_method(&name, &mut methods);
+            }
+        }
+    }
+
     if methods.is_empty() {
         "GET".to_string()
     } else {
         methods.join(",")
+    }
+}
+
+fn extract_sfc_rust_section(src: &str) -> &str {
+    // Support YAML/Rust `---` frontmatter or raw Rust handlers before `<template>` / `<`
+    let trimmed = src.trim_start();
+    if let Some(after_start) = trimmed.strip_prefix("---") {
+        if let Some(end_idx) = after_start.find("\n---") {
+            return &after_start[..end_idx];
+        }
+    }
+    if let Some(tpl_idx) = src.find("<template") {
+        return &src[..tpl_idx];
+    }
+    src
+}
+
+fn record_fn_http_method(name: &str, methods: &mut Vec<&'static str>) {
+    if (name == "get"
+        || name.ends_with("_get")
+        || name == "page"
+        || name == "index"
+        || name == "handler")
+        && !methods.contains(&"GET")
+    {
+        methods.push("GET");
+    } else if (name == "post" || name.ends_with("_post")) && !methods.contains(&"POST") {
+        methods.push("POST");
+    } else if (name == "put" || name.ends_with("_put")) && !methods.contains(&"PUT") {
+        methods.push("PUT");
+    } else if (name == "delete" || name.ends_with("_delete")) && !methods.contains(&"DELETE") {
+        methods.push("DELETE");
+    } else if (name == "patch" || name.ends_with("_patch")) && !methods.contains(&"PATCH") {
+        methods.push("PATCH");
     }
 }
 
@@ -205,6 +242,16 @@ mod tests {
         assert!(rows.iter().any(|r| r.pattern == "/users/:id"
             && r.methods == "GET,POST"
             && !r.layouts.is_empty()));
+
+        fs::write(
+            temp.join("submit.yav"),
+            "---\npub async fn post() -> &'static str { \"ok\" }\n---\n<template><form /></template>\n",
+        )
+        .unwrap();
+        let rows2 = inspect_routes(&temp);
+        assert!(rows2
+            .iter()
+            .any(|r| r.pattern == "/submit" && r.methods == "POST"));
 
         let _ = fs::remove_dir_all(&temp);
     }

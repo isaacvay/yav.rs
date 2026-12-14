@@ -88,6 +88,13 @@ In each route file under `src/routes/`, the `auto_routes!` macro detects:
 - `pub async fn post(_req: Request) -> HtmlPage` — Form mutation / HTTP POST handler
 - `pub async fn put(_req: Request) -> HtmlPage` — HTTP PUT handler
 - `pub async fn delete(_req: Request) -> HtmlPage` — HTTP DELETE handler
+
+Directory-scoped conventions in `src/routes/` are also discovered automatically by `auto_routes!`:
+- `layout.rs` / `_layout.rs` — nested layout wrapper (`pub fn layout(children: Node) -> Node`)
+- `middleware.rs` / `_middleware.rs` — scoped route middleware (`pub async fn middleware(req: Request, next: BoxedHandler) -> Response`) for `.rs`, `.yav`, and `.rsx` routes
+- `error.rs` / `_error.rs` — scoped HTTP 5xx error boundary (`pub fn error(status: StatusCode) -> impl IntoResponse`)
+- `loading.rs` / `_loading.rs` — automatic streaming HTML loading fallback (`pub fn loading() -> Node`) wrapped with `StreamingHtml` for `GET` routes
+- `.yav` route frontmatter actions — `pub async fn post(...)` / `put` / `delete` / `patch` declared inside a `.yav` file under `src/routes/` are mounted automatically alongside its `GET` page render
 - Function named after the file stem (e.g. `pub async fn index(...)` or `pub async fn about(...)`)
 - **`#[server]` Server Actions**: Functions decorated with `#[server]` or `#[yav::server("/custom/path")]` are **automatically mounted as HTTP POST endpoints** on the application!
 
@@ -441,22 +448,29 @@ let app = YavApp::new()
 
 ## 11. Static Site Generation (SSG) with `export_static`
 
-In addition to dynamic SSR, `YavApp` can statically export every registered page into pre-rendered static HTML files:
+In addition to dynamic SSR, `YavApp` can statically export every registered `GET` page (plus dynamic `.static_paths(...)` routes, `404.html`, and custom or automatic `sitemap.xml` / `robots.txt`) into pre-rendered static files:
 
 ```rust
 let app = YavApp::new()
+    .seo(SiteSeo::new("https://yav.rs").site_name("Yav"))
     .get("/", home_handler)
     .get("/about", about_handler)
-    .get("/pricing", pricing_handler);
+    .get("/blog/:slug", post_handler)
+    .static_paths("/blog/:slug", || async {
+        vec![static_param("slug", "introducing-yav")]
+    });
 
 let out_dir = std::path::Path::new("dist");
-let count = app.export_static(out_dir, "https://yav.rs").await?;
-println!("Successfully pre-rendered {count} static HTML pages to dist/");
+let report = app
+    .export_static_with_options(out_dir, &ExportOptions::new("https://yav.rs"))
+    .await?;
+println!("Successfully pre-rendered {} static pages to dist/", report.exported_count);
 ```
 
-Alternatively, invoke `yav export` from the CLI:
+Alternatively, invoke `yav export` and `yav preview` from the CLI:
 ```bash
-yav export --output dist --base-url https://yav.rs
+yav export --output dist --base-url https://yav.rs --release --clean
+yav preview --dir dist
 ```
 
 ---

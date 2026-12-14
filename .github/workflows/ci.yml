@@ -45,6 +45,9 @@ jobs:
       - name: Check examples compilation
         run: cargo check --manifest-path examples/dashboard/Cargo.toml --locked
 
+      - name: Check saas-tracker example compilation
+        run: cargo check --manifest-path examples/saas-tracker/Cargo.toml --locked
+
       - name: Check second demo project compilation
         run: cargo check --manifest-path test-app/Cargo.toml --locked
 
@@ -59,6 +62,18 @@ jobs:
 
       - name: Run examples tests
         run: cargo test --manifest-path examples/dashboard/Cargo.toml --locked
+
+      - name: Run saas-tracker example tests
+        run: cargo test --manifest-path examples/saas-tracker/Cargo.toml --locked
+
+      - name: Smoke test all yav new templates
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          for tpl in minimal saas ai-rag docs; do
+            YAV_CRATE_PATH="$PWD/crates/yav" cargo run -p yav-cli --locked -- new "smoke-$tpl" --template "$tpl" --check || { echo "smoke-$tpl failed"; exit 1; }
+            rm -rf "smoke-$tpl"
+          done
 
       - name: Run second demo project tests
         run: cargo test --manifest-path test-app/Cargo.toml --locked
@@ -84,17 +99,19 @@ jobs:
           done
 
   msrv:
-    name: MSRV (Rust 1.88)
+    name: MSRV (Rust 1.94)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout source
         uses: actions/checkout@v7
 
       # Keep this pinned to the `rust-version` in [workspace.package].
-      # The locked dependency graph contains `image` / `icu` / `encoding_rs`
-      # releases that require rustc 1.88, and Cargo.lock v4 needs >= 1.78.
+      # The locked dependency graph contains `sqlx 0.9` / `uuid 1.29` / `axum-test 21.1`
+      # releases that require rustc 1.94, and Cargo.lock v4 needs >= 1.78.
       - name: Install MSRV toolchain
-        uses: dtolnay/rust-toolchain@1.88.0
+        uses: dtolnay/rust-toolchain@1.94.0
+        with:
+          profile: minimal
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
@@ -104,7 +121,7 @@ jobs:
 
       - name: Verify published rust-version matches the MSRV job
         shell: bash
-        run: grep -q '^rust-version = "1.88"' Cargo.toml
+        run: grep -q '^rust-version = "1.94"' Cargo.toml
 
   audit:
     name: Security Audit

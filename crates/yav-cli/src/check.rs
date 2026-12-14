@@ -76,12 +76,122 @@ pub fn validate_project_structure(root: &Path) -> ValidationResult {
     result
 }
 
+/// Audits `src/routes/` (errors) and `src/components/` (warnings) for client-side JavaScript
+/// markers when `--zero-js` is enabled, ignoring comments.
+pub fn validate_zero_js_routes(root: &Path) -> ValidationResult {
+    let mut result = ValidationResult::default();
+    let routes_dir = root.join("src").join("routes");
+    let components_dir = root.join("src").join("components");
+    let forbidden_markers = [
+        "<script",
+        "yav:on-",
+        "yav:on:",
+        "yav:toggle",
+        "yav:filter",
+        "yav:hotkey",
+        "yav:state",
+        "yav:bind",
+        "yav:text",
+        "yav:show",
+        "yav:class",
+        "yav:model",
+        "yav:boost",
+        "yav:post",
+        "yav:get",
+        "yav:put",
+        "yav:delete",
+        "yav:patch",
+        "yav:island",
+    ];
+
+    for (base_dir, as_error) in [(&routes_dir, true), (&components_dir, false)] {
+        if !base_dir.exists() {
+            continue;
+        }
+        let mut stack = vec![base_dir.clone()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("rs") | Some("yav") | Some("rsx")
+                ) {
+                    if let Ok(content) = std::fs::read_to_string(&path) {
+                        let stripped = strip_rust_comments(&content);
+                        for marker in forbidden_markers {
+                            if stripped.contains(marker) {
+                                let msg = format!(
+                                    "--zero-js violation in {}: contains `{marker}`",
+                                    path.display()
+                                );
+                                if as_error {
+                                    result.errors.push(msg);
+                                } else {
+                                    result.warnings.push(msg);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    result
+}
+
+fn strip_rust_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let chars: Vec<char> = src.chars().collect();
+    let mut i = 0;
+    let mut in_line = false;
+    let mut in_block = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        let next = chars.get(i + 1).copied();
+        if in_line {
+            if ch == '\n' {
+                in_line = false;
+                out.push('\n');
+            }
+            i += 1;
+        } else if in_block {
+            if ch == '*' && next == Some('/') {
+                in_block = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if ch == '/' && next == Some('/') {
+            in_line = true;
+            i += 2;
+        } else if ch == '/' && next == Some('*') {
+            in_block = true;
+            i += 2;
+        } else {
+            out.push(ch);
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Executes the `yav check` command.
-pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+pub async fn run(zero_js: bool) -> Result<(), Box<dyn std::error::Error>> {
     println!("\n  \x1b[1;36myav check\x1b[0m \x1b[90m— Project Verification\x1b[0m\n");
 
     let root = Path::new(".");
-    let val = validate_project_structure(root);
+    let mut val = validate_project_structure(root);
+    if zero_js {
+        let zjs = validate_zero_js_routes(root);
+        val.errors.extend(zjs.errors);
+        val.warnings.extend(zjs.warnings);
+    }
 
     for warn in &val.warnings {
         println!("\x1b[33m! Warning: {warn}\x1b[0m");
@@ -146,6 +256,38 @@ mod tests {
 
         let res = validate_project_structure(&temp_dir);
         assert!(res.is_ok());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_validate_zero_js_routes_detects_script_and_directives() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "yav_test_zero_js_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(temp_dir.join("src/routes")).unwrap();
+
+        std::fs::write(
+            temp_dir.join("src/routes/clean.rs"),
+            "pub fn view() -> &'static str { \"<div>Pure SSR</div>\" }",
+        )
+        .unwrap();
+        assert!(validate_zero_js_routes(&temp_dir).is_ok());
+
+        std::fs::write(
+            temp_dir.join("src/routes/dirty.rs"),
+            "pub fn view() -> &'static str { \"<script>alert(1)</script>\" }",
+        )
+        .unwrap();
+        let res = validate_zero_js_routes(&temp_dir);
+        assert!(!res.is_ok());
+        assert!(res.errors.iter().any(|e| e.contains("--zero-js violation")));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

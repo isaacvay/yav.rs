@@ -350,30 +350,46 @@ fn scaffold_caddy(force: bool) -> Result<(), Box<dyn std::error::Error>> {
 
 /// Generate an optimized Docker multi-stage Dockerfile for Yav applications.
 pub fn generate_dockerfile(app_name: &str) -> String {
+    let manifest = yav_build::PackageYav::discover().ok();
+    let tw_version = manifest
+        .as_ref()
+        .map(|m| m.tailwind.version.as_str())
+        .unwrap_or("3.4.17");
     format!(
         r#"# ─── Stage 1: Build ───────────────────────────────────────────────────
-FROM rust:1.88-slim-bookworm AS builder
+FROM rust:1.94-slim-bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
+    pkg-config libssl-dev curl ca-certificates && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
 
 # Cache dependencies — copy manifests first
-COPY Cargo.toml Cargo.lock ./
-RUN mkdir src && echo 'fn main() {{}}' > src/main.rs
+COPY Cargo.toml Cargo.lock* package.yavml* ./
+RUN mkdir -p src && echo 'fn main() {{}}' > src/main.rs
 RUN cargo build --release 2>/dev/null || true
 RUN rm -rf src
 
-# Copy real source and build
+# Copy real source, build binary, and compile Tailwind CSS if present
 COPY . .
-RUN touch src/main.rs && cargo build --release --locked
+RUN mkdir -p /build/public && \
+    touch src/main.rs && cargo build --release --locked && \
+    TW_IN=""; \
+    if [ -f "src/styles/app.css" ]; then TW_IN="src/styles/app.css"; \
+    elif [ -f "public/input.css" ]; then TW_IN="public/input.css"; fi; \
+    if [ -n "$TW_IN" ]; then \
+      ARCH=$(uname -m); \
+      if [ "$ARCH" = "aarch64" ]; then TW_ARCH="linux-arm64"; else TW_ARCH="linux-x64"; fi; \
+      curl -sSL "https://github.com/tailwindlabs/tailwindcss/releases/download/v{tw_version}/tailwindcss-${{TW_ARCH}}" -o /tmp/tailwindcss && \
+      chmod +x /tmp/tailwindcss && \
+      /tmp/tailwindcss -i "$TW_IN" -o public/styles.css --content "./src/**/*.{{rs,yavml,yav,rsx,html}},./public/**/*.html" --minify; \
+    fi
 
 # ─── Stage 2: Runtime ────────────────────────────────────────────────
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates && rm -rf /var/lib/apt/lists/*
+    ca-certificates curl && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd --gid 1001 yav && \
     useradd --uid 1001 --gid yav --shell /bin/false yav
@@ -383,18 +399,19 @@ WORKDIR /app
 COPY --from=builder /build/target/release/{app_name} /app/{app_name}
 COPY --from=builder /build/public /app/public
 
-RUN chown -R yav:yav /app
+RUN mkdir -p /app/data && chown -R yav:yav /app
 
 USER yav
 
 ENV YAV_ENV=production
+ENV HOST=0.0.0.0
 ENV PORT=3000
 ENV RUST_LOG=info
 
 EXPOSE 3000
 
 HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
-    CMD ["sh", "-c", "exec 3<>/dev/tcp/127.0.0.1/3000 && echo -e 'GET /healthz HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q '200'"]
+    CMD curl -fsS http://127.0.0.1:3000/healthz || exit 1
 
 ENTRYPOINT ["/app/{app_name}"]
 "#
@@ -429,23 +446,22 @@ fn scaffold_docker(force: bool) -> Result<(), Box<dyn std::error::Error>> {
 /// Generate a docker-compose.yml for local development with optional services.
 pub fn generate_compose_yml(app_name: &str) -> String {
     format!(
-        r#"version: "3.9"
-
-services:
+        r#"services:
   {app_name}:
     build: .
     ports:
       - "3000:3000"
     environment:
       - YAV_ENV=production
+      - HOST=0.0.0.0
       - PORT=3000
-      - SESSION_SECRET=${{SESSION_SECRET:-changeme-in-production}}
+      - SESSION_SECRET=${{SESSION_SECRET:?ERROR: Set SESSION_SECRET environment variable before starting}}
       - DATABASE_URL=sqlite:///app/data/app.db
     volumes:
       - app-data:/app/data
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "sh", "-c", "exec 3<>/dev/tcp/127.0.0.1/3000 && echo -e 'GET /healthz HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q '200'"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/healthz"]
       interval: 15s
       timeout: 3s
       retries: 3
@@ -550,14 +566,18 @@ fn scaffold_tauri(force: bool) -> Result<(), Box<dyn std::error::Error>> {
     fs::write(
         tauri_dir.join("Cargo.toml"),
         format!(
-            "[package]\nname = \"{app_name}-desktop\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ntauri = \"2\"\n"
+            "[package]\nname = \"{app_name}-desktop\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[build-dependencies]\ntauri-build = {{ version = \"2\", features = [] }}\n\n[dependencies]\ntauri = \"2\"\n"
         ),
     )?;
     fs::write(
-        tauri_dir.join("src").join("main.rs"),
-        "fn main() {\n    tauri::Builder::default()\n        .run(tauri::generate_context!())\n        .expect(\"error while running tauri application\");\n}\n",
+        tauri_dir.join("build.rs"),
+        "fn main() {\n    tauri_build::build();\n}\n",
     )?;
-    println!("\x1b[32m✔ Scaffolded Tauri v2 desktop wrapper in src-tauri/\x1b[0m");
+    fs::write(
+        tauri_dir.join("src").join("main.rs"),
+        "#![cfg_attr(not(debug_assertions), windows_subsystem = \"windows\")]\n\nfn main() {\n    tauri::Builder::default()\n        .run(tauri::generate_context!())\n        .expect(\"error while running tauri application\");\n}\n",
+    )?;
+    println!("\x1b[32m✔ Scaffolded Tauri v2 desktop wrapper in src-tauri/ (with build.rs & tauri-build)\x1b[0m");
     Ok(())
 }
 
@@ -590,7 +610,13 @@ window.YavNative = {
 };
 "#,
     )?;
-    println!("\x1b[32m✔ Scaffolded Mobile WebView bridge in mobile/\x1b[0m");
+    fs::write(
+        mobile_dir.join("README.md"),
+        format!(
+            "# {app_name} Mobile WebView Wrapper\n\n1. Export the static web bundle: `yav export --output dist --no-sitemap`\n2. Point Capacitor (`npx cap init` with `webDir: \"../dist\"`) or native WKWebView/WebView at `../dist` and load `yav-native-bridge.js`.\n"
+        ),
+    )?;
+    println!("\x1b[32m✔ Scaffolded Mobile WebView bridge + README in mobile/\x1b[0m");
     Ok(())
 }
 
@@ -605,27 +631,59 @@ fn scaffold_tui(force: bool) -> Result<(), Box<dyn std::error::Error>> {
     }
     fs::write(
         &tui_path,
-        r#"//! Terminal UI (Ratatui-compatible) entrypoint reusing yav-core nodes.
+        r#"//! Terminal UI runner reusing yav-core VDOM nodes via `render_to_tui_lines`.
+use std::io::{self, BufRead, Write};
 use yav::prelude::*;
 
-fn main() {
-    let view = rsx! {
+fn render_dashboard(selected: usize) -> Node {
+    let items = ["Dashboard Overview", "Routes & SEO Status", "Exit TUI"];
+    let rows: Vec<Node> = items
+        .iter()
+        .enumerate()
+        .map(|(i, label)| {
+            let marker = if i == selected { "▶ " } else { "  " };
+            Node::Element(Element::new("li").child(Node::text(format!("{marker}[{}] {label}", i + 1))))
+        })
+        .collect();
+
+    rsx! {
         <section>
             <h1>"Yav Terminal Mode"</h1>
-            <ul>
-                <li>"Server Health: OK"</li>
-                <li>"Adapter: yav_core::render_to_tui_lines"</li>
-            </ul>
+            <ul>{rows}</ul>
+            <p>"Enter 1-3 + Enter, or 'q' to quit."</p>
         </section>
-    };
-    for line in render_to_tui_lines(&view) {
-        let prefix = "  ".repeat(line.indent);
-        println!("{prefix}[{:?}] {}", line.emphasis, line.text);
     }
+}
+
+fn main() -> io::Result<()> {
+    let mut selected = 0usize;
+    let stdin = io::stdin();
+    let mut input = String::new();
+    loop {
+        print!("\x1b[2J\x1b[H");
+        let view = render_dashboard(selected);
+        for line in render_to_tui_lines(&view) {
+            let prefix = "  ".repeat(line.indent);
+            println!("{prefix}{}", line.text);
+        }
+        print!("\n> ");
+        io::stdout().flush()?;
+        input.clear();
+        if stdin.lock().read_line(&mut input)? == 0 {
+            break;
+        }
+        match input.trim() {
+            "q" | "quit" | "exit" | "3" => break,
+            "1" => selected = 0,
+            "2" => selected = 1,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 "#,
     )?;
-    println!("\x1b[32m✔ Scaffolded TUI runner at src/bin/tui.rs\x1b[0m");
+    println!("\x1b[32m✔ Scaffolded interactive TUI runner at src/bin/tui.rs (`cargo run --bin tui`)\x1b[0m");
     Ok(())
 }
 
@@ -648,15 +706,19 @@ mod tests {
         assert!(caddy.contains("encode zstd gzip"));
 
         let dockerfile = generate_dockerfile("my-saas");
-        assert!(dockerfile.contains("FROM rust:1.88-slim-bookworm AS builder"));
+        assert!(dockerfile.contains("FROM rust:1.94-slim-bookworm AS builder"));
         assert!(dockerfile.contains("FROM debian:bookworm-slim AS runtime"));
         assert!(dockerfile.contains("/app/my-saas"));
         assert!(dockerfile.contains("HEALTHCHECK"));
+        assert!(dockerfile.contains("curl -fsS http://127.0.0.1:3000/healthz"));
+        assert!(!dockerfile.contains("/dev/tcp"));
+        assert!(dockerfile.contains("mkdir -p /app/data"));
         assert!(dockerfile.contains("USER yav"));
 
         let compose = generate_compose_yml("my-saas");
         assert!(compose.contains("my-saas:"));
         assert!(compose.contains("3000:3000"));
         assert!(compose.contains("SESSION_SECRET"));
+        assert!(!compose.contains("changeme-in-production"));
     }
 }

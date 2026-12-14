@@ -35,7 +35,8 @@ pub mod markdown_advanced;
 pub use markdown_advanced::{highlight_code, render_markdown};
 
 pub use assets::{
-    fingerprint_filename, hash_bytes, to_forward_slash, AssetError, AssetManifest, AssetPipeline,
+    fingerprint_filename, hash_bytes, precompress_asset, to_forward_slash, AssetError,
+    AssetManifest, AssetPipeline,
 };
 pub use config::{
     BuildConfig, ConfigError, ProjectConfig, ServerConfig, TailwindConfig, YavConfig,

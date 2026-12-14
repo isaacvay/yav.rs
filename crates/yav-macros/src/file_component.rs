@@ -76,9 +76,14 @@ pub fn resolve_path(lit: &LitStr) -> Result<PathBuf> {
     ))
 }
 
-/// Splits a file content into frontmatter (between `---` and `---`) and template body.
-pub fn split_frontmatter(content: &str) -> (Option<&str>, &str) {
+/// Splits file content into `(Some((frontmatter, fm_start_line)), template, tpl_start_line)`
+/// with accurate 1-based line numbers for compiler diagnostics.
+pub fn split_frontmatter_with_lines(content: &str) -> (Option<(&str, usize)>, &str, usize) {
     let trimmed = content.trim_start();
+    let leading_newlines = content[..content.len() - trimmed.len()]
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count();
     if let Some(after_first) = trimmed.strip_prefix("---") {
         let first_newline = after_first.find('\n').unwrap_or(0);
         let body_start = if first_newline > 0 {
@@ -86,15 +91,20 @@ pub fn split_frontmatter(content: &str) -> (Option<&str>, &str) {
         } else {
             0
         };
+        let fm_start_line = 1 + leading_newlines + if first_newline > 0 { 1 } else { 0 };
         let remaining = &after_first[body_start..];
 
         let mut curr_idx = 0;
-        for line in remaining.lines() {
+        for (fm_lines_consumed, line) in remaining.lines().enumerate() {
             if line.trim() == "---" {
                 let fm = remaining[..curr_idx].trim();
                 let rest = &remaining[curr_idx + line.len()..];
                 let template = rest.trim_start_matches(['\r', '\n']).trim();
-                return (Some(fm), template);
+                let rest_trimmed =
+                    &rest[..rest.len() - rest.trim_start_matches(['\r', '\n']).len()];
+                let skipped_nl = rest_trimmed.bytes().filter(|&b| b == b'\n').count();
+                let tpl_start_line = fm_start_line + fm_lines_consumed + 1 + skipped_nl;
+                return (Some((fm, fm_start_line)), template, tpl_start_line);
             }
             curr_idx += line.len();
             if remaining[curr_idx..].starts_with("\r\n") {
@@ -104,7 +114,13 @@ pub fn split_frontmatter(content: &str) -> (Option<&str>, &str) {
             }
         }
     }
-    (None, content.trim())
+    (None, content.trim(), 1 + leading_newlines)
+}
+
+/// Splits a file content into frontmatter (between `---` and `---`) and template body.
+pub fn split_frontmatter(content: &str) -> (Option<&str>, &str) {
+    let (fm, tpl, _) = split_frontmatter_with_lines(content);
+    (fm.map(|(s, _)| s), tpl)
 }
 
 /// Implementation of `include_rsx!` and `include_yav!`.
@@ -170,43 +186,77 @@ pub fn yav_component_impl(input: YavComponentInput) -> Result<TokenStream> {
         }
     };
 
-    let (frontmatter, template) = split_frontmatter(&content);
+    let (frontmatter_with_line, raw_template, template_line) =
+        split_frontmatter_with_lines(&content);
+    let (template, scoped_style) = extract_scoped_style(raw_template, &abs_str);
+    let has_slot = template.contains("<slot />")
+        || template.contains("<slot/>")
+        || template.contains("<slot></slot>");
+    let template = template
+        .replace("<slot />", "{props.children.clone()}")
+        .replace("<slot/>", "{props.children.clone()}")
+        .replace("<slot></slot>", "{props.children.clone()}");
 
     // Frontmatter parsing & transpilation
-    let (preamble, props_type) = if let Some(fm) = frontmatter {
-        let transpiled_fm = transpile_frontmatter(fm);
+    let (preamble, props_type) = if let Some((fm, fm_line)) = frontmatter_with_line {
+        let mut transpiled_fm = transpile_frontmatter(fm);
+        let has_props = transpiled_fm.contains("struct Props");
+        if has_props && has_slot && !transpiled_fm.contains("pub children:") {
+            transpiled_fm = transpiled_fm.replace(
+                "pub struct Props {\n",
+                "pub struct Props {\n    pub children: Vec<::yav::prelude::Node>,\n",
+            );
+            transpiled_fm = transpiled_fm.replace(
+                "        Self {\n",
+                "        Self {\n            children: Vec::new(),\n",
+            );
+        }
         let fm_tokens: TokenStream =
             transpiled_fm.parse().map_err(|e: proc_macro2::LexError| {
                 syn::Error::new(
                     input.path.span(),
                     format!(
-                        "Syntax error in frontmatter of '{}': {}\nTranspiled code:\n{}",
+                        "Syntax error in frontmatter of '{}' (starting at line {}): {}\nTranspiled code:\n{}",
                         path.display(),
+                        fm_line,
                         e,
                         transpiled_fm
                     ),
                 )
             })?;
 
-        let has_props = transpiled_fm.contains("struct Props");
         if has_props {
             (fm_tokens, quote! { Props })
         } else {
+            let extra_children = if has_slot {
+                quote! { pub children: Vec<::yav::prelude::Node>, }
+            } else {
+                quote! {}
+            };
             (
                 quote! {
                     #fm_tokens
 
                     #[derive(Clone, Debug, Default, PartialEq)]
-                    pub struct Props;
+                    pub struct Props {
+                        #extra_children
+                    }
                 },
                 quote! { Props },
             )
         }
     } else {
+        let extra_children = if has_slot {
+            quote! { pub children: Vec<::yav::prelude::Node>, }
+        } else {
+            quote! {}
+        };
         (
             quote! {
                 #[derive(Clone, Debug, Default, PartialEq)]
-                pub struct Props;
+                pub struct Props {
+                    #extra_children
+                }
             },
             quote! { Props },
         )
@@ -217,16 +267,45 @@ pub fn yav_component_impl(input: YavComponentInput) -> Result<TokenStream> {
         syn::Error::new(
             input.path.span(),
             format!(
-                "Syntax error in template markup of '{}': {}",
+                "Syntax error in template markup of '{}' (starting at line {}): {}",
                 path.display(),
+                template_line,
                 e
             ),
         )
     })?;
 
-    let rsx_node = crate::parser::parse_rsx(template_tokens)?;
+    let rsx_node = crate::parser::parse_rsx(template_tokens).map_err(|err| {
+        syn::Error::new(
+            input.path.span(),
+            format!(
+                "RSX template error in '{}' (template starts at line {}): {}",
+                path.display(),
+                template_line,
+                err
+            ),
+        )
+    })?;
     let rendered = crate::codegen::generate(rsx_node);
     let core = crate::codegen::yav_core_root();
+    let render_body = if let Some((scope_cls, scoped_css)) = scoped_style {
+        quote! {
+            #core::Node::Fragment(vec![
+                #core::Node::Element(
+                    #core::Element::new("style")
+                        .attr("data-yav-scoped", #scope_cls)
+                        .child(#core::Node::Raw(#scoped_css.to_string())),
+                ),
+                #core::Node::Element(
+                    #core::Element::new("div")
+                        .attr("class", #scope_cls)
+                        .child(#rendered),
+                ),
+            ])
+        }
+    } else {
+        rendered
+    };
 
     let props_ident = quote::format_ident!("{}Props", struct_ident);
 
@@ -254,7 +333,7 @@ pub fn yav_component_impl(input: YavComponentInput) -> Result<TokenStream> {
                 const _: &[u8] = include_bytes!(#abs_str);
                 #[allow(unused_variables)]
                 let props = &self.props;
-                #rendered
+                #render_body
             }
         }
 
@@ -426,7 +505,73 @@ fn convert_import_statement(line: &str) -> Option<String> {
         other => other,
     };
 
-    Some(format!("use {rust_source}::{symbols};"))
+    if source == "yav/ui" {
+        Some(format!(
+            "use {rust_source}::{symbols};\n#[allow(unused_imports)]\nuse ::yav::ui::prelude::*;"
+        ))
+    } else {
+        Some(format!("use {rust_source}::{symbols};"))
+    }
+}
+
+/// Extracts an optional `<style scoped>...</style>` block from a `.yav` template
+/// and namespaces top-level CSS selectors under a deterministic `.yav-s-<hash>` class.
+fn extract_scoped_style(template: &str, seed: &str) -> (String, Option<(String, String)>) {
+    let Some(start) = template.find("<style scoped>") else {
+        return (template.to_string(), None);
+    };
+    let after_open = &template[start + "<style scoped>".len()..];
+    let Some(rel_end) = after_open.find("</style>") else {
+        return (template.to_string(), None);
+    };
+
+    let raw_css = after_open[..rel_end].trim();
+    let before = template[..start].trim_end();
+    let after = after_open[rel_end + "</style>".len()..].trim_start();
+    let cleaned_template = if before.is_empty() {
+        after.to_string()
+    } else if after.is_empty() {
+        before.to_string()
+    } else {
+        format!("{before}\n{after}")
+    };
+
+    if raw_css.is_empty() {
+        return (cleaned_template, None);
+    }
+
+    // FNV-1a 32-bit hash for deterministic scoped class names across builds
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in seed.as_bytes() {
+        hash ^= u32::from(*b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let scope_cls = format!("yav-s-{hash:08x}");
+    let mut scoped_css = String::new();
+    for rule in raw_css.split('}') {
+        let trimmed = rule.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((selector, body)) = trimmed.split_once('{') {
+            let sel = selector.trim();
+            if sel.starts_with('@') {
+                scoped_css.push_str(trimmed);
+                scoped_css.push_str("}\n");
+            } else {
+                let prefixed: Vec<String> = sel
+                    .split(',')
+                    .map(|s| format!(".{scope_cls} {}", s.trim()))
+                    .collect();
+                scoped_css.push_str(&prefixed.join(", "));
+                scoped_css.push_str(" { ");
+                scoped_css.push_str(body.trim());
+                scoped_css.push_str(" }\n");
+            }
+        }
+    }
+
+    (cleaned_template, Some((scope_cls, scoped_css)))
 }
 
 #[cfg(test)]
@@ -482,5 +627,17 @@ import {
 "#;
         let transpiled = transpile_frontmatter(fm);
         assert!(transpiled.contains("use ::yav::ui::{ Button, Card, };"));
+        assert!(transpiled.contains("use ::yav::ui::prelude::*;"));
+    }
+
+    #[test]
+    fn test_extract_scoped_style_namespaces_selectors() {
+        let tpl = r#"<div class="box">"Hi"</div><style scoped>.box { color: red; } h1, h2 { margin: 0; }</style>"#;
+        let (clean, scoped) = extract_scoped_style(tpl, "test/Comp.yav");
+        assert_eq!(clean, r#"<div class="box">"Hi"</div>"#);
+        let (cls, css) = scoped.expect("scoped CSS extracted");
+        assert!(cls.starts_with("yav-s-"));
+        assert!(css.contains(&format!(".{cls} .box {{ color: red; }}")));
+        assert!(css.contains(&format!(".{cls} h1, .{cls} h2 {{ margin: 0; }}")));
     }
 }

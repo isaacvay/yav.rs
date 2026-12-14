@@ -105,34 +105,39 @@ Register manually in `YavApp` or create `src/routes/robots.rs` for automatic com
 
 ---
 
-## 4. Dynamic OpenGraph Social Image Generator (`/_yav/og`)
+## 4. Native Site-Wide SEO, Fluent `HtmlPage`, `SitemapIndex` & PNG Social Cards (`/_yav/og`)
 
-Yav provides full parity with `@vercel/og` / Next.js `ImageResponse` in pure Rust with zero external image binaries:
+### Global Site SEO Policy (`YavApp::seo` + `SiteSeo` + `JsonLd`)
+
+Configure global SEO once on `YavApp::seo(...)` to automatically provide canonical URLs, title templates (`%s | Brand`), OpenGraph, Twitter Cards, robots policies, webmaster verification tags, and landing Schema.org JSON-LD across every SSR and SSG route:
 
 ```rust
 use yav::prelude::*;
 
-// In your page or component:
-let og_url = og_image_url(
-    "Supercharge your SSR with Yav.rs",
-    Some("Zero-runtime overhead, pure Rust Virtual DOM & Tailwind CSS"),
-    Some("Release v0.2.0"),
-);
+let seo = SiteSeo::new("https://acme.rs")
+    .site_name("Acme Cloud")
+    .title_template("%s | Acme Cloud")
+    .default_description("Zero-VDOM Rust SSR & SSG web platform.")
+    .default_og_image("/public/og-card.png")
+    .twitter_site("@acme_rs")
+    .with_home_json_ld(&JsonLd::organization("Acme Cloud", "https://acme.rs", Some("https://acme.rs/public/favicon.svg")));
 
-let meta = PageMeta::new()
-    .title("Supercharge your SSR with Yav.rs")
-    .open_graph(
-        "Supercharge your SSR with Yav.rs",
-        "Zero-runtime overhead, pure Rust Virtual DOM & Tailwind CSS",
-        &og_url,
-    );
+let app = YavApp::new()
+    .seo(seo)
+    .get("/private", || async {
+        HtmlPage::new(rsx! { <h1>"Admin"</h1> })
+            .title("Admin")
+            .noindex()
+    });
 ```
 
-The built-in endpoint `GET /_yav/og?title=...&subtitle=...&badge=...&theme=dark` automatically:
-- Generates a pixel-perfect 1200x630 SVG social card with gradient mesh backgrounds.
-- Automatically wraps headlines into balanced multi-line typography.
-- Emits `image/svg+xml; charset=utf-8` with immutable `Cache-Control` and SHA-256 `ETag` headers for instant CDN edge caching.
-- Supports 5 preset themes: `dark`, `indigo`, `emerald`, `sunset`, and `minimal`.
+### Fluent SEO Builders & Crawler-Ready PNG Social Cards (`/_yav/og`)
+
+`HtmlPage` exposes fluent SEO helpers alongside `PageMeta` (`RobotsMeta`, `ArticleMeta`, `JsonLd::breadcrumbs`, `JsonLd::article`, `JsonLd::faq`, `hreflang`):
+- `HtmlPage::new(node).title("Pricing").description("...").canonical("...").open_graph(...).twitter_card("summary_large_image", Some("@acme")).json_ld_schema(&JsonLd::webpage(...)).noindex()`
+- `/_yav/og?title=...&format=png` (`og_image_png_url`) renders a pure-Rust 1200x630 PNG social card compatible with WhatsApp, X/Twitter, Discord, LinkedIn, and Facebook crawlers in addition to crisp SVG cards (`format=svg`).
+- `Sitemap` supports `<xhtml:link rel="alternate" hreflang="..." />` (`.alternate(...)`), `<image:image>` (`.image(...)`), and `SitemapIndex` for 50,000+ URLs.
+- `RobotsTxt` supports `.crawl_delay(secs)` and `.host(...)`.
 
 ---
 

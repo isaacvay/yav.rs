@@ -36,6 +36,7 @@ reqwest.workspace = true
 serde.workspace = true
 toml.workspace = true
 serde_json.workspace = true
+syn.workspace = true
 cargo_metadata = { workspace = true, optional = true }
 tracing-tree = { workspace = true, optional = true }
 self-replace.workspace = true
@@ -46,5 +47,7 @@ assert_cmd.workspace = true
 insta.workspace = true
 
 [features]
-default = []
+default = ["sqlite"]
+sqlite = ["yav-server/sqlite"]
+postgres = ["yav-server/postgres"]
 dx-inspect = ["dep:cargo_metadata", "dep:tracing-tree"]

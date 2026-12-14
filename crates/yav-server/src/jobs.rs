@@ -194,6 +194,149 @@ impl JobQueue {
     }
 }
 
+/// Persisted background job record stored in SQLite or PostgreSQL via [`DatabaseAdapter`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistentJobRecord {
+    pub id: i64,
+    pub name: String,
+    pub payload: String,
+    pub status: String,
+    pub attempts: i64,
+    pub max_attempts: i64,
+    pub last_error: Option<String>,
+}
+
+/// Durable SQL-backed background job queue with retry & dead-letter (`dead_letter`) transitions.
+#[derive(Clone)]
+pub struct PersistentJobQueue {
+    db: Arc<dyn crate::adapters::DatabaseAdapter>,
+}
+
+impl PersistentJobQueue {
+    /// Wrap a database adapter (e.g. `SqliteDatabaseAdapter` or `PostgresDatabaseAdapter`).
+    pub fn new(db: Arc<dyn crate::adapters::DatabaseAdapter>) -> Self {
+        Self { db }
+    }
+
+    /// Create the `_yav_jobs` table if it does not already exist.
+    pub fn init_schema(&self) -> Result<(), String> {
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS _yav_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                payload TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL DEFAULT 3,
+                last_error TEXT
+            )",
+            &[],
+        )?;
+        Ok(())
+    }
+
+    /// Enqueue a durable job in `'pending'` status and return its row ID.
+    pub fn enqueue(
+        &self,
+        name: impl Into<String>,
+        payload: impl Into<String>,
+        max_attempts: i64,
+    ) -> Result<i64, String> {
+        self.db.execute(
+            "INSERT INTO _yav_jobs (name, payload, status, attempts, max_attempts) VALUES (?1, ?2, 'pending', 0, ?3)",
+            &[
+                name.into(),
+                payload.into(),
+                max_attempts.max(1).to_string(),
+            ],
+        )?;
+        let rows = self
+            .db
+            .query_rows("SELECT id FROM _yav_jobs ORDER BY id DESC LIMIT 1", &[])?;
+        rows.first()
+            .and_then(|r| r.get("id"))
+            .and_then(|s| s.parse::<i64>().ok())
+            .ok_or_else(|| "Failed to retrieve inserted job id".to_string())
+    }
+
+    /// Claim the oldest `'pending'` job, incrementing `attempts` and marking it `'running'`.
+    pub fn claim_next(&self) -> Result<Option<PersistentJobRecord>, String> {
+        let rows = self.db.query_rows(
+            "SELECT id, name, payload, status, attempts, max_attempts, last_error
+             FROM _yav_jobs WHERE status = 'pending' ORDER BY id ASC LIMIT 1",
+            &[],
+        )?;
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        let id = row
+            .get("id")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let attempts = row
+            .get("attempts")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0)
+            + 1;
+        self.db.execute(
+            "UPDATE _yav_jobs SET status = 'running', attempts = ?1 WHERE id = ?2",
+            &[attempts.to_string(), id.to_string()],
+        )?;
+        Ok(Some(PersistentJobRecord {
+            id,
+            name: row.get("name").cloned().unwrap_or_default(),
+            payload: row.get("payload").cloned().unwrap_or_else(|| "{}".into()),
+            status: "running".to_string(),
+            attempts,
+            max_attempts: row
+                .get("max_attempts")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(3),
+            last_error: row.get("last_error").filter(|s| !s.is_empty()).cloned(),
+        }))
+    }
+
+    /// Mark a job as `'completed'`.
+    pub fn mark_completed(&self, id: i64) -> Result<(), String> {
+        self.db.execute(
+            "UPDATE _yav_jobs SET status = 'completed', last_error = NULL WHERE id = ?1",
+            &[id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Record a job failure; returns `'pending'` while retries remain or `'dead_letter'` once exhausted.
+    pub fn mark_failed(&self, id: i64, error: impl Into<String>) -> Result<String, String> {
+        let rows = self.db.query_rows(
+            "SELECT attempts, max_attempts FROM _yav_jobs WHERE id = ?1",
+            &[id.to_string()],
+        )?;
+        let (attempts, max_attempts) = rows
+            .first()
+            .map(|r| {
+                (
+                    r.get("attempts")
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(1),
+                    r.get("max_attempts")
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(3),
+                )
+            })
+            .unwrap_or((1, 3));
+        let next_status = if attempts < max_attempts {
+            "pending"
+        } else {
+            "dead_letter"
+        };
+        self.db.execute(
+            "UPDATE _yav_jobs SET status = ?1, last_error = ?2 WHERE id = ?3",
+            &[next_status.to_string(), error.into(), id.to_string()],
+        )?;
+        Ok(next_status.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,5 +362,30 @@ mod tests {
         );
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert_eq!(queue.status(retry_id), Some(JobStatus::Completed));
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn test_persistent_job_queue_sqlite_retries_and_dead_letter() {
+        let db = Arc::new(
+            crate::roadmap::persistence::SqliteDatabaseAdapter::connect("sqlite::memory:")
+                .expect("sqlite memory"),
+        );
+        let store = PersistentJobQueue::new(db);
+        store.init_schema().expect("schema init");
+
+        let id = store.enqueue("email_digest", r#"{"user":1}"#, 2).unwrap();
+        let claimed1 = store.claim_next().unwrap().expect("first claim");
+        assert_eq!(claimed1.id, id);
+        assert_eq!(claimed1.attempts, 1);
+
+        let st1 = store.mark_failed(id, "smtp timeout").unwrap();
+        assert_eq!(st1, "pending");
+
+        let claimed2 = store.claim_next().unwrap().expect("second claim");
+        assert_eq!(claimed2.attempts, 2);
+        let st2 = store.mark_failed(id, "smtp down").unwrap();
+        assert_eq!(st2, "dead_letter");
+        assert!(store.claim_next().unwrap().is_none());
     }
 }

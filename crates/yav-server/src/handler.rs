@@ -13,23 +13,45 @@ use yav_core::{render_to_string, Element, Node, PageMeta};
 
 static ASSET_MANIFEST: OnceLock<Option<yav_build::assets::AssetManifest>> = OnceLock::new();
 
-/// Resolves an asset path through `dist/asset-manifest.json` (or `public/asset-manifest.json`)
-/// when running outside of `YAV_DEV` mode.
+/// Resolves an asset path through `{YAV_EXPORT_DIR}/asset-manifest.json`, `dist/asset-manifest.json`,
+/// or `public/asset-manifest.json` when running outside of `YAV_DEV` mode.
 pub fn resolve_asset_path(href: &str) -> String {
     if std::env::var("YAV_DEV").is_ok() {
         return href.to_string();
     }
-    let manifest_opt = ASSET_MANIFEST.get_or_init(|| {
-        yav_build::assets::AssetManifest::load("dist/asset-manifest.json")
-            .or_else(|_| yav_build::assets::AssetManifest::load("public/asset-manifest.json"))
-            .ok()
-    });
-    if let Some(ref manifest) = manifest_opt {
+    let export_dir = std::env::var("YAV_EXPORT_DIR").ok();
+    let manifest_opt = if let Some(ref dir) = export_dir {
+        yav_build::assets::AssetManifest::load(
+            std::path::Path::new(dir).join("asset-manifest.json"),
+        )
+        .ok()
+    } else {
+        None
+    };
+    let manifest_ref: Option<&yav_build::assets::AssetManifest> = match manifest_opt {
+        Some(ref m) => Some(m),
+        None => ASSET_MANIFEST
+            .get_or_init(|| {
+                yav_build::assets::AssetManifest::load("dist/asset-manifest.json")
+                    .or_else(|_| {
+                        yav_build::assets::AssetManifest::load("public/asset-manifest.json")
+                    })
+                    .ok()
+            })
+            .as_ref(),
+    };
+    if let Some(manifest) = manifest_ref {
         let resolved = manifest.resolve_url(href);
         // Verify target file exists if path is local, avoiding broken 404 links from stale manifests
         let clean = resolved.trim_start_matches('/');
         let stripped_public = clean.strip_prefix("public/").unwrap_or(clean);
-        if std::path::Path::new(clean).exists()
+        let in_export_dir = export_dir.as_ref().is_some_and(|dir| {
+            let base = std::path::Path::new(dir);
+            base.join(stripped_public).exists()
+                || base.join("public").join(stripped_public).exists()
+        });
+        if in_export_dir
+            || std::path::Path::new(clean).exists()
             || std::path::Path::new("public")
                 .join(stripped_public)
                 .exists()
@@ -399,7 +421,9 @@ impl HtmlPage {
     /// Construct an `HtmlPage` from [`PageMeta`] and a body node.
     pub fn from_meta(meta: &PageMeta, body: impl Into<Node>) -> Self {
         let mut page = Self::new(body);
-        if let Some(ref title) = meta.title {
+        if let Some(eff_title) = meta.effective_title() {
+            page.title = eff_title;
+        } else if let Some(ref title) = meta.title {
             page.title = title.clone();
         }
         if let Some(code) = meta.status {
@@ -409,10 +433,17 @@ impl HtmlPage {
         }
 
         let mut head = meta.render_head_tags();
-        for css in &meta.css {
-            let resolved = resolve_asset_path(css);
-            if let Some(escaped) = yav_core::escape_url(&resolved) {
+        let default_css = resolve_asset_path("/public/styles.css");
+        if meta.css.is_empty() {
+            if let Some(escaped) = yav_core::escape_url(&default_css) {
                 head.push_str(&format!(r#"<link rel="stylesheet" href="{escaped}" />"#));
+            }
+        } else {
+            for css in &meta.css {
+                let resolved = resolve_asset_path(css);
+                if let Some(escaped) = yav_core::escape_url(&resolved) {
+                    head.push_str(&format!(r#"<link rel="stylesheet" href="{escaped}" />"#));
+                }
             }
         }
         page.head_extra = head;
@@ -427,6 +458,109 @@ impl HtmlPage {
         page.body_end = end;
 
         page
+    }
+
+    /// Set `<meta name="description" ...>` on this page.
+    pub fn description(mut self, description: impl AsRef<str>) -> Self {
+        self.head_extra.push_str(&format!(
+            r#"<meta name="description" content="{}" />"#,
+            yav_core::escape_attribute(description.as_ref())
+        ));
+        self
+    }
+
+    /// Set `<link rel="canonical" ...>` on this page.
+    pub fn canonical(mut self, url: impl AsRef<str>) -> Self {
+        if let Some(safe) = yav_core::escape_url(url.as_ref()) {
+            self.head_extra
+                .push_str(&format!(r#"<link rel="canonical" href="{safe}" />"#));
+        }
+        self
+    }
+
+    /// Set `<meta name="robots" ...>` directives using [`yav_core::RobotsMeta`].
+    pub fn robots(mut self, robots: &yav_core::RobotsMeta) -> Self {
+        self.head_extra.push_str(&format!(
+            r#"<meta name="robots" content="{}" />"#,
+            yav_core::escape_attribute(&robots.to_directive_string())
+        ));
+        self
+    }
+
+    /// Mark this page as `noindex, nofollow` for search engines.
+    pub fn noindex(self) -> Self {
+        self.robots(&yav_core::RobotsMeta::noindex())
+    }
+
+    /// Add OpenGraph tags (`og:title`, `og:description`, `og:image`, `og:type="website"`).
+    pub fn open_graph(
+        mut self,
+        title: impl AsRef<str>,
+        description: impl AsRef<str>,
+        image: impl AsRef<str>,
+    ) -> Self {
+        let resolved_img = resolve_asset_path(image.as_ref());
+        self.head_extra.push_str(&format!(
+            r#"<meta property="og:title" content="{}" /><meta property="og:description" content="{}" /><meta property="og:type" content="website" />"#,
+            yav_core::escape_attribute(title.as_ref()),
+            yav_core::escape_attribute(description.as_ref()),
+        ));
+        if let Some(safe_img) = yav_core::escape_url(&resolved_img) {
+            self.head_extra.push_str(&format!(
+                r#"<meta property="og:image" content="{safe_img}" />"#
+            ));
+        }
+        self
+    }
+
+    /// Add Twitter Card meta tags (`summary_large_image` + optional `@site` handle).
+    pub fn twitter_card(mut self, card_type: impl AsRef<str>, site: Option<&str>) -> Self {
+        self.head_extra.push_str(&format!(
+            r#"<meta name="twitter:card" content="{}" />"#,
+            yav_core::escape_attribute(card_type.as_ref())
+        ));
+        if let Some(handle) = site {
+            self.head_extra.push_str(&format!(
+                r#"<meta name="twitter:site" content="{}" />"#,
+                yav_core::escape_attribute(handle)
+            ));
+        }
+        self
+    }
+
+    /// Inject a Schema.org JSON-LD script block cleanly into `<head>`.
+    pub fn json_ld(mut self, json: impl AsRef<str>) -> Self {
+        let mut safe_ld = String::with_capacity(json.as_ref().len());
+        for ch in json.as_ref().chars() {
+            match ch {
+                '<' => safe_ld.push_str("\\u003c"),
+                '>' => safe_ld.push_str("\\u003e"),
+                '&' => safe_ld.push_str("\\u0026"),
+                '\u{2028}' => safe_ld.push_str("\\u2028"),
+                '\u{2029}' => safe_ld.push_str("\\u2029"),
+                _ => safe_ld.push(ch),
+            }
+        }
+        self.head_extra.push_str(&format!(
+            r#"<script type="application/ld+json">{safe_ld}</script>"#
+        ));
+        self
+    }
+
+    /// Inject a typed [`yav_core::JsonLd`] Schema.org object into `<head>`.
+    pub fn json_ld_schema(self, schema: &yav_core::JsonLd) -> Self {
+        self.json_ld(schema.to_json_string())
+    }
+
+    /// Add an alternate language link (`<link rel="alternate" hreflang="..." href="..." />`).
+    pub fn hreflang(mut self, lang: impl AsRef<str>, href: impl AsRef<str>) -> Self {
+        if let Some(safe) = yav_core::escape_url(href.as_ref()) {
+            self.head_extra.push_str(&format!(
+                r#"<link rel="alternate" hreflang="{}" href="{safe}" />"#,
+                yav_core::escape_attribute(lang.as_ref())
+            ));
+        }
+        self
     }
 
     /// Render the entire document to an HTML string.
@@ -513,6 +647,24 @@ impl HtmlPage {
                 &body_end,
                 &effective_lang,
             )
+        };
+
+        let site_seo = yav_core::use_context::<crate::seo::SiteSeo>();
+        let route_path = yav_core::use_context::<crate::action::RouteContext>()
+            .map(|c| c.path)
+            .unwrap_or_else(|| "/".to_string());
+        let env_base = std::env::var("YAV_EXPORT_BASE_URL").ok();
+
+        let html = if let Some(ref seo) = site_seo {
+            let base = env_base
+                .as_deref()
+                .filter(|b| !b.is_empty() && *b != "https://example.com")
+                .unwrap_or(seo.base_url.as_str());
+            crate::seo::enrich_seo_head_tags(&html, &route_path, base, Some(seo))
+        } else if let Some(ref base) = env_base {
+            crate::seo::enrich_seo_head_tags(&html, &route_path, base, None)
+        } else {
+            html
         };
 
         if let Some(csp) = yav_core::use_context::<crate::middleware::CspNonce>() {

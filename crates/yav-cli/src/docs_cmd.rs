@@ -41,7 +41,7 @@ pub fn render_docs_html() -> String {
     let btn_destructive =
         render_to_string(&button("Delete").variant(ButtonVariant::Danger).render());
     let badge_ok = render_to_string(
-        &badge("v0.2.0 Stable")
+        &badge(concat!("v", env!("CARGO_PKG_VERSION"), " Stable"))
             .variant(BadgeVariant::Success)
             .render(),
     );
@@ -211,7 +211,8 @@ pub fn render_docs_html() -> String {
       <li>Start dev server: <code>yav dev</code></li>
       <li>Add a CRUD admin dashboard: <code>yav generate admin</code></li>
       <li>Run tests &amp; benchmarks: <code>yav test</code> / <code>yav bench</code></li>
-      <li>Build production release / edge bundle: <code>yav build --edge cloudflare</code></li>
+      <li>Build production release / static SEO export: <code>yav build</code> / <code>yav export --output dist</code></li>
+      <li>Preview static bundle locally: <code>yav preview --dir dist</code></li>
     </ol>
   </div>
 </div>"#

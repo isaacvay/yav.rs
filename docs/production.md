@@ -25,33 +25,49 @@ yav build
 If your website consists entirely or partially of static content (documentation, blogs, marketing landing pages), you can pre-render every route to static HTML:
 
 ```bash
-# Export all static routes to dist/
-yav export --output dist --base-url https://my-site.com
+# Export all static & .static_paths() routes to dist/
+yav export --output dist --base-url https://my-site.com --release --clean
+
+# Verify exported dist/ locally before deploy
+yav preview --dir dist
 ```
 
 Programmatically from Rust:
 ```rust
-let app = YavApp::new().get("/", home_handler).get("/docs", docs_handler);
+let app = YavApp::new()
+    .get("/", home_handler)
+    .get("/docs", docs_handler)
+    .get("/blog/:slug", post_handler)
+    .static_paths("/blog/:slug", || async {
+        vec![static_param("slug", "hello-rust")]
+    });
 let count = app.export_static(Path::new("dist"), "https://my-site.com").await?;
 ```
-The resulting `dist/` directory can be deployed directly to Cloudflare Pages, GitHub Pages, Netlify, or Vercel without requiring a running server process.
+The resulting `dist/` directory can be deployed directly to Cloudflare Pages, GitHub Pages, Netlify, Vercel, or S3 without requiring a running server process.
 
 ---
 
 ## Partial Prerendering (PPR) & Component Cache (`yav::server::ppr`)
 
-Yav provides Next.js 15-style Partial Prerendering (PPR), combining the ultra-fast TTFB of pre-rendered static HTML shells with server-rendered streaming holes for dynamic user content.
+Yav provides Partial Prerendering (PPR), combining sub-millisecond TTFB of pre-rendered static HTML shells with concurrent server-rendered streaming holes for dynamic user content:
 
 ```rust
-use yav::server::ppr::{PprPage, PprSlot, ComponentCache, global_component_cache};
+use yav::prelude::*;
 
-// 1. Define static shell with dynamic streaming slot
+// 1. Define static shell with concurrent streaming slots
 let page = PprPage::new(
-    "<div class=\"layout\"><header>Static Header</header><main><!-- PPR_SLOT:feed --></main></div>"
-).with_slot("feed", PprSlot::streaming("/api/user/feed", "<div>Loading personalized feed...</div>"));
-
-let response_html = page.render_shell();
-assert!(response_html.contains("yav:ppr-slot=\"feed\""));
+    "home",
+    "My Storefront",
+    rsx! {
+        <main>
+            <header>"Static Header"</header>
+            {ppr_placeholder("feed", Node::text("Loading personalized feed..."))}
+        </main>
+    },
+)
+.slot("feed", Node::text("Loading..."), || async {
+    Node::text("Personalized Recommendations")
+});
 
 // 2. High-performance Component Fragment Cache (TTL-based)
 let cache = ComponentCache::new(500); // 500 items max

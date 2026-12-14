@@ -5,6 +5,12 @@
 
 use crate::escape::{escape_attribute, escape_html};
 use crate::node::{AttributeValue, Node};
+use std::collections::HashSet;
+
+#[derive(Default)]
+struct RenderState {
+    seen_scoped_styles: HashSet<String>,
+}
 
 /// Render a [`Node`] tree to an HTML string.
 ///
@@ -55,26 +61,28 @@ const MAX_RENDER_DEPTH: usize = 512;
 
 /// Render a [`Node`] tree into an existing buffer.
 pub fn render_to_buf(node: &Node, buf: &mut String) {
-    render_node_depth(node, buf, 0);
+    let mut state = RenderState::default();
+    render_node_depth(node, buf, 0, &mut state);
 }
 
 fn render_node(node: &Node, buf: &mut String) {
-    render_node_depth(node, buf, 0);
+    let mut state = RenderState::default();
+    render_node_depth(node, buf, 0, &mut state);
 }
 
-fn render_node_depth(node: &Node, buf: &mut String, depth: usize) {
+fn render_node_depth(node: &Node, buf: &mut String, depth: usize, state: &mut RenderState) {
     if depth > MAX_RENDER_DEPTH {
         buf.push_str("<!-- yav: render depth limit exceeded -->");
         return;
     }
     match node {
-        Node::Element(el) => render_element_depth(el, buf, depth + 1),
+        Node::Element(el) => render_element_depth(el, buf, depth + 1, state),
         Node::Text(text) => buf.push_str(&escape_html(text)),
         Node::Raw(html) => buf.push_str(html),
         Node::Static(s) => buf.push_str(s),
         Node::Fragment(children) => {
             for child in children {
-                render_node_depth(child, buf, depth + 1);
+                render_node_depth(child, buf, depth + 1, state);
             }
         }
         Node::Empty => {}
@@ -153,12 +161,38 @@ fn render_dynamic_string_attribute(name: &str, val: &str, buf: &mut String) {
     }
 }
 
-fn render_element_depth(el: &crate::node::Element, buf: &mut String, depth: usize) {
+fn should_skip_duplicate_scoped_style(el: &crate::node::Element, state: &mut RenderState) -> bool {
+    if !el.tag.eq_ignore_ascii_case("style") {
+        return false;
+    }
+    if let Some(attr) = el.attributes.iter().find(|a| a.name == "data-yav-scoped") {
+        let scope_id = match &attr.value {
+            AttributeValue::Static(s) => Some(*s),
+            AttributeValue::String(s) => Some(s.as_str()),
+            _ => None,
+        };
+        if let Some(id) = scope_id {
+            return !state.seen_scoped_styles.insert(id.to_string());
+        }
+    }
+    false
+}
+
+fn render_element_depth(
+    el: &crate::node::Element,
+    buf: &mut String,
+    depth: usize,
+    state: &mut RenderState,
+) {
     let safe_tag = if is_valid_tag_name(&el.tag) {
         el.tag.as_ref()
     } else {
         "div"
     };
+
+    if should_skip_duplicate_scoped_style(el, state) {
+        return;
+    }
 
     // Opening tag
     buf.push('<');
@@ -207,7 +241,7 @@ fn render_element_depth(el: &crate::node::Element, buf: &mut String, depth: usiz
         } else if is_style {
             render_rawtext_child(child, buf, "</style", "<\\/style", depth + 1);
         } else {
-            render_node_depth(child, buf, depth + 1);
+            render_node_depth(child, buf, depth + 1, state);
         }
     }
 
@@ -265,7 +299,8 @@ fn render_rawtext_child(
         }
         Node::Element(el) => {
             let mut inner = String::new();
-            render_element_depth(el, &mut inner, depth + 1);
+            let mut tmp_state = RenderState::default();
+            render_element_depth(el, &mut inner, depth + 1, &mut tmp_state);
             let sanitized = replace_case_insensitive(&inner, close_tag, replacement);
             buf.push_str(&sanitized);
         }
@@ -492,8 +527,9 @@ fn collect_head_elements<'a>(
                     if let Node::Element(child_el) = child {
                         if child_el.tag.eq_ignore_ascii_case("title") {
                             let mut t_buf = String::new();
+                            let mut t_state = RenderState::default();
                             for tc in &child_el.children {
-                                render_node_depth(tc, &mut t_buf, 0);
+                                render_node_depth(tc, &mut t_buf, 0, &mut t_state);
                             }
                             *last_title = Some(t_buf);
                             continue;
@@ -516,7 +552,12 @@ fn collect_head_elements<'a>(
     }
 }
 
-fn render_node_skipping_heads(node: &Node, buf: &mut String, depth: usize) {
+fn render_node_skipping_heads(
+    node: &Node,
+    buf: &mut String,
+    depth: usize,
+    state: &mut RenderState,
+) {
     if depth > MAX_RENDER_DEPTH {
         buf.push_str("<!-- yav: render depth limit exceeded -->");
         return;
@@ -524,6 +565,9 @@ fn render_node_skipping_heads(node: &Node, buf: &mut String, depth: usize) {
     match node {
         Node::Element(el) => {
             if is_head_portal_element(el) {
+                return;
+            }
+            if should_skip_duplicate_scoped_style(el, state) {
                 return;
             }
             let safe_tag = if is_valid_tag_name(&el.tag) {
@@ -564,7 +608,7 @@ fn render_node_skipping_heads(node: &Node, buf: &mut String, depth: usize) {
                 } else if is_style {
                     render_rawtext_child(child, buf, "</style", "<\\/style", depth + 1);
                 } else {
-                    render_node_skipping_heads(child, buf, depth + 1);
+                    render_node_skipping_heads(child, buf, depth + 1, state);
                 }
             }
             buf.push_str("</");
@@ -576,7 +620,7 @@ fn render_node_skipping_heads(node: &Node, buf: &mut String, depth: usize) {
         Node::Static(s) => buf.push_str(s),
         Node::Fragment(children) => {
             for child in children {
-                render_node_skipping_heads(child, buf, depth + 1);
+                render_node_skipping_heads(child, buf, depth + 1, state);
             }
         }
         Node::Empty => {}
@@ -610,11 +654,22 @@ pub fn render_node_document_with_lang(
     }
     out.push_str("</title>\n");
     out.push_str(head_extra);
+    let mut doc_state = RenderState::default();
+    let mut rendered_head_nodes = String::new();
     for hn in head_nodes {
-        render_node_depth(hn, &mut out, 0);
+        let mut single = String::new();
+        render_node_depth(hn, &mut single, 0, &mut doc_state);
+        if single.starts_with("<link ")
+            && single.contains("rel=\"stylesheet\"")
+            && (head_extra.contains(&single) || rendered_head_nodes.contains(&single))
+        {
+            continue;
+        }
+        rendered_head_nodes.push_str(&single);
     }
+    out.push_str(&rendered_head_nodes);
     out.push_str("</head>\n<body>\n");
-    render_node_skipping_heads(body, &mut out, 0);
+    render_node_skipping_heads(body, &mut out, 0, &mut doc_state);
     out.push('\n');
     out.push_str(body_end);
     let mut runtime_tail = String::new();
@@ -1271,5 +1326,27 @@ mod tests {
         assert_eq!(lines[0].emphasis, TuiEmphasis::Heading);
         assert_eq!(lines[1].indent, 1);
         assert!(render_to_tui_text(&tree).contains("  Item A"));
+    }
+
+    #[test]
+    fn test_scoped_style_is_deduplicated_across_instances() {
+        let card = || {
+            Node::Fragment(vec![
+                Node::Element(
+                    Element::new("style")
+                        .attr("data-yav-scoped", "yav-s-abc123")
+                        .child(Node::Raw(".yav-s-abc123 .card { color: red; }".into())),
+                ),
+                Node::Element(Element::new("div").attr("class", "yav-s-abc123")),
+            ])
+        };
+        let page = Node::Fragment(vec![card(), card(), card()]);
+        let html = render_to_string(&page);
+        assert_eq!(
+            html.matches("<style data-yav-scoped=\"yav-s-abc123\">")
+                .count(),
+            1
+        );
+        assert_eq!(html.matches("class=\"yav-s-abc123\"").count(), 3);
     }
 }

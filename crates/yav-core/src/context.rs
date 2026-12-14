@@ -26,9 +26,38 @@
 use std::{
     any::{Any, TypeId},
     cell::RefCell,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::Arc,
 };
+
+/// Server-rendered validation feedback injected via [`provide_context`] so
+/// UI form controls can automatically render inline errors and preserved values
+/// after a Post/Redirect/Get redirect.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FormFeedback {
+    pub errors: BTreeMap<String, Vec<String>>,
+    pub values: HashMap<String, String>,
+}
+
+impl FormFeedback {
+    /// Create an empty feedback payload.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return the first validation error recorded for `field`, if any.
+    pub fn first_error(&self, field: &str) -> Option<&str> {
+        self.errors
+            .get(field)
+            .and_then(|list| list.first())
+            .map(String::as_str)
+    }
+
+    /// Return the preserved input value submitted for `field`, if any.
+    pub fn value(&self, field: &str) -> Option<&str> {
+        self.values.get(field).map(String::as_str)
+    }
+}
 
 /// A thread-safe container storing heterogeneous context values keyed by type.
 ///

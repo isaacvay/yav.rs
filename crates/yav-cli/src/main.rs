@@ -24,6 +24,7 @@ mod generate;
 mod icon_cmd;
 mod migrate_cmd;
 mod new;
+mod preview_cmd;
 mod pwa;
 mod reload;
 mod routes_cmd;
@@ -62,9 +63,17 @@ enum Commands {
         /// Verify the generated project with `cargo check` before reporting success
         #[arg(long)]
         check: bool,
+        /// Starter template (`minimal`, `saas`, `ai-rag`, `docs`)
+        #[arg(long, value_enum, default_value_t = new::ProjectTemplate::Minimal)]
+        template: new::ProjectTemplate,
     },
     /// Add a styled UI component or block (e.g. auth-card, stat-grid, data-table, pricing-table, navbar)
-    Add { component: String },
+    Add {
+        component: String,
+        /// Overwrite component file if it already exists
+        #[arg(short, long)]
+        force: bool,
+    },
     /// Generate a route, component, or layout (alias: g)
     #[command(alias = "g")]
     Generate {
@@ -95,6 +104,9 @@ enum Commands {
     Sitemap {
         #[arg(short, long, default_value = "https://example.com")]
         base_url: String,
+        /// Overwrite existing custom robots.txt
+        #[arg(short, long)]
+        force: bool,
     },
     /// Start the development server
     Dev {
@@ -128,7 +140,11 @@ enum Commands {
     /// Build for production (supports `--edge`, `--size-opt`, `--tree-shake-icons`)
     Build(build::BuildArgs),
     /// Check the project for errors
-    Check,
+    Check {
+        /// Fail if static/public routes contain raw `<script` or client-JS directives
+        #[arg(long)]
+        zero_js: bool,
+    },
     /// Manage monorepo workspaces (`init`, `list`, `build`, `check`)
     Workspace {
         #[command(subcommand)]
@@ -155,14 +171,56 @@ enum Commands {
         #[command(subcommand)]
         action: ext::ExtAction,
     },
-    /// Export website to standalone static HTML for CDN/Pages hosting (SSG)
+    /// Export website to standalone static HTML & SEO bundle for CDN/Pages hosting (SSG)
     Export {
-        /// Target output directory
-        #[arg(short, long, default_value = "dist")]
-        output: String,
-        /// Base canonical URL
+        /// Target output directory (defaults to `package.yavml` `[build].out_dir` or `dist`)
+        #[arg(short, long)]
+        output: Option<String>,
+        /// Base canonical URL (supports subpaths, e.g. `https://user.github.io/repo`)
         #[arg(short, long, default_value = "https://example.com")]
         base_url: String,
+        /// Compile & run the SSR exporter in `--release` (`YAV_ENV=production`)
+        #[arg(long)]
+        release: bool,
+        /// Remove existing export artifacts before regenerating
+        #[arg(long)]
+        clean: bool,
+        /// Tailor deployment config (`generic`, `cloudflare`, `netlify`, `github-pages`, `vercel`, `s3`)
+        #[arg(long, value_enum, default_value_t = export_cmd::ExportTarget::Generic)]
+        target: export_cmd::ExportTarget,
+        /// Output HTML filename style (`dir`: `/about/index.html`, `file`: `/about.html`)
+        #[arg(long, value_enum, default_value_t = export_cmd::ExportTrailingSlash::Dir)]
+        trailing_slash: export_cmd::ExportTrailingSlash,
+        /// Maximum concurrent route prerender workers
+        #[arg(short, long, default_value_t = 8)]
+        jobs: usize,
+        /// Skip `sitemap.xml` generation
+        #[arg(long)]
+        no_sitemap: bool,
+        /// Skip `robots.txt` generation
+        #[arg(long)]
+        no_robots: bool,
+        /// Disable HTML/CSS minification
+        #[arg(long)]
+        no_minify: bool,
+        /// Disable asset filename fingerprinting
+        #[arg(long)]
+        no_fingerprint: bool,
+        /// Fail export if static integrity audit detects warnings or dynamic routes
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Serve an exported static site locally (`_headers`, `_redirects`, `404.html`, `.gz`)
+    Preview {
+        /// Static directory to serve
+        #[arg(short, long, default_value = "dist")]
+        dir: String,
+        /// Host address to bind
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Port number to listen on
+        #[arg(short, long, default_value_t = 4173)]
+        port: u16,
     },
     /// Update the Yav CLI binary and current project dependencies (aliases: up, upgrade)
     #[command(alias = "up", alias = "upgrade")]
@@ -211,11 +269,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     match command {
-        Commands::New { name, check } => {
-            new::run(&name, check).await?;
+        Commands::New {
+            name,
+            check,
+            template,
+        } => {
+            new::run(&name, check, template).await?;
         }
-        Commands::Add { component } => {
-            add::run(&component)?;
+        Commands::Add { component, force } => {
+            add::run_with_force(&component, force)?;
         }
         Commands::Generate { target } => {
             generate::run(&target)?;
@@ -232,8 +294,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Deploy { target } => {
             deploy::run(&target)?;
         }
-        Commands::Sitemap { base_url } => {
-            sitemap_cmd::run(&base_url)?;
+        Commands::Sitemap { base_url, force } => {
+            sitemap_cmd::run_with_options(&base_url, force)?;
         }
         Commands::Dev { port } => {
             dev::run(port).await?;
@@ -263,7 +325,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             analyze::run_with_args(&args)?;
         }
         Commands::Bench(args) => {
-            bench_cmd::run(&args)?;
+            bench_cmd::run(&args).await?;
         }
         Commands::Docs(args) => {
             docs_cmd::run(&args).await?;
@@ -274,8 +336,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Build(args) => {
             build::run(&args).await?;
         }
-        Commands::Check => {
-            check::run().await?;
+        Commands::Check { zero_js } => {
+            check::run(zero_js).await?;
         }
         Commands::Workspace { action } => {
             workspace_cmd::run(&action).await?;
@@ -292,8 +354,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Ext { action } => {
             ext::run(&action)?;
         }
-        Commands::Export { output, base_url } => {
-            export_cmd::run(&output, &base_url).await?;
+        Commands::Export {
+            output,
+            base_url,
+            release,
+            clean,
+            target,
+            trailing_slash,
+            jobs,
+            no_sitemap,
+            no_robots,
+            no_minify,
+            no_fingerprint,
+            strict,
+        } => {
+            let opts = export_cmd::ExportCliOptions {
+                output,
+                base_url,
+                release,
+                clean,
+                target,
+                trailing_slash,
+                jobs,
+                no_sitemap,
+                no_robots,
+                no_minify,
+                no_fingerprint,
+                strict,
+            };
+            export_cmd::run_with_options(&opts).await?;
+        }
+        Commands::Preview { dir, host, port } => {
+            preview_cmd::run(&dir, &host, port).await?;
         }
         Commands::Update(args) => {
             update_cmd::run(&args).await?;

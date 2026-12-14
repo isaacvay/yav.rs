@@ -88,6 +88,186 @@ fn safe_static_output_dir(out_path: &std::path::Path, uri_path: &str) -> Option<
     Some(target)
 }
 
+fn sanitize_single_segment(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw == "." || raw == ".." || raw.contains(':') || raw.contains('\0') {
+        return None;
+    }
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let safe: String = raw
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | '"' | '|' | '?' | '*' => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = safe.trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() || WINDOWS_RESERVED_NAMES.contains(&trimmed.to_ascii_lowercase().as_str())
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn substitute_route_params(pattern: &str, params: &StaticParamsMap) -> String {
+    let mut out = String::new();
+    for seg in pattern.trim_start_matches('/').split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        out.push('/');
+        if let Some(name) = seg
+            .strip_prefix('{')
+            .and_then(|s| s.strip_suffix('}'))
+            .map(|s| s.trim_start_matches('*'))
+        {
+            let val = params.get(name).map(|s| s.as_str()).unwrap_or(name);
+            out.push_str(val.trim_matches('/'));
+        } else if let Some(name) = seg.strip_prefix(':').or_else(|| seg.strip_prefix('*')) {
+            let val = params.get(name).map(|s| s.as_str()).unwrap_or(name);
+            out.push_str(val.trim_matches('/'));
+        } else {
+            out.push_str(seg);
+        }
+    }
+    if out.is_empty() {
+        "/".to_string()
+    } else {
+        out
+    }
+}
+
+fn resolve_html_export_target(
+    out_path: &std::path::Path,
+    uri_path: &str,
+    mode: TrailingSlashMode,
+) -> Option<PathBuf> {
+    if uri_path == "/" || uri_path.is_empty() {
+        return Some(out_path.join("index.html"));
+    }
+    match mode {
+        TrailingSlashMode::Directory => {
+            safe_static_output_dir(out_path, uri_path).map(|d| d.join("index.html"))
+        }
+        TrailingSlashMode::File => {
+            let decoded = percent_decode_path(uri_path)?;
+            let segments: Vec<&str> = decoded
+                .split(['/', '\\'])
+                .filter(|s| !s.is_empty() && *s != ".")
+                .collect();
+            let (last, parents) = segments.split_last()?;
+            let mut dir = out_path.to_path_buf();
+            for p in parents {
+                if *p == ".." {
+                    return None;
+                }
+                dir.push(sanitize_single_segment(p)?);
+            }
+            if *last == ".." {
+                return None;
+            }
+            let safe_last = sanitize_single_segment(last)?;
+            let file_name = if safe_last.ends_with(".html") {
+                safe_last
+            } else {
+                format!("{safe_last}.html")
+            };
+            let target = dir.join(file_name);
+            if !target.starts_with(out_path) {
+                return None;
+            }
+            Some(target)
+        }
+    }
+}
+
+/// Request extension inserter hook shared between `into_router()` and `export_static`.
+pub type ExtensionInserter = Arc<dyn Fn(&mut axum::http::Extensions) + Send + Sync>;
+
+/// Static path parameter sets returned by `.static_paths(...)` for dynamic SSG routes.
+pub type StaticParamsMap = std::collections::HashMap<String, String>;
+
+/// Asynchronous factory yielding dynamic route parameter combinations for SSG export.
+pub type StaticPathsProvider =
+    Arc<dyn Fn() -> BoxFuture<'static, Vec<StaticParamsMap>> + Send + Sync>;
+
+/// Helper to construct a single route parameter map cleanly (e.g. `static_param("slug", "hello")`).
+#[must_use]
+pub fn static_param(key: impl Into<String>, value: impl Into<String>) -> StaticParamsMap {
+    let mut map = std::collections::HashMap::new();
+    map.insert(key.into(), value.into());
+    map
+}
+
+/// URL file layout produced by [`YavApp::export_static_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum TrailingSlashMode {
+    /// Emit `/about` -> `dist/about/index.html` (default for Netlify, Cloudflare Pages, GitHub Pages, Vercel).
+    #[default]
+    Directory,
+    /// Emit `/about` -> `dist/about.html` (flat file layout for S3 / Nginx without directory rewrites).
+    File,
+}
+
+/// Configuration for [`YavApp::export_static_with_options`].
+#[derive(Debug, Clone)]
+pub struct ExportOptions {
+    /// Canonical production base URL (e.g. `"https://yav.rs"` or `"https://user.github.io/repo"`).
+    pub base_url: String,
+    /// Minify exported HTML documents via `yav_build::minify_html` (default: `true`).
+    pub minify: bool,
+    /// Output path layout (`Directory` vs `File`).
+    pub trailing_slash: TrailingSlashMode,
+    /// Maximum concurrent route renders during export (default: `8`).
+    pub concurrency: usize,
+    /// Generate default `sitemap.xml` when the app has no custom `/sitemap.xml` handler (default: `true`).
+    pub generate_sitemap: bool,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self::new("https://example.com")
+    }
+}
+
+impl ExportOptions {
+    /// Create export options targeting `base_url` with production defaults.
+    #[must_use]
+    pub fn new(base_url: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            minify: true,
+            trailing_slash: TrailingSlashMode::Directory,
+            concurrency: 8,
+            generate_sitemap: true,
+        }
+    }
+}
+
+/// Structured summary of an SSG run returned by [`YavApp::export_static_with_options`].
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct ExportReport {
+    /// Total concrete HTML/asset routes successfully written.
+    pub exported_count: usize,
+    /// List of exported route URI paths (e.g. `"/"`, `"/about"`, `"/blog/intro"`).
+    pub exported_routes: Vec<String>,
+    /// Routes skipped during export along with human-readable reasons.
+    pub skipped_routes: Vec<(String, String)>,
+    /// Dynamic routes expanded via `.static_paths(...)`.
+    pub expanded_dynamic_routes: Vec<String>,
+    /// Whether `404.html` was generated.
+    pub wrote_404: bool,
+    /// Whether a custom `/sitemap.xml` route handler generated `sitemap.xml`.
+    pub custom_sitemap_written: bool,
+    /// Whether `sitemap.xml` exists in output.
+    pub wrote_sitemap: bool,
+    /// Whether a custom `/robots.txt` route handler generated `robots.txt`.
+    pub custom_robots_written: bool,
+    /// Non-fatal warnings encountered during export.
+    pub warnings: Vec<String>,
+}
+
 /// A pinned, boxed future yielding a [`Response`].
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -253,6 +433,74 @@ impl BoxedHandler {
         }))
     }
 
+    /// Wrap this handler with a scoped route/directory error boundary (`error.rs`).
+    /// If the downstream handler responds with an HTTP 5xx server error status,
+    /// renders the error boundary response instead.
+    pub fn with_error_boundary<E, R>(self, boundary: E) -> Self
+    where
+        E: Fn(axum::http::StatusCode) -> R + Clone + Send + Sync + 'static,
+        R: IntoResponse + 'static,
+    {
+        let next = self.clone();
+        BoxedHandler(Arc::new(move |req| {
+            let boundary = boundary.clone();
+            let next = next.clone();
+            Box::pin(async move {
+                let resp = next.call(req).await;
+                if resp.status().is_server_error() {
+                    let status = resp.status();
+                    let mut err_resp = boundary(status).into_response();
+                    if err_resp.status().is_success() {
+                        *err_resp.status_mut() = status;
+                    }
+                    err_resp
+                } else {
+                    resp
+                }
+            })
+        }))
+    }
+
+    /// Wrap a `GET` handler with an instant streaming fallback (`loading.rs` / `loading.yav`).
+    ///
+    /// Flushes `loading_fn()` immediately inside `<div id="yav-loading-root">` while
+    /// resolving `self` asynchronously, then swaps the placeholder via [`StreamingHtml`](crate::streaming::StreamingHtml).
+    pub fn with_streaming_loading<L>(self, loading_fn: L) -> Self
+    where
+        L: Fn() -> yav_core::Node + Clone + Send + Sync + 'static,
+    {
+        let next = self.clone();
+        BoxedHandler(Arc::new(move |req| {
+            let loading_fn = loading_fn.clone();
+            let next = next.clone();
+            Box::pin(async move {
+                if req.method() != Method::GET {
+                    return next.call(req).await;
+                }
+                let loading_html = yav_core::render_to_string(&loading_fn());
+                let initial_shell = format!(
+                    "<!DOCTYPE html><html><body><div id=\"yav-loading-root\">{loading_html}</div>"
+                );
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
+                tokio::spawn(async move {
+                    let resp = next.call(req).await;
+                    let resolved_html =
+                        match axum::body::to_bytes(resp.into_body(), 8 * 1024 * 1024).await {
+                            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                            Err(_) => String::new(),
+                        };
+                    let swap_chunk = crate::streaming::StreamingHtml::swap_placeholder(
+                        "yav-loading-root",
+                        &resolved_html,
+                    );
+                    let _ = tx.send(swap_chunk).await;
+                });
+                crate::streaming::StreamingHtml::new(initial_shell, rx, "</body></html>")
+                    .into_response()
+            })
+        }))
+    }
+
     /// Execute the handler for an incoming request.
     pub async fn call(&self, req: Request) -> Response {
         (self.0)(req).await
@@ -386,6 +634,8 @@ pub struct YavApp {
     pub fs_router: Option<yav_router::fs_router::FileSystemRouter>,
     /// Custom state and layer transformers.
     pub extensions: Vec<Arc<dyn Fn(Router) -> Router + Send + Sync>>,
+    /// Request extension inserters so `export_static` injects `.state(T)` / `.extension(T)` identically to `into_router()`.
+    pub extension_inserters: Vec<ExtensionInserter>,
     /// Internationalization dictionary catalog.
     pub i18n: Option<Arc<yav_core::I18n>>,
     /// Custom 404 Not Found fallback handler.
@@ -407,6 +657,10 @@ pub struct YavApp {
     pub auth_config: Option<crate::auth::AuthConfig>,
     /// Registered framework plugins.
     pub plugins: crate::plugin::PluginRegistry,
+    /// Optional site-wide SEO policy ([`crate::seo::SiteSeo`]).
+    pub site_seo: Option<crate::seo::SiteSeo>,
+    /// Registered dynamic route parameter providers for static export (`.static_paths(...)`).
+    pub static_paths: BTreeMap<String, StaticPathsProvider>,
 }
 
 impl Default for YavApp {
@@ -477,6 +731,7 @@ impl YavApp {
             metrics: crate::health::ServerMetrics::new(),
             fs_router: None,
             extensions: Vec::new(),
+            extension_inserters: Vec::new(),
             i18n: None,
             not_found_handler: None,
             compression: manifest.server.compression,
@@ -486,7 +741,32 @@ impl YavApp {
             otel: false,
             auth_config: None,
             plugins: crate::plugin::PluginRegistry::new(),
+            site_seo: None,
+            static_paths: BTreeMap::new(),
         }
+    }
+
+    /// Configure application-wide SEO defaults (`canonical`, OpenGraph, Twitter Cards, Schema.org, verification).
+    #[must_use]
+    pub fn seo(mut self, seo: crate::seo::SiteSeo) -> Self {
+        self.site_seo = Some(seo.clone());
+        self.state(seo)
+    }
+
+    /// Register dynamic route parameter combinations for static export (`yav export` / `export_static`).
+    ///
+    /// For example, `.static_paths("/blog/:slug", || async { vec![static_param("slug", "hello-rust")] })`
+    /// expands `/blog/{slug}` into `/blog/hello-rust/index.html` and includes it in `sitemap.xml`.
+    #[must_use]
+    pub fn static_paths<F, Fut>(mut self, pattern: impl Into<String>, provider: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Vec<StaticParamsMap>> + Send + 'static,
+    {
+        let normalized = yav_router::route::to_axum_pattern(&pattern.into());
+        let boxed: StaticPathsProvider = Arc::new(move || Box::pin(provider()));
+        self.static_paths.insert(normalized, boxed);
+        self
     }
 
     /// Enable CSRF protection for state-changing requests.
@@ -609,6 +889,10 @@ impl YavApp {
     #[must_use]
     pub fn state<T: Clone + Send + Sync + 'static>(mut self, state: T) -> Self {
         self.state_context.insert(state.clone());
+        let ext_state = state.clone();
+        self.extension_inserters.push(Arc::new(move |ext| {
+            ext.insert(ext_state.clone());
+        }));
         self.extensions.push(Arc::new(move |router| {
             router.layer(axum::Extension(state.clone()))
         }));
@@ -734,6 +1018,7 @@ impl YavApp {
             metrics: self.metrics.clone(),
             fs_router: self.fs_router.clone(),
             extensions: Vec::new(),
+            extension_inserters: Vec::new(),
             i18n: self.i18n.clone(),
             not_found_handler: self.not_found_handler.clone(),
             compression: self.compression,
@@ -743,6 +1028,8 @@ impl YavApp {
             otel: self.otel,
             auth_config: None,
             plugins: crate::plugin::PluginRegistry::new(),
+            site_seo: self.site_seo.clone(),
+            static_paths: BTreeMap::new(),
         };
         let configured = configure(sub);
         for mut r in configured.routes {
@@ -754,8 +1041,19 @@ impl YavApp {
             };
             self.routes.push(r);
         }
+        for (pat, provider) in configured.static_paths {
+            let clean_pat = pat.trim_start_matches('/');
+            let full_pat = if clean_pat.is_empty() {
+                format!("/{raw_prefix}")
+            } else {
+                format!("/{raw_prefix}/{clean_pat}")
+            };
+            self.static_paths.insert(full_pat, provider);
+        }
         self.state_context.extend(&configured.state_context);
         self.extensions.extend(configured.extensions);
+        self.extension_inserters
+            .extend(configured.extension_inserters);
         self
     }
 
@@ -1641,97 +1939,358 @@ impl YavApp {
         router
     }
 
-    /// Prerender all static `GET` routes registered in this application into standalone `.html` files
-    /// inside `output_dir`, along with `404.html`, `sitemap.xml`, and `robots.txt`.
+    /// Build an internal synthetic request for static export with full state, session, CSRF, SEO, and i18n context.
+    fn prepare_export_request(&self, uri_path: &str, params: StaticParamsMap) -> Request {
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri(uri_path)
+            .body(axum::body::Body::empty())
+            .unwrap_or_else(|_| Request::new(axum::body::Body::empty()));
+
+        for inserter in &self.extension_inserters {
+            inserter(req.extensions_mut());
+        }
+        req.extensions_mut().insert(self.state_context.clone());
+        req.extensions_mut().insert(self.ssr_cache.clone());
+        req.extensions_mut()
+            .insert(crate::action::RouteParams(params));
+        if let Some(ref i18n) = self.i18n {
+            req.extensions_mut().insert(i18n.clone());
+        }
+        if let Some(ref seo) = self.site_seo {
+            req.extensions_mut().insert(seo.clone());
+        }
+
+        let secret = self.session_secret.clone().unwrap_or_else(|| {
+            crate::session::SessionSecret::new(crate::session::fallback_secret_bytes())
+        });
+        let session = crate::session::Session::new();
+        // Mint the export CsrfToken on a separate transient session so `session` remains
+        // untouched (`!is_modified()` and no `_csrf_token`), allowing cached routes (`get_cached`)
+        // to populate `ssr_cache` cleanly during export.
+        let csrf_seed_session = crate::session::Session::new();
+        let csrf = crate::forms::CsrfToken::from_session_with_secret(
+            &csrf_seed_session,
+            secret.as_bytes(),
+        );
+        req.extensions_mut().insert(self.session_config.clone());
+        req.extensions_mut().insert(secret);
+        req.extensions_mut().insert(session);
+        req.extensions_mut().insert(csrf);
+        req
+    }
+
+    /// Prerender all static (and `.static_paths(...)`-expanded dynamic) `GET` routes registered in this
+    /// application into standalone HTML/asset files inside `output_dir`, along with `404.html` and `sitemap.xml`.
     pub async fn export_static(
         &self,
         output_dir: impl AsRef<std::path::Path>,
         base_url: &str,
     ) -> std::io::Result<usize> {
+        let report = self
+            .export_static_with_options(output_dir, &ExportOptions::new(base_url))
+            .await?;
+        Ok(report.exported_count)
+    }
+
+    /// Prerender routes into static files with full control over minification, trailing slashes,
+    /// concurrency, and structured [`ExportReport`] diagnostics.
+    pub async fn export_static_with_options(
+        &self,
+        output_dir: impl AsRef<std::path::Path>,
+        options: &ExportOptions,
+    ) -> std::io::Result<ExportReport> {
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+
         let out_path = output_dir.as_ref();
         std::fs::create_dir_all(out_path)?;
 
-        let mut exported = 0usize;
-        let mut static_paths = Vec::new();
+        let mut report = ExportReport::default();
+        let effective_base = self
+            .site_seo
+            .as_ref()
+            .map(|s| s.base_url.as_str())
+            .filter(|b| !b.is_empty() && options.base_url == "https://example.com")
+            .unwrap_or(options.base_url.as_str())
+            .to_string();
+        let subpath = crate::seo::extract_base_subpath(&effective_base);
+
+        // 1. Collect deduplicated GET routes, separating `/sitemap.xml` and `/robots.txt` from page routes.
+        let mut get_routes: BTreeMap<String, BoxedHandler> = BTreeMap::new();
+        let mut sitemap_handler: Option<BoxedHandler> = None;
+        let mut robots_handler: Option<BoxedHandler> = None;
 
         for route in &self.routes {
-            if route.method != Method::GET
-                || route.path.contains('{')
-                || route.path.contains(':')
-                || route.path.contains('*')
-                || route.path == "/health"
-            {
+            if route.method != Method::GET {
                 continue;
             }
-            let uri_path = if route.path.is_empty() {
+            let path = if route.path.is_empty() {
                 "/".to_string()
             } else {
                 route.path.clone()
             };
-            let mut req = Request::builder()
-                .method(Method::GET)
-                .uri(&uri_path)
-                .body(axum::body::Body::empty())
-                .unwrap_or_else(|_| Request::new(axum::body::Body::empty()));
-            req.extensions_mut().insert(self.state_context.clone());
-            req.extensions_mut().insert(self.ssr_cache.clone());
-            if let Some(ref i18n) = self.i18n {
-                req.extensions_mut().insert(i18n.clone());
+            if matches!(
+                path.as_str(),
+                "/health"
+                    | "/healthz"
+                    | "/readyz"
+                    | "/metrics"
+                    | "/_yav/image"
+                    | "/_yav/og"
+                    | "/_yav/vitals"
+            ) {
+                continue;
             }
-            let resp = route.handler.call(req).await;
-            if let Ok(bytes) = axum::body::to_bytes(resp.into_body(), 16 * 1024 * 1024).await {
-                let target_file = if uri_path == "/" {
-                    out_path.join("index.html")
-                } else {
-                    // Reject rather than rewrite unsafe route paths. A skipped
-                    // route is visible in the returned count; silently mangling
-                    // `..` could write outside the export directory on Windows.
-                    let Some(dir) = safe_static_output_dir(out_path, &uri_path) else {
+            if path == "/sitemap.xml" {
+                sitemap_handler = Some(route.handler.clone());
+                continue;
+            }
+            if path == "/robots.txt" {
+                robots_handler = Some(route.handler.clone());
+                continue;
+            }
+            if get_routes
+                .insert(path.clone(), route.handler.clone())
+                .is_some()
+            {
+                report.warnings.push(format!(
+                    "Duplicate GET route detected for '{path}'; using the latest handler"
+                ));
+            }
+        }
+
+        // 2. Render custom `/sitemap.xml` and `/robots.txt` handlers directly to root files (never `*/index.html`).
+        if let Some(handler) = sitemap_handler {
+            let req = self.prepare_export_request("/sitemap.xml", StaticParamsMap::new());
+            let resp = handler.call(req).await;
+            if resp.status().is_success() {
+                if let Ok(bytes) = axum::body::to_bytes(resp.into_body(), 16 * 1024 * 1024).await {
+                    let target = out_path.join("sitemap.xml");
+                    if target.is_dir() {
+                        let _ = std::fs::remove_dir_all(&target);
+                    }
+                    std::fs::write(&target, &bytes)?;
+                    report.custom_sitemap_written = true;
+                    report.wrote_sitemap = true;
+                }
+            }
+        }
+
+        if let Some(handler) = robots_handler {
+            let req = self.prepare_export_request("/robots.txt", StaticParamsMap::new());
+            let resp = handler.call(req).await;
+            if resp.status().is_success() {
+                if let Ok(bytes) = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024).await {
+                    let target = out_path.join("robots.txt");
+                    if target.is_dir() {
+                        let _ = std::fs::remove_dir_all(&target);
+                    }
+                    std::fs::write(&target, &bytes)?;
+                    report.custom_robots_written = true;
+                }
+            }
+        }
+
+        // 3. Expand static and `.static_paths(...)`-backed dynamic render jobs.
+        struct RenderJob {
+            uri_path: String,
+            params: StaticParamsMap,
+            handler: BoxedHandler,
+        }
+        let mut jobs: Vec<RenderJob> = Vec::new();
+
+        for (pattern, handler) in get_routes {
+            let is_dynamic =
+                pattern.contains('{') || pattern.contains(':') || pattern.contains('*');
+            if !is_dynamic {
+                jobs.push(RenderJob {
+                    uri_path: pattern,
+                    params: StaticParamsMap::new(),
+                    handler,
+                });
+                continue;
+            }
+
+            let Some(provider) = self.static_paths.get(&pattern) else {
+                report.skipped_routes.push((
+                    pattern,
+                    "dynamic route without .static_paths(...) provider".to_string(),
+                ));
+                continue;
+            };
+
+            let param_sets = provider().await;
+            if param_sets.is_empty() {
+                report.skipped_routes.push((
+                    pattern,
+                    ".static_paths(...) returned zero parameter combinations".to_string(),
+                ));
+                continue;
+            }
+            report.expanded_dynamic_routes.push(pattern.clone());
+            for pmap in param_sets {
+                let concrete = substitute_route_params(&pattern, &pmap);
+                jobs.push(RenderJob {
+                    uri_path: concrete,
+                    params: pmap,
+                    handler: handler.clone(),
+                });
+            }
+        }
+
+        // 4. Execute route renders with bounded concurrency.
+        let sem = Arc::new(tokio::sync::Semaphore::new(
+            options.concurrency.clamp(1, 64),
+        ));
+        let mut futs = FuturesUnordered::new();
+
+        for job in jobs {
+            let permit_sem = Arc::clone(&sem);
+            let req = self.prepare_export_request(&job.uri_path, job.params);
+            futs.push(async move {
+                let _permit = permit_sem.acquire_owned().await.ok();
+                let resp = job.handler.call(req).await;
+                let status = resp.status();
+                let ct = resp
+                    .headers()
+                    .get(axum::http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024 * 1024)
+                    .await
+                    .ok();
+                (job.uri_path, status, ct, bytes)
+            });
+        }
+
+        let mut sitemap_paths = Vec::new();
+        while let Some((uri_path, status, content_type, body_opt)) = futs.next().await {
+            if !status.is_success() {
+                report
+                    .skipped_routes
+                    .push((uri_path, format!("HTTP {} response", status.as_u16())));
+                continue;
+            }
+            let Some(bytes) = body_opt else {
+                report
+                    .skipped_routes
+                    .push((uri_path, "response body exceeded buffer limit".to_string()));
+                continue;
+            };
+
+            let is_html = content_type.is_empty() || content_type.contains("text/html");
+            if !is_html {
+                // Only write non-HTML responses directly when their URL carries an explicit file extension.
+                let last_seg = uri_path.rsplit('/').next().unwrap_or("");
+                if last_seg.contains('.') && !last_seg.starts_with('.') {
+                    let Some(parent_dir) = uri_path
+                        .rsplit_once('/')
+                        .and_then(|(parent, _)| safe_static_output_dir(out_path, parent))
+                    else {
                         continue;
                     };
-                    std::fs::create_dir_all(&dir)?;
-                    dir.join("index.html")
-                };
-                std::fs::write(&target_file, &bytes)?;
-                static_paths.push(uri_path);
-                exported += 1;
+                    std::fs::create_dir_all(&parent_dir)?;
+                    let Some(safe_name) = sanitize_single_segment(last_seg) else {
+                        continue;
+                    };
+                    std::fs::write(parent_dir.join(safe_name), &bytes)?;
+                    report.exported_routes.push(uri_path);
+                    report.exported_count += 1;
+                } else {
+                    report
+                        .skipped_routes
+                        .push((uri_path, format!("non-HTML Content-Type '{content_type}'")));
+                }
+                continue;
             }
+
+            let html_raw = String::from_utf8_lossy(&bytes);
+            let mut html = crate::seo::enrich_seo_head_tags(
+                &html_raw,
+                &uri_path,
+                &effective_base,
+                self.site_seo.as_ref(),
+            );
+            if let Some(ref sub) = subpath {
+                html = crate::seo::rewrite_subpath_urls(&html, sub);
+            }
+            if options.minify {
+                html = yav_build::minify_html(&html);
+            }
+
+            let target_file =
+                match resolve_html_export_target(out_path, &uri_path, options.trailing_slash) {
+                    Some(p) => p,
+                    None => {
+                        report
+                            .skipped_routes
+                            .push((uri_path, "unsafe route path rejected".to_string()));
+                        continue;
+                    }
+                };
+            if let Some(parent) = target_file.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&target_file, html.as_bytes())?;
+
+            let is_noindex = html.to_ascii_lowercase().contains("noindex");
+            let is_excluded_sitemap = self
+                .site_seo
+                .as_ref()
+                .is_some_and(|s| s.sitemap_excludes.iter().any(|ex| uri_path.starts_with(ex)));
+            if !is_noindex && !is_excluded_sitemap {
+                sitemap_paths.push(uri_path.clone());
+            }
+
+            report.exported_routes.push(uri_path);
+            report.exported_count += 1;
         }
 
+        report.exported_routes.sort();
+
+        // 5. Render 404.html with full application state, i18n, SEO, and optional minification.
         if let Some(ref nf) = self.not_found_handler {
-            let mut req = Request::builder()
-                .method(Method::GET)
-                .uri("/404")
-                .body(axum::body::Body::empty())
-                .unwrap_or_else(|_| Request::new(axum::body::Body::empty()));
-            if let Some(ref i18n) = self.i18n {
-                req.extensions_mut().insert(i18n.clone());
-            }
+            let req = self.prepare_export_request("/404", StaticParamsMap::new());
             let resp = nf.call(req).await;
             if let Ok(bytes) = axum::body::to_bytes(resp.into_body(), 16 * 1024 * 1024).await {
-                std::fs::write(out_path.join("404.html"), &bytes)?;
+                let raw = String::from_utf8_lossy(&bytes);
+                let mut html = crate::seo::enrich_seo_head_tags(
+                    &raw,
+                    "/404",
+                    &effective_base,
+                    self.site_seo.as_ref(),
+                );
+                if let Some(ref sub) = subpath {
+                    html = crate::seo::rewrite_subpath_urls(&html, sub);
+                }
+                if options.minify {
+                    html = yav_build::minify_html(&html);
+                }
+                std::fs::write(out_path.join("404.html"), html.as_bytes())?;
+                report.wrote_404 = true;
             }
         }
 
-        if !static_paths.is_empty() {
-            static_paths.sort();
-            static_paths.dedup();
-            let sitemap_xml = format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n{}\n</urlset>\n",
-                static_paths
-                    .iter()
-                    .map(|r| {
-                        let full = format!("{}{}", base_url.trim_end_matches('/'), r);
-                        let escaped = yav_core::escape_html(&full);
-                        format!("  <url><loc>{escaped}</loc><priority>0.8</priority></url>")
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            );
-            std::fs::write(out_path.join("sitemap.xml"), sitemap_xml)?;
+        // 6. Write default sitemap.xml only if a custom `/sitemap.xml` route didn't already produce one.
+        if options.generate_sitemap && !report.custom_sitemap_written && !sitemap_paths.is_empty() {
+            sitemap_paths.sort();
+            sitemap_paths.dedup();
+            let mut sitemap = crate::seo::Sitemap::new();
+            for r in &sitemap_paths {
+                let full = crate::seo::normalize_canonical_url(&effective_base, r);
+                let priority = if r == "/" { 1.0 } else { 0.8 };
+                sitemap = sitemap.add(
+                    crate::seo::SitemapEntry::new(full)
+                        .changefreq("weekly")
+                        .priority(priority),
+                );
+            }
+            std::fs::write(out_path.join("sitemap.xml"), sitemap.to_xml())?;
+            report.wrote_sitemap = true;
         }
 
-        Ok(exported)
+        Ok(report)
     }
 
     /// Start listening on the configured host and port with a custom shutdown signal.
@@ -1742,7 +2301,38 @@ impl YavApp {
         if let Ok(export_dir) = std::env::var("YAV_EXPORT_DIR") {
             let base_url = std::env::var("YAV_EXPORT_BASE_URL")
                 .unwrap_or_else(|_| "https://example.com".to_string());
-            self.export_static(&export_dir, &base_url).await?;
+            let minify = std::env::var("YAV_EXPORT_MINIFY")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true);
+            let trailing_slash = match std::env::var("YAV_EXPORT_TRAILING_SLASH")
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "file" => TrailingSlashMode::File,
+                _ => TrailingSlashMode::Directory,
+            };
+            let concurrency = std::env::var("YAV_EXPORT_JOBS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(8);
+            let generate_sitemap = std::env::var("YAV_EXPORT_NO_SITEMAP")
+                .map(|v| v != "1" && !v.eq_ignore_ascii_case("true"))
+                .unwrap_or(true);
+
+            let opts = ExportOptions {
+                base_url,
+                minify,
+                trailing_slash,
+                concurrency,
+                generate_sitemap,
+            };
+            let report = self.export_static_with_options(&export_dir, &opts).await?;
+            if let Ok(report_path) = std::env::var("YAV_EXPORT_REPORT") {
+                if let Ok(json) = serde_json::to_string_pretty(&report) {
+                    let _ = std::fs::write(report_path, json);
+                }
+            }
             return Ok(());
         }
 
@@ -1775,6 +2365,63 @@ impl YavApp {
         let shutdown_signal = default_shutdown_signal();
         self.serve_with_shutdown(shutdown_signal).await
     }
+
+    /// Execute a single HTTP request directly against this [`YavApp`] in memory
+    /// without binding a TCP listener or opening a network socket.
+    pub async fn dispatch_in_process(
+        self,
+        method: Method,
+        uri: &str,
+        headers: &[(String, String)],
+        body: Vec<u8>,
+    ) -> Result<InProcessResponse, String> {
+        let router = self.into_router();
+        dispatch_router(&router, method, uri, headers, body).await
+    }
+}
+
+/// Transport-agnostic HTTP response returned by [`YavApp::dispatch_in_process`] and [`dispatch_router`].
+#[derive(Debug, Clone)]
+pub struct InProcessResponse {
+    pub status: axum::http::StatusCode,
+    pub headers: axum::http::HeaderMap,
+    pub body: Vec<u8>,
+}
+
+/// Execute an in-memory HTTP request against a built Axum [`Router`] without opening a TCP socket.
+pub async fn dispatch_router(
+    router: &Router,
+    method: Method,
+    uri: &str,
+    headers: &[(String, String)],
+    body: Vec<u8>,
+) -> Result<InProcessResponse, String> {
+    use tower::ServiceExt as _;
+
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+    let req = builder
+        .body(axum::body::Body::from(body))
+        .map_err(|e| format!("Failed to build in-process request: {e}"))?;
+
+    let resp = router
+        .clone()
+        .oneshot(req)
+        .await
+        .map_err(|e| format!("In-process dispatch error: {e}"))?;
+    let status = resp.status();
+    let resp_headers = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024 * 1024)
+        .await
+        .map_err(|e| format!("Failed to read in-process response body: {e}"))?;
+
+    Ok(InProcessResponse {
+        status,
+        headers: resp_headers,
+        body: bytes.to_vec(),
+    })
 }
 
 async fn default_shutdown_signal() {
@@ -2456,5 +3103,175 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&body_put[..], b"updated:77");
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_in_process_and_error_boundary() {
+        let app = YavApp::new()
+            .get("/hello", || async {
+                html_response(StatusCode::OK, "<h1>Hello in-process</h1>")
+            })
+            .route(
+                "/boom",
+                Method::GET,
+                BoxedHandler::from_zero_arg(|| async {
+                    html_response(StatusCode::INTERNAL_SERVER_ERROR, "raw panic")
+                })
+                .with_error_boundary(|status| {
+                    html_response(status, format!("Handled error: {}", status.as_u16()))
+                }),
+            );
+
+        let router = app.into_router();
+        let ok = dispatch_router(&router, Method::GET, "/hello", &[], Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(ok.status, StatusCode::OK);
+        assert_eq!(
+            std::str::from_utf8(&ok.body).unwrap(),
+            "<h1>Hello in-process</h1>"
+        );
+
+        let boom = dispatch_router(&router, Method::GET, "/boom", &[], Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(boom.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            std::str::from_utf8(&boom.body).unwrap(),
+            "Handled error: 500"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_with_streaming_loading_emits_shell_and_resolved_chunk() {
+        let handler = BoxedHandler::from_zero_arg(|| async {
+            html_response(StatusCode::OK, "<main>Loaded Data</main>")
+        })
+        .with_streaming_loading(|| {
+            yav_core::Node::Element(
+                yav_core::Element::new("div").child(yav_core::Node::text("Loading skeleton...")),
+            )
+        });
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/slow")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = handler.call(req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = std::str::from_utf8(&bytes).unwrap();
+        assert!(body.contains("Loading skeleton..."));
+        assert!(body.contains("<main>Loaded Data</main>"));
+        assert!(body.contains("yav-loading-root"));
+    }
+
+    #[tokio::test]
+    async fn test_export_static_with_csrf_dynamic_paths_custom_seo_and_skip_non_html() {
+        #[derive(Clone)]
+        struct SiteTitle(String);
+
+        let dir = std::env::temp_dir().join(format!("yav_ssg_adv_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let app = YavApp::new()
+            .state(SiteTitle("Yav Native SEO".to_string()))
+            .seo(
+                crate::seo::SiteSeo::new("https://yav.rs")
+                    .site_name("Yav Studio")
+                    .title_template("%s | Yav Studio")
+                    .default_description("Fast Rust SSR & SSG"),
+            )
+            .get("/", || async {
+                let st = yav_core::use_state::<SiteTitle>().unwrap();
+                crate::handler::HtmlPage::new(yav_core::Node::Element(
+                    yav_core::Element::new("h1").child(yav_core::Node::text(st.0)),
+                ))
+                .title("Home")
+            })
+            .get_with("/dashboard", |csrf: crate::forms::CsrfToken| async move {
+                crate::handler::HtmlPage::new(yav_core::Node::text(csrf.as_str()))
+                    .title("Dashboard")
+                    .noindex()
+            })
+            .get("/blog/:slug", |req: Request| async move {
+                let ctx = crate::action::RouteContext::from_request(&req);
+                let slug = ctx.param("slug").unwrap_or("unknown").to_string();
+                crate::handler::HtmlPage::new(yav_core::Node::text(format!("Post: {slug}")))
+                    .title(format!("Post {slug}"))
+            })
+            .static_paths("/blog/:slug", || async {
+                vec![static_param("slug", "rust-ssg")]
+            })
+            .get("/redirect-me", || async { crate::handler::redirect("/") })
+            .get("/api/raw", || async {
+                crate::handler::json_response(StatusCode::OK, &serde_json::json!({"ok": true}))
+            })
+            .get("/sitemap.xml", || async {
+                crate::seo::Sitemap::new()
+                    .add(crate::seo::SitemapEntry::new("https://yav.rs/custom"))
+            })
+            .get("/robots.txt", || async {
+                crate::seo::RobotsTxt::new()
+                    .user_agent("*", ["/"], ["/dashboard"])
+                    .sitemap("https://yav.rs/sitemap.xml")
+            })
+            .not_found_handler(|| async {
+                let st = yav_core::use_state::<SiteTitle>().unwrap();
+                crate::handler::HtmlPage::new(yav_core::Node::text(format!("404 on {}", st.0)))
+                    .status(StatusCode::NOT_FOUND)
+                    .title("Not Found")
+            });
+
+        let report = app
+            .export_static_with_options(&dir, &ExportOptions::new("https://yav.rs"))
+            .await
+            .expect("export_static_with_options succeeds");
+
+        assert!(report.exported_routes.contains(&"/".to_string()));
+        assert!(report.exported_routes.contains(&"/dashboard".to_string()));
+        assert!(report
+            .exported_routes
+            .contains(&"/blog/rust-ssg".to_string()));
+        assert!(!report.exported_routes.contains(&"/redirect-me".to_string()));
+        assert!(!report.exported_routes.contains(&"/api/raw".to_string()));
+        assert!(report.wrote_404);
+        assert!(report.custom_sitemap_written);
+        assert!(report.custom_robots_written);
+
+        // Home page has auto-injected canonical, title template, OG tags
+        let index_html = std::fs::read_to_string(dir.join("index.html")).unwrap();
+        assert!(index_html.contains("<title>Home | Yav Studio</title>"));
+        assert!(index_html.contains(r#"<link rel="canonical" href="https://yav.rs/" />"#));
+        assert!(index_html.contains(r#"<meta property="og:site_name" content="Yav Studio" />"#));
+
+        // CsrfToken extractor succeeded without 500 error
+        let dash_html = std::fs::read_to_string(dir.join("dashboard/index.html")).unwrap();
+        assert!(!dash_html.contains("Session middleware missing"));
+        assert!(dash_html.contains("noindex"));
+
+        // Dynamic route was rendered with RouteParams
+        let blog_html = std::fs::read_to_string(dir.join("blog/rust-ssg/index.html")).unwrap();
+        assert!(blog_html.contains("Post: rust-ssg"));
+
+        // Custom sitemap.xml and robots.txt were written as files, NOT directories!
+        assert!(dir.join("sitemap.xml").is_file());
+        assert!(dir.join("robots.txt").is_file());
+        assert!(std::fs::read_to_string(dir.join("sitemap.xml"))
+            .unwrap()
+            .contains("https://yav.rs/custom"));
+
+        // Redirect and non-HTML JSON endpoint were cleanly skipped
+        assert!(!dir.join("redirect-me/index.html").exists());
+        assert!(!dir.join("api/raw/index.html").exists());
+
+        // 404 had state injected
+        let nf_html = std::fs::read_to_string(dir.join("404.html")).unwrap();
+        assert!(nf_html.contains("404 on Yav Native SEO"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

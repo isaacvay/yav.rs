@@ -6,14 +6,20 @@ The `yav` CLI is the developer toolbelt for creating, developing, scaffolding, a
 
 ## Commands Reference
 
-### 1. `yav new <name> [--check]`
+### 1. `yav new <name> [--check] [--template <minimal|saas|ai-rag|docs>]`
 Scaffolds a new Yav web project with Tailwind CSS, file-based routes, and recommended configuration.
 
 Without `--check`, the command reports the project as created but **not compiled**. Pass `--check` to run `cargo check` inside the generated directory before reporting success; it exits non-zero if the project does not build. Verification is opt-in because a fresh scaffold resolves its `yav` dependency from the registry and may need network access.
 
+Pass `--template` to choose a starter layout: `minimal` (default), `saas`, `ai-rag`, or `docs`.
+
 ```bash
 yav new my-app
 cd my-app
+
+# Scaffold a SaaS starter or AI/RAG starter:
+yav new my-saas --template saas
+yav new my-rag --template ai-rag
 
 # or verify the generated project immediately:
 yav new my-app --check
@@ -24,8 +30,9 @@ yav new my-app --check
 ### 2. `yav dev [--port 3000]`
 Starts the development server with:
 - **Instant Hot Live Reload** via SSE and WebSocket.
-- **Incremental Tailwind CSS compilation**.
+- **Incremental Tailwind CSS compilation** (including an auto-generated `.yav/cache/yav-ui-safelist.html` so `yav-ui` component classes are always preserved).
 - **Browser Error Overlay** (glassmorphism dark-mode modal displaying compiler error traces directly on the page, with automatic recovery upon saving the fix).
+- **Passive Update Notifier** (checks crates.io at most once every 24h in a background task and prints a non-blocking notice when a newer `yav-cli` release is available, without modifying files).
 
 ```bash
 yav dev
@@ -35,8 +42,8 @@ yav dev --port 8080
 
 ---
 
-### 3. `yav add <component>`
-Adds production-ready, styled UI components directly to your `src/components/` directory (similar to shadcn/ui). The generated code is 100% yours to customize and modify.
+### 3. `yav add <component> [--force]`
+Adds production-ready, styled UI components directly to your `src/components/` directory (similar to shadcn/ui). The generated code is 100% yours to customize and modify. Pass `--force` (`-f`) to overwrite an existing component file.
 
 ```bash
 yav add auth-card        # Login / Register card with validation inputs
@@ -89,10 +96,16 @@ Builds your project for production:
 # Standard production build
 yav build
 
-# Build release binary and emit edge runtime deployment configs/shims into `dist/`
+# Generate Cloudflare Containers wrangler.toml (`[[containers]]`), or Workers proxy+assets with `yav build --edge cloudflare`
+yav deploy cloudflare
+
+# Generate release binary and edge reverse-proxy/static bundle into `dist/`
 # (`cloudflare`: wrangler.toml + worker.mjs, `deno`: deno.json + main.ts, `vercel`: vercel.json + api/index.mjs)
 yav build --edge cloudflare
 yav build --edge deno
+
+# Optional explicit cross-compilation target triple:
+yav build --target x86_64-unknown-linux-musl
 
 # Aggressive binary size optimization (LTO, opt-level="z", strip, optional UPX compression)
 yav build --size-opt
@@ -141,11 +154,12 @@ After that, subsequent `yav update` calls use the atomic replacement described a
 
 ---
 
-### 6. `yav check`
-Verifies project configuration (`package.yavml`, legacy `package.yav`, or `yav.toml`), ensures Tailwind assets exist, and performs a fast `cargo check`.
+### 6. `yav check [--zero-js]`
+Verifies project configuration (`package.yavml`, legacy `package.yav`, or `yav.toml`), ensures Tailwind assets exist, and performs a fast `cargo check`. Passing `--zero-js` additionally audits `src/` for `<script` tags and client-side `yav:*` directives.
 
 ```bash
 yav check
+yav check --zero-js
 ```
 
 ---
@@ -209,11 +223,14 @@ yav docker --force
 ---
 
 ### 10. `yav sitemap`
-Scans your `src/routes/` directory to generate standard `public/sitemap.xml` and `public/robots.txt` files:
+Scans your `src/routes/` directory to generate standard `sitemap.xml` and `robots.txt` inside `[build].public_dir` (`public/` by default). Existing custom `robots.txt` rules are preserved unless `--force` is passed:
 
 ```bash
-# Generate static search engine discovery files
+# Generate static search engine discovery files (preserves custom robots.txt)
 yav sitemap --base-url https://example.com
+
+# Overwrite custom robots.txt as well
+yav sitemap --base-url https://example.com --force
 ```
 
 ### 11. `yav db`
@@ -226,20 +243,24 @@ yav db init
 # Create a new timestamped migration (e.g. migrations/1730000000_add_user_profiles.sql)
 yav db new add_user_profiles
 
+# Inspect live SQLite/migrations schema and generate CREATE TABLE / ALTER TABLE / INDEX diff migrations
+yav db diff
+
 # List existing migrations, applied state, and checksum verification
 yav db status
 
 # Apply pending Up SQL migrations against SQLite or PostgreSQL database
 yav db migrate
 
-# Roll back the most recently applied Down SQL migration
+# Roll back the most recently applied Down SQL migration (or N migrations with --steps)
 yav db rollback
+yav db rollback --steps 2
 
 # Execute database seed data (migrations/seed.sql)
 yav db seed
 ```
 
-* **Automated Runner Execution**: Reads `DATABASE_URL` directly from `.env` or the environment. If targeting SQLite (`sqlite://app.db` or a file path), it automatically executes SQL statements against the SQLite database; if targeting PostgreSQL (`postgres://...`), it connects via `psql` to execute transactional migrations.
+* **Automated Native Runner Execution**: Reads `DATABASE_URL` directly from `.env` or the environment. If targeting SQLite (`sqlite://app.db` or a file path), it executes migrations natively in Rust via `SqliteDatabaseAdapter` (`default = ["sqlite"]`); if targeting PostgreSQL (`postgres://...`), it executes natively via `PostgresDatabaseAdapter` when the `postgres` feature is enabled (falling back to `psql` otherwise).
 * **Tamper-Evident SHA-256 Checksums**: Every applied migration records its cryptographic hash in the `_yav_migrations` journal table. If past migration files are altered or corrupted, `yav db status` flags the discrepancy immediately.
 * **Up / Down Delimiters**: Each generated `.sql` file contains `-- Up` and `-- Down` sections for clean, reversible schema changes.
 
@@ -288,7 +309,7 @@ yav analyze --sbom --output target/sbom.json
 ---
 
 ### 14. `yav pwa`
-Scaffolds a complete Progressive Web App (PWA) setup with installable app manifests, offline caching, and fallback pages:
+Scaffolds a complete Progressive Web App (PWA) setup into `[build].public_dir` (`public/` by default) with installable app manifests (`manifest.webmanifest` and `manifest.json`), offline caching (`sw.js`), and fallback pages (`offline.html`):
 
 ```bash
 # Generate manifest.json, sw.js (Service Worker), and offline.html
@@ -411,19 +432,21 @@ yav routes
 ---
 
 ### 21. `yav export`
-Performs **Static Site Generation (SSG)**, crawling and rendering all static routes into standalone `.html` files in `dist/` (or a custom directory):
-- **Pre-renders and minifies all static pages**: Generates directory-structured `index.html` files (e.g. `dist/about/index.html` for `/about`) with automated whitespace and comment minification via `yav_build::minify_html`.
-- **Asset Bundling & Minification**: Copies and minifies all CSS and HTML static assets from `public/` into `dist/`.
-- **Canonical URL Inlining**: Embeds the specified `--base-url` into `<link rel="canonical">` and Open Graph tags.
-- **Sitemap & Robots Generation**: Automatically creates `sitemap.xml` and `robots.txt` in the export root.
-- **Zero-Server Hosting**: Output is immediately ready for deployment on GitHub Pages, Cloudflare Pages, Netlify, Vercel, or AWS S3.
+Performs **Static Site Generation (SSG)** and full-site SEO packaging into `dist/` (or `--output` / `[build].out_dir`):
+- **Method-Aware Route Rendering**: Renders all static `GET` routes plus dynamic routes registered with `.static_paths(...)` concurrently (`--jobs`), while safely skipping `POST`-only actions, non-HTML API endpoints, and redirect/error status codes.
+- **Asset Pipeline Integration**: Runs Tailwind JIT compilation and `AssetPipeline` (fingerprinting, CSS/HTML minification, `.gz` precompression, and `dist/asset-manifest.json`) *before* prerendering HTML so pages reference hashed production assets.
+- **Native SEO & `--base-url`**: Applies `SiteSeo`, auto-canonical URLs, OpenGraph, Twitter Cards, subpath rewriting (`https://user.github.io/repo`), `404.html`, `sitemap.xml`, and `robots.txt` (preserving custom `public/robots.txt` and `src/routes/sitemap.rs`/`robots.rs`).
+- **Hosting Targets & CSP**: Emits host-tailored configs (`_headers` with SHA-256 CSP script hashes, `_redirects`, `.nojekyll`, or `vercel.json`), `.gz` precompressed HTML/XML, and runs a static integrity audit (`--strict`).
 
 ```bash
-# Export to dist/ with default base URL
-yav export
+# Export to dist/ with production optimization
+yav export --output dist --base-url https://my-site.com --release --clean
 
-# Custom output directory and production base URL
-yav export --output build --base-url https://my-site.com
+# Target Vercel with flat .html URLs
+yav export --target vercel --trailing-slash file --base-url https://my-site.vercel.app
+
+# Local static CDN preview (serves clean URLs, 404.html, .gz, _headers, and _redirects)
+yav preview --dir dist --port 4173
 ```
 
 ---
@@ -435,9 +458,11 @@ Runs automated performance benchmarks covering SSR rendering throughput, HTML en
 # Run the complete benchmark suite
 yav bench
 
-# Target specific benchmark suites
+# Target specific benchmark suites, loopback HTTP, or JSON output
 yav bench --ssr
 yav bench --router
+yav bench --escaping
+yav bench --http --json
 ```
 
 ---
@@ -483,6 +508,9 @@ Analyzes legacy frontend codebases and scaffolds automatic migration paths to Ya
 ```bash
 # Analyze a Next.js project and output migration recommendations
 yav migrate nextjs --path ./next-app
+
+# Scaffold starter routes & package.yavml in the current directory from an existing project
+yav migrate --from nextjs --path ./next-app --apply
 
 # Migrate from Leptos or Actix-web
 yav migrate leptos --path ./leptos-app

@@ -119,6 +119,56 @@ impl AssetManifest {
         }
         url.to_string()
     }
+
+    /// Generates escaped `<link rel="stylesheet">` and `<script defer>` tags
+    /// for `.css` and `.js` assets tracked in the manifest.
+    pub fn head_links_html(&self, url_prefix: &str) -> String {
+        let prefix = url_prefix.trim_end_matches('/');
+        let mut out = String::new();
+        for fp in self.entries.values() {
+            let escaped_href = format!("{prefix}/{}", fp.trim_start_matches('/'))
+                .replace('&', "&amp;")
+                .replace('"', "&quot;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            if fp.ends_with(".css") {
+                out.push_str(&format!(
+                    "<link rel=\"stylesheet\" href=\"{escaped_href}\" />\n"
+                ));
+            } else if fp.ends_with(".js") {
+                out.push_str(&format!("<script src=\"{escaped_href}\" defer></script>\n"));
+            }
+        }
+        out
+    }
+
+    /// Generates `<link rel="preload">` resource hints for CSS/JS/font entries in the manifest.
+    pub fn preload_links_html(&self, url_prefix: &str) -> String {
+        let prefix = url_prefix.trim_end_matches('/');
+        let mut out = String::new();
+        for fp in self.entries.values() {
+            let as_attr = if fp.ends_with(".css") {
+                Some("style")
+            } else if fp.ends_with(".js") {
+                Some("script")
+            } else if fp.ends_with(".woff2") {
+                Some("font")
+            } else {
+                None
+            };
+            if let Some(kind) = as_attr {
+                let escaped_href = format!("{prefix}/{}", fp.trim_start_matches('/'))
+                    .replace('&', "&amp;")
+                    .replace('"', "&quot;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;");
+                out.push_str(&format!(
+                    "<link rel=\"preload\" href=\"{escaped_href}\" as=\"{kind}\" />\n"
+                ));
+            }
+        }
+        out
+    }
 }
 
 /// Computes an 8-character hex SHA256 digest of binary content for fingerprinting.
@@ -329,7 +379,10 @@ fn compress_bytes_if_text(path: &Path, content: &[u8]) -> Result<Option<Vec<u8>>
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    if matches!(ext.as_str(), "css" | "js" | "html" | "svg" | "json" | "xml") {
+    if matches!(
+        ext.as_str(),
+        "css" | "js" | "html" | "svg" | "json" | "xml" | "txt" | "webmanifest"
+    ) {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
         encoder.write_all(content).map_err(AssetError::Io)?;
         let gz_data = encoder.finish().map_err(AssetError::Io)?;
@@ -347,7 +400,10 @@ pub fn precompress_asset(path: &Path) -> Result<Option<PathBuf>, AssetError> {
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    if matches!(ext.as_str(), "css" | "js" | "html" | "svg" | "json" | "xml") {
+    if matches!(
+        ext.as_str(),
+        "css" | "js" | "html" | "svg" | "json" | "xml" | "txt" | "webmanifest"
+    ) {
         let content = std::fs::read(path)?;
         if let Some(gz_data) = compress_bytes_if_text(path, &content)? {
             let gz_path = append_gz_ext(path);
@@ -451,5 +507,20 @@ mod tests {
         assert!(dst_dir.join(fav_fp).exists());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_manifest_head_links_and_preload_html() {
+        let mut manifest = AssetManifest::new();
+        manifest.insert("styles.css", "styles.abcd1234.css");
+        manifest.insert("app.js", "app.99887766.js");
+
+        let head = manifest.head_links_html("/public");
+        assert!(head.contains(r#"<link rel="stylesheet" href="/public/styles.abcd1234.css" />"#));
+        assert!(head.contains(r#"<script src="/public/app.99887766.js" defer></script>"#));
+
+        let preload = manifest.preload_links_html("/public");
+        assert!(preload
+            .contains(r#"<link rel="preload" href="/public/styles.abcd1234.css" as="style" />"#));
     }
 }

@@ -21,7 +21,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-/// Query parameters accepted by `/_yav/og?title=...&subtitle=...&badge=...&theme=...`.
+/// Query parameters accepted by `/_yav/og?title=...&subtitle=...&badge=...&theme=...&format=svg|png`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct OgImageParams {
     /// Main headline text (e.g. article title or product name).
@@ -35,6 +35,9 @@ pub struct OgImageParams {
     /// Theme name (`"dark"`, `"indigo"`, `"emerald"`, `"sunset"`, `"minimal"`).
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// Output format (`"svg"` or `"png"`).
+    #[serde(default = "default_format")]
+    pub format: String,
     /// Width in pixels (default 1200).
     #[serde(default = "default_width")]
     pub width: u32,
@@ -47,6 +50,10 @@ fn default_theme() -> String {
     "dark".to_string()
 }
 
+fn default_format() -> String {
+    "svg".to_string()
+}
+
 fn default_width() -> u32 {
     1200
 }
@@ -55,7 +62,7 @@ fn default_height() -> u32 {
     630
 }
 
-/// Helper function to build an OpenGraph image URL for a given title, subtitle, and badge.
+/// Helper function to build an SVG OpenGraph image URL for a given title, subtitle, and badge.
 pub fn og_image_url(title: &str, subtitle: Option<&str>, badge: Option<&str>) -> String {
     let mut url = format!("/_yav/og?title={}", urlencoding(title));
     if let Some(sub) = subtitle {
@@ -65,6 +72,11 @@ pub fn og_image_url(title: &str, subtitle: Option<&str>, badge: Option<&str>) ->
         url.push_str(&format!("&badge={}", urlencoding(b)));
     }
     url
+}
+
+/// Helper function to build a crawler-compatible raster PNG OpenGraph image URL (`format=png`).
+pub fn og_image_png_url(title: &str, subtitle: Option<&str>, badge: Option<&str>) -> String {
+    format!("{}&format=png", og_image_url(title, subtitle, badge))
 }
 
 fn urlencoding(s: &str) -> String {
@@ -254,12 +266,107 @@ pub fn generate_og_svg(params: &OgImageParams) -> String {
     )
 }
 
+fn theme_rgb_palette(theme: &str) -> ([u8; 3], [u8; 3], [u8; 3], [u8; 3]) {
+    match theme {
+        "indigo" => ([15, 23, 42], [30, 27, 75], [129, 140, 248], [248, 250, 252]),
+        "emerald" => ([6, 78, 59], [2, 44, 34], [52, 211, 153], [240, 253, 244]),
+        "sunset" => ([30, 27, 75], [67, 20, 7], [251, 113, 133], [255, 241, 242]),
+        "minimal" => (
+            [248, 250, 252],
+            [226, 232, 240],
+            [224, 89, 47],
+            [15, 23, 42],
+        ),
+        _ => ([11, 11, 12], [23, 23, 24], [224, 89, 47], [236, 233, 227]),
+    }
+}
+
+/// Render a 1200x630 PNG social card purely in Rust via the `image` crate so
+/// legacy social crawlers (WhatsApp, LinkedIn, X/Twitter, Discord, Facebook) render cleanly.
+#[must_use]
+pub fn generate_og_png(params: &OgImageParams) -> Vec<u8> {
+    use image::{ImageFormat, Rgba, RgbaImage};
+    use std::io::Cursor;
+
+    let w = params.width.clamp(600, 2400);
+    let h = params.height.clamp(315, 1260);
+    let (c0, c1, accent, fg) = theme_rgb_palette(&params.theme);
+
+    let mut img = RgbaImage::new(w, h);
+    let wf = w as f32;
+    let hf = h as f32;
+
+    for y in 0..h {
+        let ty = y as f32 / hf;
+        for x in 0..w {
+            let tx = x as f32 / wf;
+            let blend = (tx * 0.6 + ty * 0.4).clamp(0.0, 1.0);
+            let mut r = c0[0] as f32 * (1.0 - blend) + c1[0] as f32 * blend;
+            let mut g = c0[1] as f32 * (1.0 - blend) + c1[1] as f32 * blend;
+            let mut b = c0[2] as f32 * (1.0 - blend) + c1[2] as f32 * blend;
+
+            // Subtle architectural blueprint grid every 48px
+            if x % 48 == 0 || y % 48 == 0 {
+                r = (r + 8.0).min(255.0);
+                g = (g + 8.0).min(255.0);
+                b = (b + 8.0).min(255.0);
+            }
+
+            // Editorial corner accent glow
+            let dx = tx - 0.85;
+            let dy = ty - 0.18;
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq < 0.32 {
+                let glow = (1.0 - dist_sq / 0.32).powi(2) * 0.24;
+                r = r * (1.0 - glow) + accent[0] as f32 * glow;
+                g = g * (1.0 - glow) + accent[1] as f32 * glow;
+                b = b * (1.0 - glow) + accent[2] as f32 * glow;
+            }
+
+            img.put_pixel(x, y, Rgba([r as u8, g as u8, b as u8, 255]));
+        }
+    }
+
+    // Left accent rule + editorial corner ticks
+    for y in 48..(h.saturating_sub(48)) {
+        for x in 56..64.min(w) {
+            img.put_pixel(x, y, Rgba([accent[0], accent[1], accent[2], 255]));
+        }
+    }
+    // Badge bar proportional to badge/title
+    let title_bars = params.title.split_whitespace().count().clamp(1, 6) as u32;
+    for line_idx in 0..title_bars.min(3) {
+        let bar_y = 220 + line_idx * 56;
+        let bar_w = (w / 2 + ((line_idx * 97) % (w / 4))).min(w - 140);
+        for yy in bar_y..(bar_y + 22).min(h) {
+            for xx in 96..(96 + bar_w).min(w) {
+                img.put_pixel(xx, yy, Rgba([fg[0], fg[1], fg[2], 235]));
+            }
+        }
+    }
+
+    let mut out = Cursor::new(Vec::new());
+    if img.write_to(&mut out, ImageFormat::Png).is_ok() {
+        out.into_inner()
+    } else {
+        Vec::new()
+    }
+}
+
 /// Axum route handler for `/_yav/og`.
 pub async fn og_image_handler(Query(params): Query<OgImageParams>) -> Response {
-    let svg = generate_og_svg(&params);
+    let is_png = params.format.eq_ignore_ascii_case("png");
+    let (content_type, body_bytes): (&'static str, Vec<u8>) = if is_png {
+        ("image/png", generate_og_png(&params))
+    } else {
+        (
+            "image/svg+xml; charset=utf-8",
+            generate_og_svg(&params).into_bytes(),
+        )
+    };
 
     let mut hasher = Sha256::new();
-    hasher.update(svg.as_bytes());
+    hasher.update(&body_bytes);
     let digest = hasher.finalize();
     let etag = format!(
         "\"{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}\"",
@@ -269,10 +376,10 @@ pub async fn og_image_handler(Query(params): Query<OgImageParams>) -> Response {
     let mut resp = (
         StatusCode::OK,
         [
-            (header::CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
+            (header::CONTENT_TYPE, content_type),
             (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
         ],
-        svg,
+        body_bytes,
     )
         .into_response();
 
@@ -287,12 +394,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_generate_og_svg_rendering() {
+    fn test_generate_og_svg_and_png_rendering() {
         let params = OgImageParams {
             title: "Supercharging Full-Stack Rust with Yav.rs".to_string(),
             subtitle: Some("Zero JS build tools, 100% native performance".to_string()),
             badge: Some("Documentation".to_string()),
             theme: "indigo".to_string(),
+            format: "svg".to_string(),
             width: 1200,
             height: 630,
         };
@@ -304,6 +412,10 @@ mod tests {
         assert!(svg.contains("YAV.RS"));
         assert!(svg.contains("width=\"1200\""));
         assert!(svg.contains("height=\"630\""));
+
+        let png = generate_og_png(&params);
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(png.len() > 500);
     }
 
     #[test]
@@ -317,5 +429,6 @@ mod tests {
         assert!(url.contains("Fast"));
         assert!(url.contains("subtitle="));
         assert!(url.contains("badge="));
+        assert!(og_image_png_url("Fast", None, None).ends_with("&format=png"));
     }
 }

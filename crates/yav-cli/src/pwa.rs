@@ -1,19 +1,21 @@
 //! Progressive Web App (PWA) scaffolding command (`yav pwa`).
 //!
-//! Generates `public/manifest.json`, `public/sw.js` (Service Worker),
-//! `public/offline.html`, and scalable PWA icons.
+//! Generates `manifest.webmanifest` + `manifest.json`, `sw.js` (Service Worker),
+//! `offline.html`, and scalable PWA icons inside `[build].public_dir` (default `public/`).
 
 use std::fs;
 use std::path::Path;
 use yav_build::manifest::PackageYav;
+use yav_build::pwa::{generate_service_worker, PwaConfig};
 
 /// Executes the `yav pwa` command.
 pub fn run(force: bool) -> Result<(), Box<dyn std::error::Error>> {
     let root = Path::new(".");
-    let public_dir = root.join("public");
+    let manifest = PackageYav::discover_in(root).unwrap_or_default();
+    let public_rel = manifest.build.public_dir.trim_end_matches('/');
+    let public_dir = root.join(public_rel);
     fs::create_dir_all(&public_dir)?;
 
-    let manifest = PackageYav::discover_in(root).unwrap_or_default();
     let app_name = if !manifest.pwa.name.is_empty() {
         manifest.pwa.name.clone()
     } else {
@@ -29,111 +31,68 @@ pub fn run(force: bool) -> Result<(), Box<dyn std::error::Error>> {
     let display = manifest.pwa.display;
     let start_url = manifest.pwa.start_url;
 
-    // 1. Generate public/manifest.json
-    let manifest_path = public_dir.join("manifest.json");
-    if manifest_path.exists() && !force {
-        println!("ℹ️  `public/manifest.json` already exists (use --force to overwrite).");
-    } else {
-        let manifest_value = serde_json::json!({
-            "name": app_name,
-            "short_name": short_name,
-            "description": manifest.package.description,
-            "start_url": start_url,
-            "display": display,
-            "background_color": bg_color,
-            "theme_color": theme_color,
-            "orientation": "any",
-            "icons": [
-                {
-                    "src": "/public/icon-192.svg",
-                    "sizes": "192x192",
-                    "type": "image/svg+xml",
-                    "purpose": "any maskable"
-                },
-                {
-                    "src": "/public/icon-512.svg",
-                    "sizes": "512x512",
-                    "type": "image/svg+xml",
-                    "purpose": "any maskable"
-                }
-            ]
-        });
-        let manifest_json = serde_json::to_string_pretty(&manifest_value)?;
-        fs::write(&manifest_path, manifest_json)?;
-        println!("✔ Generated \x1b[1;32mpublic/manifest.json\x1b[0m");
+    // 1. Generate W3C manifest.webmanifest and compatibility manifest.json
+    let manifest_value = serde_json::json!({
+        "name": app_name,
+        "short_name": short_name,
+        "description": manifest.package.description,
+        "start_url": start_url,
+        "display": display,
+        "background_color": bg_color,
+        "theme_color": theme_color,
+        "orientation": "any",
+        "icons": [
+            {
+                "src": "/icon-192.svg",
+                "sizes": "192x192",
+                "type": "image/svg+xml",
+                "purpose": "any maskable"
+            },
+            {
+                "src": "/icon-512.svg",
+                "sizes": "512x512",
+                "type": "image/svg+xml",
+                "purpose": "any maskable"
+            }
+        ]
+    });
+    let manifest_json = serde_json::to_string_pretty(&manifest_value)?;
+    for name in ["manifest.webmanifest", "manifest.json"] {
+        let m_path = public_dir.join(name);
+        if m_path.exists() && !force {
+            println!("ℹ️  `{public_rel}/{name}` already exists (use --force to overwrite).");
+        } else {
+            fs::write(&m_path, &manifest_json)?;
+            println!("✔ Generated \x1b[1;32m{public_rel}/{name}\x1b[0m");
+        }
     }
 
-    // 2. Generate public/sw.js
+    // 2. Generate sw.js via shared `yav_build::pwa::generate_service_worker`
     let sw_path = public_dir.join("sw.js");
     if sw_path.exists() && !force {
-        println!("ℹ️  `public/sw.js` already exists (use --force to overwrite).");
+        println!("ℹ️  `{public_rel}/sw.js` already exists (use --force to overwrite).");
     } else {
-        let sw_js = r#"// Yav Progressive Web App Service Worker
-const CACHE_NAME = 'yav-pwa-v1';
-const PRECACHE_ASSETS = [
-  '/',
-  '/public/styles.css',
-  '/public/manifest.json',
-  '/public/offline.html',
-  '/public/favicon.ico'
-];
+        let mut pwa_cfg = PwaConfig::new(&app_name, &short_name)
+            .colors(&theme_color, &bg_color)
+            .cache_version("yav-pwa-v1");
+        pwa_cfg.description = manifest.package.description.clone();
+        pwa_cfg.display = display.clone();
+        pwa_cfg.start_url = start_url.clone();
+        pwa_cfg.offline_url = "/offline.html".to_string();
 
-self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(PRECACHE_ASSETS)).then(() => self.skipWaiting())
-  );
-});
-
-self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches.keys().then((keys) => {
-      return Promise.all(
-        keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))
-      );
-    }).then(() => self.clients.claim())
-  );
-});
-
-self.addEventListener('fetch', (event) => {
-  const req = event.request;
-  const url = new URL(req.url);
-
-  // HTML page navigation: Network-first with offline fallback
-  if (req.mode === 'navigate') {
-    event.respondWith(
-      fetch(req).catch(() => caches.match('/public/offline.html'))
-    );
-    return;
-  }
-
-  // Static assets (CSS, images, icons, fonts): Cache-first with network fallback
-  if (url.pathname.startsWith('/public/') || req.destination === 'image' || req.destination === 'style' || req.destination === 'font') {
-    event.respondWith(
-      caches.match(req).then((cached) => {
-        if (cached) return cached;
-        return fetch(req).then((res) => {
-          if (!res || res.status !== 200 || res.type !== 'basic') return res;
-          const clone = res.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(req, clone));
-          return res;
-        });
-      })
-    );
-    return;
-  }
-
-  // Default network fetch
-  event.respondWith(fetch(req));
-});
-"#;
+        let mut precache = vec!["/manifest.webmanifest", "/icon-192.svg", "/icon-512.svg"];
+        if public_dir.join("styles.css").is_file() {
+            precache.push("/styles.css");
+        }
+        let sw_js = generate_service_worker(&pwa_cfg, &precache);
         fs::write(&sw_path, sw_js)?;
-        println!("✔ Generated \x1b[1;32mpublic/sw.js\x1b[0m (Service Worker)");
+        println!("✔ Generated \x1b[1;32m{public_rel}/sw.js\x1b[0m (Service Worker)");
     }
 
-    // 3. Generate public/offline.html
+    // 3. Generate offline.html
     let offline_path = public_dir.join("offline.html");
     if offline_path.exists() && !force {
-        println!("ℹ️  `public/offline.html` already exists (use --force to overwrite).");
+        println!("ℹ️  `{public_rel}/offline.html` already exists (use --force to overwrite).");
     } else {
         let escaped_app_name = yav_core::escape_html(&app_name);
         let offline_html = format!(
@@ -211,10 +170,10 @@ self.addEventListener('fetch', (event) => {
 "#
         );
         fs::write(&offline_path, offline_html)?;
-        println!("✔ Generated \x1b[1;32mpublic/offline.html\x1b[0m (Offline Fallback)");
+        println!("✔ Generated \x1b[1;32m{public_rel}/offline.html\x1b[0m (Offline Fallback)");
     }
 
-    // 4. Generate public/icon-192.svg and public/icon-512.svg
+    // 4. Generate icon-192.svg and icon-512.svg
     let icon_192_path = public_dir.join("icon-192.svg");
     let icon_512_path = public_dir.join("icon-512.svg");
     let safe_bg_color = yav_core::escape_attribute(&bg_color);
@@ -227,11 +186,11 @@ self.addEventListener('fetch', (event) => {
     );
     if !icon_192_path.exists() || force {
         fs::write(&icon_192_path, &svg_icon)?;
-        println!("✔ Generated \x1b[1;32mpublic/icon-192.svg\x1b[0m");
+        println!("✔ Generated \x1b[1;32m{public_rel}/icon-192.svg\x1b[0m");
     }
     if !icon_512_path.exists() || force {
         fs::write(&icon_512_path, &svg_icon)?;
-        println!("✔ Generated \x1b[1;32mpublic/icon-512.svg\x1b[0m");
+        println!("✔ Generated \x1b[1;32m{public_rel}/icon-512.svg\x1b[0m");
     }
 
     println!();
@@ -241,18 +200,12 @@ self.addEventListener('fetch', (event) => {
         "To activate the PWA in your application, add the following to your HTML <head> or layout:"
     );
     println!();
-    println!("  \x1b[36m<link rel=\"manifest\" href=\"/public/manifest.json\" />\x1b[0m");
+    println!("  \x1b[36m<link rel=\"manifest\" href=\"/manifest.webmanifest\" />\x1b[0m");
     println!(
         "  \x1b[36m<meta name=\"theme-color\" content=\"{}\" />\x1b[0m",
         theme_color
     );
-    println!("  \x1b[36m<script>\x1b[0m");
-    println!("  \x1b[36m  if ('serviceWorker' in navigator) {{\x1b[0m");
-    println!("  \x1b[36m    window.addEventListener('load', () => {{\x1b[0m");
-    println!("  \x1b[36m      navigator.serviceWorker.register('/public/sw.js');\x1b[0m");
-    println!("  \x1b[36m    }});\x1b[0m");
-    println!("  \x1b[36m  }}\x1b[0m");
-    println!("  \x1b[36m</script>\x1b[0m");
+    println!("  \x1b[36m{}\x1b[0m", yav_build::pwa::pwa_register_script());
     println!();
 
     Ok(())

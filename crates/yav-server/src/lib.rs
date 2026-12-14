@@ -119,7 +119,11 @@ pub use ai::{
 };
 
 // Core YavApp types
-pub use app::{AppRoute, BoxedHandler, IntoBoxedHandler, YavApp};
+pub use app::{
+    dispatch_router, static_param, AppRoute, BoxedHandler, ExportOptions, ExportReport,
+    InProcessResponse, IntoBoxedHandler, StaticParamsMap, StaticPathsProvider, TrailingSlashMode,
+    YavApp,
+};
 
 // Authentication, JWT, OAuth2/PKCE, Password Hashing & TOTP 2FA
 pub use auth::{
@@ -167,7 +171,7 @@ pub use image_opt::{
 };
 
 // Background Job Queue & Cron Scheduler
-pub use jobs::{JobId, JobInfo, JobQueue, JobStatus};
+pub use jobs::{JobId, JobInfo, JobQueue, JobStatus, PersistentJobQueue, PersistentJobRecord};
 
 // WebSockets & Real-time Fragment Broadcasting
 pub use ws::{ws_node_frame, ws_swap_frame, WsBroadcast, WsChannels};
@@ -180,8 +184,10 @@ pub use flash::{Flash, FlashLevel, FlashMessage, FLASH_COOKIE_NAME};
 
 // Form validation & server actions
 pub use forms::{
-    csrf_field, verify_csrf_token, ActionResponse, ActionResult, CsrfToken, FormData, FormErrors,
-    FromFormData, UploadedFile, CSRF_FIELD_NAME, CSRF_HEADER_NAME,
+    csrf_field, flash_form_errors, provide_form_feedback, restore_form_errors,
+    restore_form_feedback, verify_csrf_token, ActionResponse, ActionResult, CsrfToken, FormData,
+    FormErrors, FromFormData, MultipartForm, UploadedFile, ValidatedForm, CSRF_FIELD_NAME,
+    CSRF_HEADER_NAME,
 };
 
 // Response and handler helpers
@@ -196,10 +202,11 @@ pub use health::{healthz, metrics_handler, readyz, HealthStatus, MetricsSnapshot
 
 // Middleware
 pub use middleware::{
-    apply_default_security_headers, compute_etag, csrf_middleware, etag_matches, etag_middleware,
-    inject_nonce_into_html_response, request_logger_middleware, security_headers_middleware,
-    CspNonce, CsrfConfig, SecurityHeadersConfig, DEFAULT_CONTENT_SECURITY_POLICY,
-    FALLBACK_CONTENT_SECURITY_POLICY, STREAMING_NONCE_HEADER,
+    apply_default_security_headers, compute_etag, compute_inline_script_csp_hashes,
+    csrf_middleware, etag_matches, etag_middleware, inject_nonce_into_html_response,
+    request_logger_middleware, security_headers_middleware, CspNonce, CsrfConfig,
+    SecurityHeadersConfig, DEFAULT_CONTENT_SECURITY_POLICY, FALLBACK_CONTENT_SECURITY_POLICY,
+    STREAMING_NONCE_HEADER,
 };
 
 // OpenAPI & API documentation
@@ -212,7 +219,11 @@ pub use plugin::{PluginInfo, PluginRegistry, YavPlugin};
 pub use rate_limit::{RateLimitConfig, RateLimitStatus, RateLimiter};
 
 // SEO & search engine compliance
-pub use seo::{RobotsTxt, Sitemap, SitemapEntry};
+pub use seo::{
+    enrich_seo_head_tags, extract_base_subpath, extract_origin, normalize_canonical_url,
+    resolve_absolute_seo_url, rewrite_subpath_urls, RobotsTxt, SiteSeo, Sitemap, SitemapEntry,
+    SitemapIndex, SitemapIndexEntry,
+};
 
 // Cryptographically signed sessions
 pub use session::{
@@ -233,8 +244,11 @@ pub use static_files::{
 pub use streaming::{streaming_html, StreamingHtml};
 pub use suspense::Suspense;
 
-// OpenGraph dynamic SVG image generation
-pub use og::{generate_og_svg, og_image_handler, og_image_url, OgImageParams};
+// OpenGraph dynamic SVG & PNG image generation
+pub use og::{
+    generate_og_png, generate_og_svg, og_image_handler, og_image_png_url, og_image_url,
+    OgImageParams,
+};
 
 // Real-time Core Web Vitals telemetry
 pub use telemetry::{
@@ -365,6 +379,7 @@ pub mod prelude {
         stream_ui_fragment, AiTool, ChatMessage, ChatRole, CitedAnswer, Conversation, Embedder,
         LocalHashEmbedder, SemanticChunker, SourceCitation, TextChunk, ToolRegistry, VectorIndex,
     };
+    pub use crate::app::{static_param, ExportOptions, ExportReport, TrailingSlashMode};
     pub use crate::app::{AppRoute, BoxedHandler, YavApp};
     pub use crate::auth::{
         validate_oidc_id_token, AuthConfig, AuthStrategy, AuthUser, JwtClaims, JwtManager,
@@ -394,7 +409,9 @@ pub mod prelude {
     };
     pub use crate::flash::{Flash, FlashLevel, FlashMessage};
     pub use crate::forms::{
-        ActionResponse, ActionResult, CsrfToken, FormData, FormErrors, UploadedFile,
+        flash_form_errors, provide_form_feedback, restore_form_errors, restore_form_feedback,
+        ActionResponse, ActionResult, CsrfToken, FormData, FormErrors, MultipartForm, UploadedFile,
+        ValidatedForm,
     };
     pub use crate::geo::{GeoPoint, GeoPolygon, SpatialIndex, SpatialMatch};
     pub use crate::geo_ip::{extract_geo_context, GeoIpContext, TaxBreakdown, VatRule};
@@ -417,7 +434,7 @@ pub mod prelude {
         detect_image_format, parse_image_metadata, ImageFormat, ImageMetadata, RawRgbImage,
         WebPEncoder,
     };
-    pub use crate::jobs::{JobId, JobQueue, JobStatus};
+    pub use crate::jobs::{JobId, JobQueue, JobStatus, PersistentJobQueue, PersistentJobRecord};
     pub use crate::live_query::{
         global_live_queries, live_query_sse_handler, LiveEvent, LiveQueryManager,
         LiveQueryStreamParams,
@@ -427,7 +444,10 @@ pub mod prelude {
     };
     pub use crate::metrics_dashboard::{metrics_dashboard_handler, render_metrics_dashboard_html};
     pub use crate::middleware::{CsrfConfig, SecurityHeadersConfig};
-    pub use crate::og::{generate_og_svg, og_image_handler, og_image_url, OgImageParams};
+    pub use crate::og::{
+        generate_og_png, generate_og_svg, og_image_handler, og_image_png_url, og_image_url,
+        OgImageParams,
+    };
     pub use crate::openapi::{scalar_ui_handler, swagger_ui_handler, OpenApiSpec};
     pub use crate::otel::{
         global_tracer, otel_tracing_middleware, OtelTracer, SpanRecord, TraceParent,
@@ -460,7 +480,9 @@ pub mod prelude {
         csp_report_handler, global_csp_reporter, CspReporter, CspViolation, SecurityAuditReport,
         SecurityAuditor, SecurityGrade,
     };
-    pub use crate::seo::{RobotsTxt, Sitemap, SitemapEntry};
+    pub use crate::seo::{
+        RobotsTxt, SiteSeo, Sitemap, SitemapEntry, SitemapIndex, SitemapIndexEntry,
+    };
     pub use crate::session::{SameSite, Session, SessionConfig, SessionSecret};
     pub use crate::shield::{pow_client_script, Honeypot, PowChallenge, PowShield};
     pub use crate::sse::{sse_channel, sse_response, SseMsg};

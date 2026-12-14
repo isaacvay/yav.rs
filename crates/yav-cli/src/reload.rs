@@ -423,7 +423,7 @@ async fn handle_connection(
     tx: Arc<broadcast::Sender<ReloadEvent>>,
     port: u16,
 ) -> Result<(), std::io::Error> {
-    let mut buf = [0u8; 1024];
+    let mut buf = [0u8; 4096];
     let n = stream.read(&mut buf).await?;
     if n == 0 {
         return Ok(());

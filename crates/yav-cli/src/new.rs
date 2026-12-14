@@ -130,6 +130,8 @@ fingerprint = true
 [scripts]
 dev = "yav dev"
 build = "yav build"
+export = "yav export --output dist"
+preview = "yav preview --dir dist"
 test = "cargo test"
 
 [assets]
@@ -139,28 +141,43 @@ icon = "public/yav-document.png"
     );
     std::fs::write(target_dir.join("package.yavml"), package_yavml)?;
 
-    // 4. Generate src/main.rs (YavApp automatically discovers package.yavml)
-    let main_rs = r#"mod components;
+    // 4. Generate src/main.rs (YavApp automatically discovers package.yavml & native SEO)
+    let main_rs = format!(
+        r#"use yav::prelude::*;
+
+mod components;
 mod layouts;
 mod routes;
 
 #[tokio::main]
-async fn main() {
+async fn main() {{
     // Initialize tracing
     tracing_subscriber::fmt::init();
 
     // YavApp automatically loads [server] configuration from package.yavml
     // and auto_routes! discovers and registers all routes under src/routes
     let mut app = yav::server::YavApp::new().static_dir("public");
-    if let Some(port) = std::env::var("PORT").ok().and_then(|p| p.parse::<u16>().ok()) {
+    if let Some(port) = std::env::var("PORT").ok().and_then(|p| p.parse::<u16>().ok()) {{
         app = app.port(port);
-    }
-    let app = yav::auto_routes!(app);
+    }}
 
-    println!("  ➜  Local:   http://{}:{}", app.host, app.port);
+    let base_url = std::env::var("YAV_SITE_URL")
+        .or_else(|_| std::env::var("YAV_EXPORT_BASE_URL"))
+        .unwrap_or_else(|_| format!("http://{{}}:{{}}", app.host, app.port));
+
+    let site_seo = SiteSeo::new(&base_url)
+        .site_name("{name}")
+        .title_template("%s | {name}")
+        .default_description("Fast, pure-Rust SSR & static web application powered by Yav.rs.")
+        .with_home_json_ld(&JsonLd::website("{name}", &base_url, None));
+
+    let app = yav::auto_routes!(app.seo(site_seo));
+
+    println!("  ➜  Local:   http://{{}}:{{}}", app.host, app.port);
     app.serve().await.unwrap();
-}
-"#;
+}}
+"#
+    );
     std::fs::write(target_dir.join("src/main.rs"), main_rs)?;
 
     // 5. Generate src/layouts/mod.rs and src/layouts/app_layout.rs
@@ -190,7 +207,6 @@ pub fn AppLayout(props: AppLayoutProps) -> Node {
                 <link rel="preconnect" href="https://fonts.googleapis.com" />
                 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
                 <link href="https://fonts.googleapis.com/css2?family=Geist:wght@300..800&family=Geist+Mono:wght@400..700&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet" />
-                <link rel="stylesheet" href="/public/styles.css" />
             </Head>
 
             <div class="bp-grid" aria-hidden="true"></div>
@@ -210,9 +226,9 @@ pub fn AppLayout(props: AppLayoutProps) -> Node {
                         <span class="text-oxide">"02"</span>
                         <span>"Architecture"</span>
                     </a>
-                    <a href="/health" class="hover:text-paper transition-colors inline-flex items-center gap-1.5">
+                    <a href="/sitemap.xml" class="hover:text-paper transition-colors inline-flex items-center gap-1.5">
                         <span class="dot dot-ok"></span>
-                        <span>"Health JSON"</span>
+                        <span>"Sitemap XML"</span>
                     </a>
                     <a
                         href="https://github.com/isaacvay/yav.rs"
@@ -310,6 +326,7 @@ pub async fn index(_req: Request) -> yav::server::HtmlPage {
 
     yav::server::HtmlPage::new(page)
         .title("Yav — Rust Web Framework")
+        .description("Editorial Blueprint full-stack Rust SSR and static web application powered by Yav.rs.")
         .favicon("/public/favicon.svg")
 }
 "##;
@@ -374,7 +391,8 @@ pub async fn about(_req: Request) -> yav::server::HtmlPage {
     };
 
     yav::server::HtmlPage::new(page)
-        .title("Architecture — Yav")
+        .title("Architecture")
+        .description("Zero-VDOM Rust SSR architecture powered by Axum 0.8, compile-time rsx!, and standalone Tailwind CSS.")
         .favicon("/public/favicon.svg")
 }
 "##;
@@ -425,7 +443,8 @@ pub async fn not_found(_req: Request) -> yav::server::HtmlPage {
 
     yav::server::HtmlPage::new(page)
         .status(axum::http::StatusCode::NOT_FOUND)
-        .title("404 — Page Not Found | Yav")
+        .title("404 — Page Not Found")
+        .noindex()
         .favicon("/public/favicon.svg")
 }
 "##;
@@ -1145,12 +1164,30 @@ async fn verify_project_compiles(
     }
 }
 
+/// Starter project template selected via `yav new --template <name>`.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProjectTemplate {
+    /// Clean minimal SSR application (default)
+    #[default]
+    Minimal,
+    /// Multi-page SaaS starter with auth/dashboard route stubs
+    Saas,
+    /// AI & RAG streaming endpoint starter
+    AiRag,
+    /// Documentation site starter with markdown/search stubs
+    Docs,
+}
+
 /// CLI entry point for the `yav new` command.
 ///
 /// `verify` runs `cargo check` inside the generated project before reporting
 /// success. It is opt-in because a fresh scaffold resolves its `yav`
 /// dependency from the registry, which may require network access.
-pub async fn run(name: &str, verify: bool) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn run(
+    name: &str,
+    verify: bool,
+    template: ProjectTemplate,
+) -> Result<(), Box<dyn std::error::Error>> {
     validate_project_name(name).map_err(|msg| format!("Invalid project name '{name}': {msg}"))?;
 
     let target_dir = Path::new(name);
@@ -1173,8 +1210,10 @@ pub async fn run(name: &str, verify: bool) -> Result<(), Box<dyn std::error::Err
         }
     }
 
-    println!("\x1b[34mCreating new Yav project:\x1b[0m \x1b[1m{name}\x1b[0m");
-    scaffold_project(target_dir, name)?;
+    println!(
+        "\x1b[34mCreating new Yav project:\x1b[0m \x1b[1m{name}\x1b[0m \x1b[90m(template: {template:?})\x1b[0m"
+    );
+    scaffold_project_with_template(target_dir, name, template)?;
 
     if verify {
         verify_project_compiles(target_dir, None).await?;
@@ -1197,6 +1236,240 @@ pub async fn run(name: &str, verify: bool) -> Result<(), Box<dyn std::error::Err
     }
     println!("    yav dev\n");
 
+    Ok(())
+}
+
+/// Scaffolds a project using a specific [`ProjectTemplate`].
+pub fn scaffold_project_with_template(
+    target_dir: &Path,
+    name: &str,
+    template: ProjectTemplate,
+) -> Result<(), Box<dyn std::error::Error>> {
+    scaffold_project(target_dir, name)?;
+    match template {
+        ProjectTemplate::Minimal => {}
+        ProjectTemplate::Saas => {
+            std::fs::write(
+                target_dir.join("src/routes/mod.rs"),
+                "pub mod about;\npub mod dashboard;\npub mod health;\npub mod index;\npub mod not_found;\n",
+            )?;
+            std::fs::write(
+                target_dir.join("src/routes/dashboard.rs"),
+                r##"use yav::prelude::*;
+use crate::layouts::*;
+
+#[derive(Debug, Clone, FromFormData)]
+pub struct NewProjectForm {
+    #[form(required, min_length = 2)]
+    pub name: String,
+}
+
+pub async fn get(csrf: CsrfToken, session: Session) -> HtmlPage {
+    let prg = restore_form_errors(&session);
+    let err_banner = prg
+        .as_ref()
+        .and_then(|(errs, _)| errs.first("name"))
+        .map(str::to_string)
+        .unwrap_or_default();
+
+    let modal_trigger = FormModalProps {
+        id: "new-project-modal".into(),
+        trigger_label: "New Project".into(),
+        title: "Create Project".into(),
+        submit_label: "Create".into(),
+        action: "/dashboard".into(),
+        method: "post".into(),
+        csrf_token: csrf.as_str().to_string(),
+        children: vec![rsx! {
+            <div class="space-y-3">
+                <label class="block text-sm font-medium">"Project name"</label>
+                <input
+                    type="text"
+                    name="name"
+                    required
+                    placeholder="Acme Workspace"
+                    class="w-full rounded-md border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
+                />
+            </div>
+        }],
+        ..Default::default()
+    };
+
+    let palette = CommandPaletteProps {
+        id: "cmd-palette".into(),
+        placeholder: "Jump to a route or action...".into(),
+        items: vec![
+            CommandPaletteItem::new("Home", "/").shortcut("G H"),
+            CommandPaletteItem::new("Architecture", "/about").shortcut("G A"),
+        ],
+        ..Default::default()
+    };
+
+    let page = rsx! {
+        <AppLayout>
+            <div class="w-full max-w-4xl space-y-6">
+                <style>{yav::ui::theme::semantic_tokens_style()}</style>
+                <div class="flex items-center justify-between gap-4">
+                    <div>
+                        <h1 class="text-2xl font-bold">"SaaS Dashboard"</h1>
+                        <p class="text-sm text-slate-500">"Press Ctrl+K to open the command palette."</p>
+                    </div>
+                    <FormModal ..modal_trigger />
+                </div>
+                {if err_banner.is_empty() {
+                    Node::Empty
+                } else {
+                    rsx! {
+                        <div class="rounded-md border border-rose-500/40 bg-rose-500/10 p-3 text-sm text-rose-500">
+                            {err_banner}
+                        </div>
+                    }
+                }}
+                <CommandPalette ..palette />
+            </div>
+        </AppLayout>
+    };
+    HtmlPage::new(page)
+        .title("SaaS Dashboard")
+        .description("Authenticated SaaS workspace dashboard.")
+        .noindex()
+}
+
+pub async fn post(session: Session, form: FormData) -> ActionResponse {
+    match NewProjectForm::from_form(&form) {
+        Ok(_valid) => ActionResponse::redirect("/dashboard"),
+        Err(errs) => ActionResponse::redirect_with_errors("/dashboard", &session, &errs, Some(&form)),
+    }
+}
+"##,
+            )?;
+        }
+        ProjectTemplate::AiRag => {
+            std::fs::write(
+                target_dir.join("src/routes/mod.rs"),
+                "pub mod about;\npub mod chat;\npub mod health;\npub mod index;\npub mod not_found;\n",
+            )?;
+            std::fs::write(
+                target_dir.join("src/routes/chat.rs"),
+                r##"use yav::prelude::*;
+use crate::layouts::*;
+
+pub async fn get() -> HtmlPage {
+    let page = rsx! {
+        <AppLayout>
+            <div class="w-full max-w-2xl space-y-6">
+                <h1 class="text-2xl font-bold">"AI & RAG Streaming Starter"</h1>
+                <p class="text-sm text-slate-500">
+                    "Backed by SemanticChunker, VectorIndex, and server-sent event streams."
+                </p>
+                <form action="/chat" method="post" class="space-y-3">
+                    <textarea
+                        name="prompt"
+                        rows="3"
+                        placeholder="Ask about your indexed Rust docs..."
+                        class="w-full rounded-md border border-slate-300 p-3 text-sm dark:border-slate-700 dark:bg-slate-900"
+                    ></textarea>
+                    <button type="submit" class="rounded-md bg-indigo-600 px-4 py-2 text-sm text-white">
+                        "Ask Assistant"
+                    </button>
+                </form>
+            </div>
+        </AppLayout>
+    };
+    HtmlPage::new(page)
+        .title("AI Chat")
+        .description("Pure-Rust AI & RAG streaming assistant powered by SemanticChunker and VectorIndex.")
+}
+
+pub async fn post(form: FormData) -> impl axum::response::IntoResponse {
+    let prompt = form.get("prompt").unwrap_or("Hello from Yav AI").to_string();
+    let mut index = VectorIndex::new();
+    let chunks = SemanticChunker::new(240, 40).chunk(
+        "yav-docs",
+        "Yav compiles rsx! templates in Rust with zero Node.js runtime, built-in CSRF protection, and SSE streaming.",
+    );
+    let embedder = LocalHashEmbedder::new(32);
+    for (i, ch) in chunks.iter().enumerate() {
+        let vec = embedder.embed(&ch.text);
+        let mut meta = std::collections::HashMap::new();
+        meta.insert("text".to_string(), ch.text.clone());
+        index.insert(format!("chunk-{i}"), vec, meta);
+    }
+    let query_vec = embedder.embed(&prompt);
+    let hits = index.search(&query_vec, 2);
+    let summary = hits
+        .into_iter()
+        .map(|(id, score)| format!("{id} ({score:.2})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    stream_text_sse(vec![
+        format!("Prompt: {prompt}\n"),
+        format!("Top chunks: {summary}\n"),
+    ])
+}
+"##,
+            )?;
+        }
+        ProjectTemplate::Docs => {
+            std::fs::write(
+                target_dir.join("src/routes/mod.rs"),
+                "pub mod about;\npub mod docs;\npub mod health;\npub mod index;\npub mod not_found;\n",
+            )?;
+            std::fs::write(
+                target_dir.join("src/routes/docs.rs"),
+                r##"use yav::prelude::*;
+use crate::layouts::*;
+
+const SAMPLE_DOC: &str = r#"# Documentation Starter
+
+Welcome to your **Yav Docs** portal powered by `parse_markdown` and `SearchIndex`.
+
+## Highlights
+- Server-rendered Markdown with zero client JS
+- Full-text snippet highlighting with `SearchIndex`
+"#;
+
+pub async fn get() -> HtmlPage {
+    let parsed = parse_markdown(SAMPLE_DOC);
+    let mut index = SearchIndex::new();
+    index.add_document(SearchDoc {
+        id: "intro".into(),
+        url: "/docs".into(),
+        title: "Documentation Starter".into(),
+        body: SAMPLE_DOC.into(),
+        tags: vec!["guide".into()],
+    });
+    let hits = index.search("Markdown", 3);
+    let hit_summary = format!("Indexed Search Preview ({} hit)", hits.len());
+
+    let page = rsx! {
+        <AppLayout>
+            <div class="w-full max-w-3xl space-y-6">
+                <article class="prose dark:prose-invert max-w-none">
+                    {Node::Raw(parsed.html)}
+                </article>
+                <div class="rounded-lg border border-slate-200 p-4 dark:border-slate-800">
+                    <h2 class="text-sm font-semibold">{hit_summary}</h2>
+                </div>
+            </div>
+        </AppLayout>
+    };
+    HtmlPage::new(page)
+        .title("Docs")
+        .description("Yav documentation portal with Markdown rendering and full-text SearchIndex.")
+        .json_ld_schema(&JsonLd::article(
+            "Documentation Starter",
+            Some("Server-rendered Markdown documentation with SearchIndex."),
+            "/docs",
+            None,
+            None,
+            None,
+        ))
+}
+"##,
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -1313,5 +1586,47 @@ mod tests {
         assert!(index_content.contains("yav dev"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_scaffold_project_with_templates() {
+        for (template, marker_file, expected_mod, expected_symbol) in [
+            (
+                ProjectTemplate::Saas,
+                "src/routes/dashboard.rs",
+                "pub mod dashboard;",
+                "CommandPalette",
+            ),
+            (
+                ProjectTemplate::AiRag,
+                "src/routes/chat.rs",
+                "pub mod chat;",
+                "stream_text_sse",
+            ),
+            (
+                ProjectTemplate::Docs,
+                "src/routes/docs.rs",
+                "pub mod docs;",
+                "parse_markdown",
+            ),
+        ] {
+            let temp_dir = std::env::temp_dir().join(format!(
+                "yav_test_tpl_{:?}_{}",
+                template,
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            scaffold_project_with_template(&temp_dir, "tpl-app", template).unwrap();
+            let route_file = temp_dir.join(marker_file);
+            assert!(
+                route_file.is_file(),
+                "expected {marker_file} for template {template:?}"
+            );
+            let route_src = std::fs::read_to_string(&route_file).unwrap();
+            assert!(route_src.contains(expected_symbol));
+            let mod_src = std::fs::read_to_string(temp_dir.join("src/routes/mod.rs")).unwrap();
+            assert!(mod_src.contains(expected_mod));
+            let _ = std::fs::remove_dir_all(&temp_dir);
+        }
     }
 }

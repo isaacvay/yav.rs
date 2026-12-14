@@ -88,11 +88,17 @@ pub fn analyze_project(root: &Path) -> Result<AnalysisReport, Box<dyn std::error
     let mut report = AnalysisReport::default();
 
     // 1. Manifest
-    if let Ok(manifest) = PackageYav::discover_in(root) {
+    let (public_rel, css_output_rel) = if let Ok(manifest) = PackageYav::discover_in(root) {
         report.package_name = manifest.package.name;
         report.package_version = manifest.package.version;
         report.motion_enabled = manifest.motion.enabled;
-        report.etag_enabled = true; // default in YavApp
+        let pub_dir = manifest.build.public_dir;
+        let tw_out = manifest.tailwind.output;
+        // Detect honest ETag / middleware usage in main.rs if present
+        report.etag_enabled = fs::read_to_string(root.join("src/main.rs"))
+            .map(|s| s.contains("YavApp") || s.contains("ETag") || s.contains("etag"))
+            .unwrap_or(false);
+        (pub_dir, tw_out)
     } else {
         report.package_name = root
             .file_name()
@@ -101,8 +107,11 @@ pub fn analyze_project(root: &Path) -> Result<AnalysisReport, Box<dyn std::error
             .to_string();
         report.package_version = "0.1.0".to_string();
         report.motion_enabled = true;
-        report.etag_enabled = true;
-    }
+        report.etag_enabled = fs::read_to_string(root.join("src/main.rs"))
+            .map(|s| s.contains("YavApp") || s.contains("ETag") || s.contains("etag"))
+            .unwrap_or(false);
+        ("public".to_string(), "public/styles.css".to_string())
+    };
 
     // 2. Routes
     let routes_dir = root.join("src/routes");
@@ -128,13 +137,13 @@ pub fn analyze_project(root: &Path) -> Result<AnalysisReport, Box<dyn std::error
     }
 
     // 4. CSS
-    let css_file = root.join("public/styles.css");
+    let css_file = root.join(&css_output_rel);
     if css_file.exists() {
         report.css_size_bytes = fs::metadata(&css_file).map(|m| m.len()).ok();
     }
 
-    // 5. Assets in public/
-    let public_dir = root.join("public");
+    // 5. Assets in configured public_dir (default public/)
+    let public_dir = root.join(&public_rel);
     let asset_files = scan_dir_files(&public_dir);
     report.total_asset_count = asset_files.len();
     for (path, size) in &asset_files {
@@ -167,7 +176,7 @@ pub fn analyze_project(root: &Path) -> Result<AnalysisReport, Box<dyn std::error
         {
             report.has_favicon = true;
         }
-        if filename == "manifest.json" {
+        if filename == "manifest.json" || filename == "manifest.webmanifest" {
             report.has_manifest = true;
         }
         if filename == "sw.js" {
@@ -175,15 +184,18 @@ pub fn analyze_project(root: &Path) -> Result<AnalysisReport, Box<dyn std::error
         }
     }
 
-    // 6. Binary size
-    let target_release = root
-        .join("target/release")
+    // 6. Binary size (respects CARGO_TARGET_DIR)
+    let target_root = std::env::var("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| root.join("target"));
+    let target_release = target_root
+        .join("release")
         .join(format!("{}.exe", report.package_name));
-    let target_release_unix = root.join("target/release").join(&report.package_name);
-    let target_debug = root
-        .join("target/debug")
+    let target_release_unix = target_root.join("release").join(&report.package_name);
+    let target_debug = target_root
+        .join("debug")
         .join(format!("{}.exe", report.package_name));
-    let target_debug_unix = root.join("target/debug").join(&report.package_name);
+    let target_debug_unix = target_root.join("debug").join(&report.package_name);
 
     if target_release.exists() {
         report.binary_size_bytes = fs::metadata(&target_release).map(|m| m.len()).ok();
@@ -373,10 +385,13 @@ pub fn parse_cargo_lock(root: &Path) -> Vec<LockedPackage> {
 fn print_bundle_breakdown(root: &Path) {
     println!("  \x1b[1;34mCrate Bundle Footprint Breakdown\x1b[0m");
     println!("────────────────────────────────────────────────────────────");
-    let deps_dir = if root.join("target/release/deps").is_dir() {
-        root.join("target/release/deps")
+    let target_root = std::env::var("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| root.join("target"));
+    let deps_dir = if target_root.join("release/deps").is_dir() {
+        target_root.join("release/deps")
     } else {
-        root.join("target/debug/deps")
+        target_root.join("debug/deps")
     };
 
     let mut by_crate: BTreeMap<String, u64> = BTreeMap::new();
@@ -384,12 +399,7 @@ fn print_bundle_breakdown(root: &Path) {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         if matches!(ext, "rlib" | "dll" | "so" | "dylib") {
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            let crate_name = stem
-                .trim_start_matches("lib")
-                .split('-')
-                .next()
-                .unwrap_or(stem)
-                .to_string();
+            let crate_name = extract_crate_name_from_artifact_stem(stem);
             *by_crate.entry(crate_name).or_insert(0) += size;
         }
     }
@@ -505,6 +515,17 @@ pub fn generate_sbom(root: &Path, out_path: &Path) -> Result<(), Box<dyn std::er
     Ok(())
 }
 
+/// Extracts the crate name from a Cargo artifact stem (e.g. `libyav_core-a1b2c3d4e5f60718` -> `yav_core`).
+pub fn extract_crate_name_from_artifact_stem(stem: &str) -> String {
+    let without_lib = stem.strip_prefix("lib").unwrap_or(stem);
+    if let Some((prefix, hash)) = without_lib.rsplit_once('-') {
+        if hash.len() >= 8 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return prefix.to_string();
+        }
+    }
+    without_lib.to_string()
+}
+
 fn print_check(name: &str, passed: bool, hint: &str) {
     if passed {
         println!("  \x1b[32m✔\x1b[0m {:<32} \x1b[90m{}\x1b[0m", name, hint);
@@ -545,5 +566,17 @@ checksum = "abcdef123456"
         assert!(sbom_raw.contains("\"bomFormat\": \"CycloneDX\""));
         assert!(sbom_raw.contains("pkg:cargo/serde@1.0.200"));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_extract_crate_name_preserves_hyphenated_crates() {
+        assert_eq!(
+            extract_crate_name_from_artifact_stem("libyav_core-a1b2c3d4e5f60718"),
+            "yav_core"
+        );
+        assert_eq!(
+            extract_crate_name_from_artifact_stem("libserde-json-0123456789abcdef"),
+            "serde-json"
+        );
     }
 }

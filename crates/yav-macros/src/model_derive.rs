@@ -280,6 +280,7 @@ pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
             let fk_col = format!("{}_id", snake_case(&struct_name.to_string()));
             let method_name = format_ident!("{}", target_table);
             let load_method_name = format_ident!("load_{}", target_table);
+            let eager_method_name = format_ident!("eager_load_{}", target_table);
             let query_str = format!("SELECT * FROM {target_table} WHERE {fk_col} = $1");
             relation_methods.push(quote! {
                 /// Returns the SQL query for loading the has_many relation.
@@ -290,6 +291,42 @@ pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
                 pub fn #load_method_name(&self, db: &dyn ::yav::server::adapters::DatabaseAdapter) -> ::std::result::Result<::std::vec::Vec<::std::collections::HashMap<::std::string::String, ::std::string::String>>, ::std::string::String> {
                     let (sql, id_param) = self.#method_name();
                     db.query_rows(sql, &[id_param])
+                }
+                /// Eager-loads this `has_many` relation for a slice of parent records in a single
+                /// batch `WHERE fk IN (...)` query (avoiding N+1 round-trips), grouped by parent FK.
+                pub fn #eager_method_name(
+                    parents: &[Self],
+                    db: &dyn ::yav::server::adapters::DatabaseAdapter,
+                ) -> ::std::result::Result<
+                    ::std::collections::HashMap<
+                        ::std::string::String,
+                        ::std::vec::Vec<::std::collections::HashMap<::std::string::String, ::std::string::String>>,
+                    >,
+                    ::std::string::String,
+                > {
+                    let mut grouped: ::std::collections::HashMap<
+                        ::std::string::String,
+                        ::std::vec::Vec<::std::collections::HashMap<::std::string::String, ::std::string::String>>,
+                    > = ::std::collections::HashMap::new();
+                    if parents.is_empty() {
+                        return Ok(grouped);
+                    }
+                    let placeholders: ::std::vec::Vec<::std::string::String> =
+                        (1..=parents.len()).map(|i| format!("${i}")).collect();
+                    let params: ::std::vec::Vec<::std::string::String> =
+                        parents.iter().map(|p| p.id.to_string()).collect();
+                    let sql = format!(
+                        "SELECT * FROM {} WHERE {} IN ({})",
+                        #target_table,
+                        #fk_col,
+                        placeholders.join(", ")
+                    );
+                    for row in db.query_rows(&sql, &params)? {
+                        if let Some(fk_val) = row.get(#fk_col).cloned() {
+                            grouped.entry(fk_val).or_default().push(row);
+                        }
+                    }
+                    Ok(grouped)
                 }
             });
         }
@@ -488,6 +525,25 @@ pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
                 rows.into_iter().map(|r| Self::from_row_map(&r)).collect()
             }
 
+            /// Returns a paginated `SELECT * ... LIMIT ... OFFSET ...` SQL query (1-based `page`).
+            pub fn paginate_query(page: u32, per_page: u32) -> ::std::string::String {
+                let safe_per_page = per_page.max(1);
+                let safe_page = page.max(1);
+                let offset = safe_page.saturating_sub(1).saturating_mul(safe_per_page);
+                Self::find_all_query(Some(safe_per_page), Some(offset))
+            }
+
+            /// Execute a paginated `SELECT *` query against a [`DatabaseAdapter`](::yav::server::adapters::DatabaseAdapter) (1-based `page`).
+            pub fn paginate(
+                db: &dyn ::yav::server::adapters::DatabaseAdapter,
+                page: u32,
+                per_page: u32,
+            ) -> ::std::result::Result<::std::vec::Vec<Self>, ::std::string::String> {
+                let sql = Self::paginate_query(page, per_page);
+                let rows = db.query_rows(&sql, &[])?;
+                rows.into_iter().map(|r| Self::from_row_map(&r)).collect()
+            }
+
             /// Execute `SELECT COUNT(*) AS cnt` against a [`DatabaseAdapter`](::yav::server::adapters::DatabaseAdapter).
             pub fn count(
                 db: &dyn ::yav::server::adapters::DatabaseAdapter,
@@ -538,6 +594,47 @@ pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
                 db: &dyn ::yav::server::adapters::DatabaseAdapter,
             ) -> ::std::result::Result<u64, ::std::string::String> {
                 Self::delete_by_id(db, &self.#pk_ident)
+            }
+
+            /// Broadcast a table-level invalidation to [`global_live_queries`](::yav::server::live_query::global_live_queries).
+            pub fn notify_table_change() {
+                ::yav::server::live_query::global_live_queries().invalidate_table(#table_name);
+            }
+
+            /// Broadcast a row-level invalidation for this record to [`global_live_queries`](::yav::server::live_query::global_live_queries).
+            pub fn notify_row_change(&self) {
+                ::yav::server::live_query::global_live_queries()
+                    .invalidate_row(#table_name, self.#pk_ident.to_string());
+            }
+
+            /// Insert this record and notify subscribed SSE `LiveQuery` clients on success.
+            pub fn insert_live(
+                &self,
+                db: &dyn ::yav::server::adapters::DatabaseAdapter,
+            ) -> ::std::result::Result<u64, ::std::string::String> {
+                let n = self.insert(db)?;
+                Self::notify_table_change();
+                Ok(n)
+            }
+
+            /// Update this record and notify subscribed SSE `LiveQuery` clients on success.
+            pub fn update_live(
+                &self,
+                db: &dyn ::yav::server::adapters::DatabaseAdapter,
+            ) -> ::std::result::Result<u64, ::std::string::String> {
+                let n = self.update(db)?;
+                self.notify_row_change();
+                Ok(n)
+            }
+
+            /// Delete this record and notify subscribed SSE `LiveQuery` clients on success.
+            pub fn delete_live(
+                &self,
+                db: &dyn ::yav::server::adapters::DatabaseAdapter,
+            ) -> ::std::result::Result<u64, ::std::string::String> {
+                let n = self.delete(db)?;
+                self.notify_row_change();
+                Ok(n)
             }
 
             /// Returns a SELECT query to find a row by primary key.

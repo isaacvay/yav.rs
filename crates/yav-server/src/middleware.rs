@@ -416,6 +416,60 @@ pub async fn inject_nonce_into_html_response(response: &mut Response, nonce: &st
     true
 }
 
+/// Extract CSP `'sha256-...'` source hashes for every executable inline `<script>` body
+/// in a static HTML document (skipping external `src=` scripts and JSON-LD data blocks).
+#[must_use]
+pub fn compute_inline_script_csp_hashes(html: &str) -> Vec<String> {
+    use base64::Engine;
+
+    let lower = html.to_ascii_lowercase();
+    let mut hashes = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel) = lower[cursor..].find("<script") {
+        let abs = cursor + rel;
+        let after_tag = &lower[abs + 7..];
+        let Some(first_ch) = after_tag.chars().next() else {
+            break;
+        };
+        if !matches!(first_ch, ' ' | '>' | '\t' | '\n' | '\r' | '/') {
+            cursor = abs + 7;
+            continue;
+        }
+        let Some(gt_rel) = html[abs + 7..].find('>') else {
+            break;
+        };
+        let attrs = &lower[abs + 7..abs + 7 + gt_rel];
+        let body_start = abs + 7 + gt_rel + 1;
+        let Some(close_rel) = lower[body_start..].find("</script") else {
+            break;
+        };
+        let body_end = body_start + close_rel;
+
+        let is_external = attrs.contains("src=");
+        let is_json_data = attrs.contains("application/ld+json")
+            || attrs.contains("application/json")
+            || attrs.contains("importmap");
+
+        if !is_external && !is_json_data {
+            let body = &html[body_start..body_end];
+            if !body.is_empty() {
+                let mut hasher = Sha256::new();
+                hasher.update(body.as_bytes());
+                let b64 = base64::engine::general_purpose::STANDARD.encode(hasher.finalize());
+                let token = format!("'sha256-{b64}'");
+                if !hashes.contains(&token) {
+                    hashes.push(token);
+                }
+            }
+        }
+
+        cursor = body_end + 8;
+    }
+
+    hashes
+}
+
 /// Applies default security headers directly to an Axum/Hyper [`HeaderMap`](axum::http::HeaderMap).
 pub fn apply_default_security_headers(headers: &mut axum::http::HeaderMap) {
     if !headers.contains_key(header::X_CONTENT_TYPE_OPTIONS) {

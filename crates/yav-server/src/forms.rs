@@ -607,6 +607,68 @@ pub trait FromFormData: Sized {
     fn from_form(form: &FormData) -> Result<Self, FormErrors>;
 }
 
+/// Axum extractor that parses request body into [`FormData`] and validates it into `T`.
+///
+/// ```rust,ignore
+/// pub async fn post(ValidatedForm(form): ValidatedForm<LoginForm>) -> Response { ... }
+/// ```
+#[derive(Debug, Clone)]
+pub struct ValidatedForm<T>(pub T);
+
+impl<S, T> axum::extract::FromRequest<S> for ValidatedForm<T>
+where
+    S: Send + Sync,
+    T: FromFormData,
+{
+    type Rejection = (StatusCode, String);
+
+    async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, Self::Rejection> {
+        let form = FormData::from_request(req, state)
+            .await
+            .map_err(|(st, msg)| (st, msg.to_string()))?;
+        let parsed = form.parse_validated::<T>().map_err(|errs| {
+            let msg = errs
+                .all()
+                .iter()
+                .next()
+                .and_then(|(field, msgs)| msgs.first().map(|m| format!("{field}: {m}")))
+                .unwrap_or_else(|| "Validation failed".to_string());
+            (StatusCode::UNPROCESSABLE_ENTITY, msg)
+        })?;
+        Ok(Self(parsed))
+    }
+}
+
+impl<S> axum::extract::FromRequestParts<S> for CsrfToken
+where
+    S: Send + Sync,
+{
+    type Rejection = (StatusCode, &'static str);
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        if let Some(existing) = parts.extensions.get::<CsrfToken>() {
+            return Ok(existing.clone());
+        }
+        if let Some(session) = parts.extensions.get::<crate::session::Session>() {
+            let token =
+                if let Some(secret) = parts.extensions.get::<crate::session::SessionSecret>() {
+                    Self::from_session_with_secret(session, secret.as_bytes())
+                } else {
+                    Self::from_session(session)
+                };
+            parts.extensions.insert(token.clone());
+            return Ok(token);
+        }
+        Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Session middleware missing for CsrfToken extraction",
+        ))
+    }
+}
+
 impl<S> axum::extract::FromRequest<S> for FormData
 where
     S: Send + Sync,
@@ -651,6 +713,61 @@ where
         let body_str = std::str::from_utf8(&bytes)
             .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid UTF-8 in form body"))?;
         Ok(FormData(yav_router::parse_query_string(body_str)))
+    }
+}
+
+/// Maximum multipart request payload size accepted by [`MultipartForm`] (`FromRequest`).
+const MAX_MULTIPART_BODY_BYTES: usize = 10 * 1024 * 1024;
+
+impl<S> axum::extract::FromRequest<S> for MultipartForm
+where
+    S: Send + Sync,
+{
+    type Rejection = (StatusCode, &'static str);
+
+    async fn from_request(
+        req: axum::extract::Request,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let content_type = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+
+        if !content_type
+            .to_ascii_lowercase()
+            .starts_with("multipart/form-data")
+        {
+            return Err((
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Expected multipart/form-data Content-Type",
+            ));
+        }
+
+        let boundary = content_type
+            .find("boundary=")
+            .and_then(|b_idx| {
+                let raw = content_type[b_idx + 9..]
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches('"');
+                if raw.is_empty() {
+                    None
+                } else {
+                    Some(raw.to_string())
+                }
+            })
+            .ok_or((StatusCode::BAD_REQUEST, "Missing multipart boundary"))?;
+
+        let bytes = axum::body::to_bytes(req.into_body(), MAX_MULTIPART_BODY_BYTES)
+            .await
+            .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "Multipart upload too large"))?;
+
+        Self::from_bytes(&bytes, &boundary).map_err(|msg| (StatusCode::BAD_REQUEST, msg))
     }
 }
 
@@ -851,6 +968,90 @@ impl ActionResponse {
     pub fn html(node: impl yav_core::IntoNode) -> Self {
         Self::Html(node.into_node())
     }
+
+    /// Flash [`FormErrors`] (and optional submitted [`FormData`]) into the user's
+    /// [`Session`](crate::session::Session) and return a 303 See Other PRG redirect.
+    pub fn redirect_with_errors(
+        url: impl Into<String>,
+        session: &crate::session::Session,
+        errors: &FormErrors,
+        input: Option<&FormData>,
+    ) -> Self {
+        flash_form_errors(session, errors, input);
+        Self::Redirect(url.into())
+    }
+}
+
+const PRG_FLASH_ERRORS_KEY: &str = "_yav_prg_errors";
+const PRG_FLASH_INPUT_KEY: &str = "_yav_prg_input";
+
+/// Persist form validation errors and optional previous input values into [`Session`](crate::session::Session)
+/// across a Post/Redirect/Get (PRG) redirect.
+pub fn flash_form_errors(
+    session: &crate::session::Session,
+    errors: &FormErrors,
+    input: Option<&FormData>,
+) {
+    if let Ok(json) = serde_json::to_string(errors.all()) {
+        session.set(PRG_FLASH_ERRORS_KEY, json);
+    }
+    if let Some(data) = input {
+        if let Ok(json) = serde_json::to_string(&data.0) {
+            session.set(PRG_FLASH_INPUT_KEY, json);
+        }
+    }
+}
+
+/// Pop and restore previously flashed [`FormErrors`] and [`FormData`] from [`Session`](crate::session::Session)
+/// after a PRG redirect.
+pub fn restore_form_errors(session: &crate::session::Session) -> Option<(FormErrors, FormData)> {
+    let raw_errors = session.get(PRG_FLASH_ERRORS_KEY);
+    let raw_input = session.get(PRG_FLASH_INPUT_KEY);
+    if raw_errors.is_none() && raw_input.is_none() {
+        return None;
+    }
+    session.remove(PRG_FLASH_ERRORS_KEY);
+    session.remove(PRG_FLASH_INPUT_KEY);
+
+    let mut errors = FormErrors::new();
+    if let Some(json) = raw_errors {
+        if let Ok(map) = serde_json::from_str::<BTreeMap<String, Vec<String>>>(&json) {
+            for (field, msgs) in map {
+                for msg in msgs {
+                    errors.add(field.clone(), msg);
+                }
+            }
+        }
+    }
+
+    let form_data = raw_input
+        .and_then(|json| {
+            serde_json::from_str::<std::collections::HashMap<String, String>>(&json).ok()
+        })
+        .map(FormData)
+        .unwrap_or_default();
+
+    Some((errors, form_data))
+}
+
+/// Pop flashed form validation state directly into [`yav_core::FormFeedback`] so
+/// UI components (`FormGroup::bind`) can render inline errors and preserved inputs.
+pub fn restore_form_feedback(session: &crate::session::Session) -> Option<yav_core::FormFeedback> {
+    let (errors, data) = restore_form_errors(session)?;
+    Some(yav_core::FormFeedback {
+        errors: errors.all().clone(),
+        values: data.0,
+    })
+}
+
+/// Run an SSR rendering closure with restored [`yav_core::FormFeedback`] from `session`
+/// bound into [`yav_core::context::provide_context`].
+pub fn provide_form_feedback<F, R>(session: &crate::session::Session, f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    let feedback = restore_form_feedback(session).unwrap_or_default();
+    yav_core::provide_context(feedback, f)
 }
 
 /// Convenient result alias for server actions returning either an [`ActionResponse`] or [`FormErrors`].
@@ -1126,5 +1327,48 @@ mod tests {
         if let Some(stored) = session.get("_csrf_token") {
             assert_eq!(token.as_str(), stored.as_str());
         }
+    }
+
+    #[test]
+    fn test_prg_flash_and_restore_form_errors() {
+        let session = crate::session::Session::new();
+        let mut errors = FormErrors::new();
+        errors.add("email", "Invalid email");
+        let mut map = std::collections::HashMap::new();
+        map.insert("email".to_string(), "not-an-email".to_string());
+        let data = FormData(map);
+
+        let resp = ActionResponse::redirect_with_errors("/signup", &session, &errors, Some(&data))
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+        let (restored_errs, restored_data) =
+            restore_form_errors(&session).expect("PRG payload should be present");
+        assert_eq!(restored_errs.first("email"), Some("Invalid email"));
+        assert_eq!(restored_data.get("email"), Some("not-an-email"));
+        // Consumed once (flash semantics)
+        assert!(restore_form_errors(&session).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_multipart_form_from_request_preserves_binary_files() {
+        use axum::extract::FromRequest;
+
+        let payload = b"--mpbound\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nAvatar\r\n--mpbound\r\nContent-Disposition: form-data; name=\"file\"; filename=\"../../pic.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG\x00\x01\r\n--mpbound--\r\n";
+        let req = axum::extract::Request::builder()
+            .method("POST")
+            .header(
+                header::CONTENT_TYPE,
+                "multipart/form-data; boundary=mpbound",
+            )
+            .body(axum::body::Body::from(&payload[..]))
+            .unwrap();
+
+        let mp = MultipartForm::from_request(req, &()).await.unwrap();
+        assert_eq!(mp.get("title"), Some("Avatar"));
+        let file = mp.file("file").expect("uploaded file present");
+        assert_eq!(file.file_name.as_deref(), Some("pic.png"));
+        assert_eq!(file.content_type.as_deref(), Some("image/png"));
+        assert_eq!(file.bytes, b"\x89PNG\x00\x01");
     }
 }

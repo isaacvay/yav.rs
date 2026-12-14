@@ -100,7 +100,7 @@ The [documentation](#documentation) describes each module's scope and maturity.
 
 One practical wrinkle: the `0.1.5` archive on crates.io declares
 `rust-version = 1.75`, enables all three icon families and does not expose the
-`full-icons` feature described below. Version `0.2.0` needs **Rust 1.88** and
+`full-icons` feature described below. Version `0.2.5` needs **Rust 1.94** and
 enables only the Classic family by default; use `full-icons` to restore the
 whole catalog.
 
@@ -413,13 +413,13 @@ The complete list, with props and usage, is in
 
 | Command | What it does |
 |---|---|
-| `yav new <name> [--check]` | Scaffold a project; `--check` verifies it with `cargo check` |
-| `yav dev` | Dev server with targeted per-crate compilation, live reload and error overlay |
+| `yav new <name> [--check] [--template <tpl>]` | Scaffold a project (`minimal`, `saas`, `ai-rag`, `docs`); `--check` runs `cargo check` |
+| `yav dev` | Dev server with targeted per-crate HMR, live reload, error overlay and passive update check |
 | `yav build` | Release binary, purged CSS, edge configs (`--edge`, `--size-opt`, `--tree-shake-icons`) |
 | `yav export` | Static site generation into `dist/` |
 | `yav routes` | Print the resolved route table |
 | `yav doctor [--fix]` | Check toolchains, project health and run `cargo audit` (with auto-repair) |
-| `yav check` | Validate manifest and syntax |
+| `yav check [--zero-js]` | Validate manifest and syntax; `--zero-js` forbids client-JS markers |
 | `yav test` | Run the test suite (`--e2e`, `--visual`, `--coverage`, `--snapshot`) |
 | `yav bench` | Run reproducible SSR, router, `YavApp` dispatch, and `--http` loopback benchmarks |
 | `yav docs [--serve]` | Launch interactive component Storybook gallery and live HTML previewer |
@@ -430,7 +430,7 @@ The complete list, with props and usage, is in
 | `yav analyze` | Inspect routes, CSS, bundle footprint, dependencies, and generate CycloneDX 1.5 SBOM |
 | `yav codegen --ts --openapi` | Emit TypeScript interfaces and an OpenAPI 3.1 spec |
 | `yav icon search` | Query the compiled icon catalog (`list` and `info` too) |
-| `yav db` | Migrations (needs `DATABASE_URL` and a DB client) |
+| `yav db` | Migrations (`init`, `new`, `diff`, `status`, `migrate`, `rollback`, `seed`) |
 | `yav deploy <target>` | Scaffold Docker, Compose, SAM, Fly.io, Railway, Shuttle, Tauri, or Mobile config |
 | `yav ext install` | Install the editor extension (`status` inspects it) |
 | `yav update` | Update CLI and project dependencies with `--changelog` highlight extraction |

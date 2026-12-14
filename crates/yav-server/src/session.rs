@@ -113,6 +113,37 @@ impl Session {
         }
     }
 
+    /// Generate a fresh random `session_id` to mitigate session fixation attacks
+    /// (typically right after authentication/privilege escalation).
+    pub fn rotate_id(&self) -> String {
+        let mut bytes = [0u8; 16];
+        let new_id = if getrandom::getrandom(&mut bytes).is_ok() {
+            hex_encode(&bytes)
+        } else {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            format!("yav-rot-{now}-{}", std::process::id())
+        };
+        self.set("session_id", new_id.clone());
+        new_id
+    }
+
+    /// Authenticate this session for `user_id` while rotating the `session_id`
+    /// to protect against session fixation.
+    pub fn login_user(&self, user_id: impl Into<String>) -> String {
+        let id = self.rotate_id();
+        self.set("user_id", user_id.into());
+        id
+    }
+
+    /// Log out by clearing session claims and rotating the session identifier.
+    pub fn logout(&self) {
+        self.clear();
+        let _ = self.rotate_id();
+    }
+
     /// Clear all session data.
     pub fn clear(&self) {
         if let Ok(mut lock) = self.data.lock() {
@@ -1107,5 +1138,18 @@ mod tests {
     #[test]
     fn test_fallback_secret_is_never_empty() {
         assert!(!fallback_secret_bytes().is_empty());
+    }
+
+    #[test]
+    fn test_session_rotate_id_and_login_prevents_fixation() {
+        let session = Session::new();
+        session.set("session_id", "attacker_fixed_id");
+        let rotated = session.login_user("user_42");
+        assert_ne!(rotated, "attacker_fixed_id");
+        assert_eq!(session.get("session_id").as_deref(), Some(rotated.as_str()));
+        assert_eq!(session.get("user_id").as_deref(), Some("user_42"));
+        session.logout();
+        assert_eq!(session.get("user_id"), None);
+        assert_ne!(session.get("session_id").as_deref(), Some(rotated.as_str()));
     }
 }

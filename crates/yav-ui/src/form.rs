@@ -302,6 +302,7 @@ pub struct FormGroup {
     control: Node,
     help_text: Option<String>,
     error_text: Option<String>,
+    bind_field: Option<String>,
     id: Option<String>,
     class: String,
 }
@@ -314,9 +315,41 @@ impl FormGroup {
             control: control.into_node(),
             help_text: None,
             error_text: None,
+            bind_field: None,
             id: None,
             class: String::new(),
         }
+    }
+
+    /// Create a bound [`FormGroup`] whose `<input>` value and error state are
+    /// automatically populated from SSR [`yav_core::FormFeedback`] context.
+    pub fn bound_input(
+        field: impl Into<String>,
+        input_type: impl Into<String>,
+        placeholder: impl Into<String>,
+    ) -> Self {
+        let field_str = field.into();
+        let initial_val = yav_core::use_context::<yav_core::FormFeedback>()
+            .and_then(|fb| fb.value(&field_str).map(str::to_string))
+            .unwrap_or_default();
+        let input = Element::new("input")
+            .attr("name", field_str.clone())
+            .attr("id", field_str.clone())
+            .attr("type", input_type.into())
+            .attr("placeholder", placeholder.into())
+            .attr("value", initial_val)
+            .attr(
+                "class",
+                "w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm",
+            );
+        Self::new(Node::Element(input)).bind(field_str)
+    }
+
+    /// Bind this group to a form field name so inline validation errors from
+    /// [`yav_core::FormFeedback`] SSR context appear automatically.
+    pub fn bind(mut self, field: impl Into<String>) -> Self {
+        self.bind_field = Some(field.into());
+        self
     }
 
     /// Attach a configured [`Label`].
@@ -370,9 +403,25 @@ impl FormGroup {
             el = el.child(label.render());
         }
 
-        el = el.child(self.control);
+        let context_error = self.error_text.or_else(|| {
+            self.bind_field.as_deref().and_then(|fname| {
+                yav_core::use_context::<yav_core::FormFeedback>()
+                    .and_then(|fb| fb.first_error(fname).map(str::to_string))
+            })
+        });
 
-        if let Some(error) = self.error_text {
+        let control = if context_error.is_some() {
+            match self.control {
+                Node::Element(ctrl_el) => Node::Element(ctrl_el.attr("aria-invalid", "true")),
+                other => other,
+            }
+        } else {
+            self.control
+        };
+
+        el = el.child(control);
+
+        if let Some(error) = context_error {
             let err_el = Element::new("p")
                 .attr("role", "alert")
                 .attr(
@@ -674,5 +723,24 @@ mod tests {
         assert!(html.contains("<input id=\"username\""));
         assert!(html.contains("role=\"alert\""));
         assert!(html.contains("Username is already taken."));
+    }
+
+    #[test]
+    fn form_group_binds_prg_feedback_from_context() {
+        let mut feedback = yav_core::FormFeedback::new();
+        feedback
+            .errors
+            .insert("email".into(), vec!["Must be a valid email".into()]);
+        feedback.values.insert("email".into(), "bad-input".into());
+
+        let html = yav_core::provide_context(feedback, || {
+            let group =
+                FormGroup::bound_input("email", "email", "you@example.com").label_text("Email");
+            render_to_string(&group.render())
+        });
+
+        assert!(html.contains("value=\"bad-input\""));
+        assert!(html.contains("aria-invalid=\"true\""));
+        assert!(html.contains("Must be a valid email"));
     }
 }

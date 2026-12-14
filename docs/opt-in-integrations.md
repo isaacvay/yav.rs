@@ -16,7 +16,7 @@ bundle for validation and CI, not a recommended production default.
 
 ```toml
 [dependencies]
-yav = { version = "0.2.0", features = ["sqlite", "validation", "smtp"] }
+yav = { version = "0.2.5", features = ["sqlite", "validation", "smtp"] }
 ```
 
 ```bash

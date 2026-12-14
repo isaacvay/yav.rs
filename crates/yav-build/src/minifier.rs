@@ -54,7 +54,7 @@ pub fn minify_css(css: &str) -> String {
     let mut in_quote: Option<char> = None;
     let mut escaped = false;
     let mut in_block: usize = 0;
-    let mut calc_depth: usize = 0;
+    let mut paren_stack: Vec<bool> = Vec::new();
 
     for ch in no_comments.chars() {
         if let Some(q) = in_quote {
@@ -87,29 +87,35 @@ pub fn minify_css(css: &str) -> String {
             continue;
         }
 
-        // Track CSS math function nesting: calc(...), min(...), max(...), clamp(...)
+        // Track CSS math function nesting: calc(...), min(...), max(...), clamp(...),
+        // keeping `calc` scope active even around inner parentheses such as `var(--x)`.
         if ch == '(' {
-            if out.ends_with("calc")
+            if prev_space
+                && !out.is_empty()
+                && !out.ends_with(['{', '}', ':', ';', ',', '>', '(', ' '])
+            {
+                out.push(' ');
+            }
+            let is_math_fn = out.ends_with("calc")
                 || out.ends_with("min")
                 || out.ends_with("max")
-                || out.ends_with("clamp")
-            {
-                calc_depth += 1;
-            }
+                || out.ends_with("clamp");
+            paren_stack.push(is_math_fn);
             out.push(ch);
             prev_space = false;
             continue;
         }
 
         if ch == ')' {
-            calc_depth = calc_depth.saturating_sub(1);
+            paren_stack.pop();
             out.push(ch);
             prev_space = false;
             continue;
         }
 
         // Inside calc(), CSS specifications strictly require spaces around '+' and '-' binary operators
-        if calc_depth > 0
+        let in_math_fn = paren_stack.iter().any(|&is_math| is_math);
+        if in_math_fn
             && (ch == '+' || ch == '-')
             && out.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '%' || c == ')')
         {
@@ -272,11 +278,11 @@ mod tests {
         let pseudo_css = ".btn:hover {\n  opacity: 0.8;\n}\n";
         assert_eq!(minify_css(pseudo_css), ".btn:hover{opacity:0.8}");
 
-        // Spaces around operators inside calc() must be preserved
-        let calc_css = ".box {\n  width: calc(100% - 20px);\n  height: calc(50vh + 10px);\n}\n";
+        // Spaces around operators inside calc() must be preserved, including with nested var()
+        let calc_css = ".box {\n  width: calc(100% - 20px);\n  height: calc(var(--h) - 10px);\n}\n@media screen and (min-width: 640px) {\n  .box { display: flex; }\n}\n";
         assert_eq!(
             minify_css(calc_css),
-            ".box{width:calc(100% - 20px);height:calc(50vh + 10px)}"
+            ".box{width:calc(100% - 20px);height:calc(var(--h) - 10px)}@media screen and (min-width:640px){.box{display:flex}}"
         );
     }
 }

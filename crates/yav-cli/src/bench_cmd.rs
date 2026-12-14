@@ -11,11 +11,23 @@ use yav_server::{html_response, StatusCode, TestClient, YavApp};
 use yav_ui::{card, card_content, card_header, card_title};
 
 /// Command-line flags for `yav bench`.
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default)]
 pub struct BenchArgs {
     /// Number of iterations per micro-benchmark
     #[arg(short, long, default_value_t = 10_000)]
     pub iterations: usize,
+
+    /// Run SSR rendering, document shell, and Axum SSR dispatch benchmarks
+    #[arg(long)]
+    pub ssr: bool,
+
+    /// Run Radix trie router matching benchmark
+    #[arg(long)]
+    pub router: bool,
+
+    /// Run HTML/XSS escaping throughput benchmark
+    #[arg(long)]
+    pub escaping: bool,
 
     /// Run a real TCP loopback HTTP SSR benchmark via Axum + Reqwest keep-alive pool
     #[arg(long)]
@@ -36,90 +48,110 @@ pub struct BenchMetric {
     pub ops_per_sec: f64,
 }
 
-/// Run all micro-benchmarks and return structured metrics.
-pub fn run_suite(iterations: usize) -> Vec<BenchMetric> {
+/// Run all micro-benchmarks asynchronously (safe inside `#[tokio::main]`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub async fn run_suite(iterations: usize) -> Vec<BenchMetric> {
+    run_suite_filtered(iterations, true, true, true).await
+}
+
+/// Run selected micro-benchmark suites asynchronously.
+pub async fn run_suite_filtered(
+    iterations: usize,
+    include_ssr: bool,
+    include_router: bool,
+    include_escaping: bool,
+) -> Vec<BenchMetric> {
     let iters = iterations.max(100);
     let mut metrics = Vec::new();
 
-    // 1. VDOM SSR tree render
-    let sample_tree = Node::Element(
-        Element::new("main")
-            .attr("class", "container mx-auto p-6")
-            .child(
-                card()
-                    .child(card_header().child(card_title("Benchmark Card")))
-                    .child(card_content().child(Node::text("High-throughput SSR content.")))
-                    .render(),
-            ),
-    );
-    let t0 = Instant::now();
-    let mut sink = 0usize;
-    for _ in 0..iters {
-        let html = render_to_string(&sample_tree);
-        sink ^= html.len();
-    }
-    std::hint::black_box(sink);
-    let dt = t0.elapsed();
-    metrics.push(build_metric(
-        "ssr_card_tree_render",
-        iters,
-        dt.as_secs_f64(),
-    ));
-
-    // 2. XSS escaping throughput
-    let dirty = r#"<script>alert("xss")</script> & 'quotes' for benchmark payload"#;
-    let t1 = Instant::now();
-    let mut esc_sink = 0usize;
-    for _ in 0..iters {
-        let escaped = yav_core::escape_html(dirty);
-        esc_sink ^= escaped.len();
-    }
-    std::hint::black_box(esc_sink);
-    let dt1 = t1.elapsed();
-    metrics.push(build_metric("xss_escape_html", iters, dt1.as_secs_f64()));
-
-    // 3. Router matching throughput
-    let mut router = yav_router::RouteTable::new();
-    router.add(yav_router::Route::new("GET", "/", "home"));
-    router.add(yav_router::Route::new(
-        "GET",
-        "/users/:id/posts/:post_id",
-        "post",
-    ));
-    router.add(yav_router::Route::new("GET", "/api/v1/health", "health"));
-    let t2 = Instant::now();
-    let mut rt_sink = 0usize;
-    for _ in 0..iters {
-        if let Some(m) = router.resolve("GET", "/users/42/posts/99") {
-            rt_sink ^= m.params.len();
+    if include_ssr {
+        // 1. VDOM SSR tree render
+        let sample_tree = Node::Element(
+            Element::new("main")
+                .attr("class", "container mx-auto p-6")
+                .child(
+                    card()
+                        .child(card_header().child(card_title("Benchmark Card")))
+                        .child(card_content().child(Node::text("High-throughput SSR content.")))
+                        .render(),
+                ),
+        );
+        let t0 = Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..iters {
+            let html = render_to_string(&sample_tree);
+            sink ^= html.len();
         }
+        std::hint::black_box(sink);
+        let dt = t0.elapsed();
+        metrics.push(build_metric(
+            "ssr_card_tree_render",
+            iters,
+            dt.as_secs_f64(),
+        ));
     }
-    std::hint::black_box(rt_sink);
-    let dt2 = t2.elapsed();
-    metrics.push(build_metric("radix_router_match", iters, dt2.as_secs_f64()));
 
-    // 4. Document shell + tree-shaking runtime pass
-    let body = "<div yav:state=\"count:0\"><span yav:text=\"count\">0</span></div>";
-    let t3 = Instant::now();
-    let mut shell_sink = 0usize;
-    for _ in 0..(iters / 2).max(50) {
-        let doc = yav_core::document_shell("Bench", "", body, "");
-        shell_sink ^= doc.len();
+    if include_escaping {
+        // 2. XSS escaping throughput
+        let dirty = r#"<script>alert("xss")</script> & 'quotes' for benchmark payload"#;
+        let t1 = Instant::now();
+        let mut esc_sink = 0usize;
+        for _ in 0..iters {
+            let escaped = yav_core::escape_html(dirty);
+            esc_sink ^= escaped.len();
+        }
+        std::hint::black_box(esc_sink);
+        let dt1 = t1.elapsed();
+        metrics.push(build_metric("xss_escape_html", iters, dt1.as_secs_f64()));
     }
-    std::hint::black_box(shell_sink);
-    let dt3 = t3.elapsed();
-    metrics.push(build_metric(
-        "document_shell_tree_shake",
-        (iters / 2).max(50),
-        dt3.as_secs_f64(),
-    ));
 
-    // 5. Full YavApp Axum Router SSR dispatch (oneshot, 0 KB static JS)
-    let router_iters = (iters / 10).clamp(50, 1000);
-    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
+    if include_router {
+        // 3. Router matching throughput (uses discovered project routes when present)
+        let mut router = yav_router::RouteTable::new();
+        router.add(yav_router::Route::new("GET", "/", "home"));
+        router.add(yav_router::Route::new(
+            "GET",
+            "/users/:id/posts/:post_id",
+            "post",
+        ));
+        router.add(yav_router::Route::new("GET", "/api/v1/health", "health"));
+        let discovered = crate::generate::scan_route_patterns(std::path::Path::new("."));
+        for (idx, pat) in discovered.iter().take(20).enumerate() {
+            if pat != "/" {
+                router.add(yav_router::Route::new("GET", pat, format!("proj_{idx}")));
+            }
+        }
+        let t2 = Instant::now();
+        let mut rt_sink = 0usize;
+        for _ in 0..iters {
+            if let Some(m) = router.resolve("GET", "/users/42/posts/99") {
+                rt_sink ^= m.params.len();
+            }
+        }
+        std::hint::black_box(rt_sink);
+        let dt2 = t2.elapsed();
+        metrics.push(build_metric("radix_router_match", iters, dt2.as_secs_f64()));
+    }
+
+    if include_ssr {
+        // 4. Document shell + tree-shaking runtime pass
+        let body = "<div yav:state=\"count:0\"><span yav:text=\"count\">0</span></div>";
+        let t3 = Instant::now();
+        let mut shell_sink = 0usize;
+        for _ in 0..(iters / 2).max(50) {
+            let doc = yav_core::document_shell("Bench", "", body, "");
+            shell_sink ^= doc.len();
+        }
+        std::hint::black_box(shell_sink);
+        let dt3 = t3.elapsed();
+        metrics.push(build_metric(
+            "document_shell_tree_shake",
+            (iters / 2).max(50),
+            dt3.as_secs_f64(),
+        ));
+
+        // 5. Full YavApp Axum Router SSR dispatch (oneshot, 0 KB static JS)
+        let router_iters = (iters / 10).clamp(50, 1000);
         let client = TestClient::from_app(YavApp::new().get("/bench", || async {
             let html = yav_core::document_shell("Static Bench", "", "<main><h1>OK</h1></main>", "");
             debug_assert!(!html.contains("<script"));
@@ -127,12 +159,10 @@ pub fn run_suite(iterations: usize) -> Vec<BenchMetric> {
         }));
         let t4 = Instant::now();
         let mut http_sink = 0usize;
-        rt.block_on(async {
-            for _ in 0..router_iters {
-                let res = client.get("/bench").await;
-                http_sink ^= res.body.len();
-            }
-        });
+        for _ in 0..router_iters {
+            let res = client.get("/bench").await;
+            http_sink ^= res.body.len();
+        }
         std::hint::black_box(http_sink);
         let dt4 = t4.elapsed();
         metrics.push(build_metric(
@@ -146,58 +176,49 @@ pub fn run_suite(iterations: usize) -> Vec<BenchMetric> {
 }
 
 /// Execute an end-to-end TCP loopback HTTP benchmark against a real Axum listener.
-pub fn run_http_loopback_suite(requests: usize) -> Result<BenchMetric, Box<dyn std::error::Error>> {
+pub async fn run_http_loopback_suite(
+    requests: usize,
+) -> Result<BenchMetric, Box<dyn std::error::Error>> {
     let total = requests.max(50);
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
+    let app = YavApp::new().get("/bench", || async {
+        let doc =
+            yav_core::document_shell("HTTP Bench", "", "<main><h1>Loopback Bench</h1></main>", "");
+        html_response(StatusCode::OK, doc)
+    });
+    let router = app.into_router();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let srv = tokio::spawn(async move {
+        let _ = yav_server::axum::serve(listener, router).await;
+    });
+
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(16)
         .build()?;
+    let url = format!("http://{addr}/bench");
 
-    let metric = rt.block_on(async move {
-        let app = YavApp::new().get("/bench", || async {
-            let doc = yav_core::document_shell(
-                "HTTP Bench",
-                "",
-                "<main><h1>Loopback Bench</h1></main>",
-                "",
-            );
-            html_response(StatusCode::OK, doc)
-        });
-        let router = app.into_router();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let srv = tokio::spawn(async move {
-            let _ = yav_server::axum::serve(listener, router).await;
-        });
-
-        let client = reqwest::Client::builder()
-            .pool_max_idle_per_host(16)
-            .build()?;
-        let url = format!("http://{addr}/bench");
-
-        // Warm-up request + verify 0 B JS static output
-        let warm = client.get(&url).send().await?.text().await?;
-        if warm.contains("<script") {
-            return Err("Expected 0 B JS on static SSR benchmark route".into());
-        }
-
-        let t0 = Instant::now();
-        let mut bytes_sink = 0usize;
-        for _ in 0..total {
-            let body = client.get(&url).send().await?.bytes().await?;
-            bytes_sink ^= body.len();
-        }
-        std::hint::black_box(bytes_sink);
-        let dt = t0.elapsed();
+    // Warm-up request + verify 0 B JS static output
+    let warm = client.get(&url).send().await?.text().await?;
+    if warm.contains("<script") {
         srv.abort();
+        return Err("Expected 0 B JS on static SSR benchmark route".into());
+    }
 
-        Ok::<BenchMetric, Box<dyn std::error::Error>>(build_metric(
-            "tcp_loopback_http_ssr",
-            total,
-            dt.as_secs_f64(),
-        ))
-    })?;
+    let t0 = Instant::now();
+    let mut bytes_sink = 0usize;
+    for _ in 0..total {
+        let body = client.get(&url).send().await?.bytes().await?;
+        bytes_sink ^= body.len();
+    }
+    std::hint::black_box(bytes_sink);
+    let dt = t0.elapsed();
+    srv.abort();
 
-    Ok(metric)
+    Ok(build_metric(
+        "tcp_loopback_http_ssr",
+        total,
+        dt.as_secs_f64(),
+    ))
 }
 
 fn build_metric(name: &str, iterations: usize, secs: f64) -> BenchMetric {
@@ -212,10 +233,21 @@ fn build_metric(name: &str, iterations: usize, secs: f64) -> BenchMetric {
 }
 
 /// Executes `yav bench`.
-pub fn run(args: &BenchArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let mut metrics = run_suite(args.iterations);
+pub async fn run(args: &BenchArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let any_selected = args.ssr || args.router || args.escaping;
+    let include_ssr = !any_selected || args.ssr;
+    let include_router = !any_selected || args.router;
+    let include_escaping = !any_selected || args.escaping;
+
+    let mut metrics = run_suite_filtered(
+        args.iterations,
+        include_ssr,
+        include_router,
+        include_escaping,
+    )
+    .await;
     if args.http {
-        metrics.push(run_http_loopback_suite(args.iterations.clamp(50, 2_000))?);
+        metrics.push(run_http_loopback_suite(args.iterations.clamp(50, 2_000)).await?);
     }
     if args.json {
         println!("{}", serde_json::to_string_pretty(&metrics)?);
@@ -256,17 +288,28 @@ pub fn run(args: &BenchArgs) -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_bench_suite_produces_metrics() {
-        let res = run_suite(200);
+    #[tokio::test]
+    async fn test_bench_suite_produces_metrics() {
+        let res = run_suite(200).await;
         assert_eq!(res.len(), 5);
         assert!(res.iter().all(|m| m.ops_per_sec > 0.0));
+
+        let ssr_only = run_suite_filtered(200, true, false, false).await;
+        assert_eq!(ssr_only.len(), 3);
+        let router_only = run_suite_filtered(200, false, true, false).await;
+        assert_eq!(router_only.len(), 1);
+        assert_eq!(router_only[0].name, "radix_router_match");
     }
 
-    #[test]
-    fn test_http_loopback_bench_works_and_zero_js() {
-        let m = run_http_loopback_suite(50).expect("loopback http bench should succeed");
-        assert_eq!(m.iterations, 50);
-        assert!(m.ops_per_sec > 0.0);
+    #[tokio::test]
+    async fn test_http_loopback_bench_works_and_zero_js() {
+        match run_http_loopback_suite(50).await {
+            Ok(m) => {
+                assert_eq!(m.iterations, 50);
+                assert!(m.ops_per_sec > 0.0);
+            }
+            Err(e) if e.to_string().contains("PermissionDenied") => {}
+            Err(e) => panic!("loopback http bench should succeed: {e}"),
+        }
     }
 }

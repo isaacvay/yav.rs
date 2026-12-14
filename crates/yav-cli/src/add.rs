@@ -101,22 +101,28 @@ pub const AVAILABLE_TEMPLATES: &[(&str, &str, &str)] = &[
     (
         "virtual-list",
         "virtual_list_view.rs",
-        "use yav::prelude::*;\n\npub fn VirtualListView() -> Node {\n    VirtualList::new(100_000, 36).viewport_height_px(480).render()\n}\n",
+        "use yav::prelude::*;\n\n#[allow(non_snake_case)]\npub fn VirtualListView() -> Node {\n    VirtualList::new(100_000, 36).viewport_height_px(480).render()\n}\n",
     ),
     (
         "rich-editor",
         "rich_editor_view.rs",
-        "use yav::prelude::*;\n\npub fn RichEditorView() -> Node {\n    RichTextEditor::new(\"content\").initial_html(\"<p>Start writing...</p>\").render()\n}\n",
+        "use yav::prelude::*;\n\n#[allow(non_snake_case)]\npub fn RichEditorView() -> Node {\n    RichTextEditor::new(\"content\").initial_html(\"<p>Start writing...</p>\").render()\n}\n",
     ),
     (
         "ai-chat",
         "ai_chat_view.rs",
-        "use yav::prelude::*;\n\npub fn AiChatView() -> Node {\n    AiChat::new(\"/api/ai/chat\").message(AiChatBubble::assistant(\"How can I help?\")).render()\n}\n",
+        "use yav::prelude::*;\n\n#[allow(non_snake_case)]\npub fn AiChatView() -> Node {\n    AiChat::new(\"/api/ai/chat\").message(AiChatBubble::assistant(\"How can I help?\")).render()\n}\n",
     ),
 ];
 
-/// Executes the `yav add <name>` command.
+/// Executes the `yav add <name>` command (compatibility wrapper).
+#[allow(dead_code)]
 pub fn run(component_name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    run_with_force(component_name, false)
+}
+
+/// Executes the `yav add <name> [--force]` command.
+pub fn run_with_force(component_name: &str, force: bool) -> Result<(), Box<dyn std::error::Error>> {
     let name_lower = component_name.to_lowercase();
 
     let matched = AVAILABLE_TEMPLATES
@@ -144,9 +150,9 @@ pub fn run(component_name: &str) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let target_file = target_dir.join(filename);
-    if target_file.exists() {
+    if target_file.exists() && !force {
         println!(
-            "\x1b[33m⚠️ Warning: {} already exists. Overwrite? (Skipping by default)\x1b[0m",
+            "\x1b[33m⚠️ {} already exists (skipped; pass --force to overwrite).\x1b[0m",
             target_file.display()
         );
         return Ok(());

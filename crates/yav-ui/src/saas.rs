@@ -2048,6 +2048,262 @@ pub fn Countdown(props: CountdownProps) -> Node {
     comp.render()
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 15. CommandPalette (Cmd+K global quick navigation)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// An entry in [`CommandPalette`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandPaletteItem {
+    pub label: String,
+    pub href: String,
+    pub shortcut: Option<String>,
+}
+
+impl CommandPaletteItem {
+    #[must_use]
+    pub fn new(label: impl Into<String>, href: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            href: href.into(),
+            shortcut: None,
+        }
+    }
+
+    #[must_use]
+    pub fn shortcut(mut self, shortcut: impl Into<String>) -> Self {
+        self.shortcut = Some(shortcut.into());
+        self
+    }
+}
+
+/// Global keyboard-triggered command palette (`Ctrl/Cmd+K`) powered by `yav:hotkey` & `yav:filter`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommandPaletteProps {
+    pub id: String,
+    pub placeholder: String,
+    pub items: Vec<CommandPaletteItem>,
+    pub class: String,
+}
+
+impl Default for CommandPaletteProps {
+    fn default() -> Self {
+        Self {
+            id: "yav-cmdk".to_string(),
+            placeholder: "Jump to page or action...".to_string(),
+            items: Vec::new(),
+            class: String::new(),
+        }
+    }
+}
+
+/// Functional `rsx!` component rendering a `Cmd+K` trigger button and searchable modal palette.
+#[allow(non_snake_case)]
+pub fn CommandPalette(props: CommandPaletteProps) -> Node {
+    let dialog_id = format!("{}-dialog", props.id);
+    let item_sel = format!(".{}-item", props.id);
+
+    let trigger = Element::new("button")
+        .attr("type", "button")
+        .attr("yav:toggle", format!("#{dialog_id}"))
+        .attr("yav:hotkey", "ctrl+k")
+        .attr(
+            "class",
+            merge_classes(&[
+                "inline-flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs text-slate-500 dark:text-slate-400 hover:border-indigo-400 transition-colors",
+                &props.class,
+            ]),
+        )
+        .child(Node::text("Quick search"))
+        .child(Node::Element(
+            Element::new("kbd")
+                .attr(
+                    "class",
+                    "rounded border border-slate-200 dark:border-slate-700 px-1.5 py-0.5 font-mono text-[10px]",
+                )
+                .child(Node::text("⌘K")),
+        ));
+
+    let mut list = Element::new("div").attr(
+        "class",
+        "max-h-72 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800",
+    );
+    for it in &props.items {
+        let mut row = Element::new("a")
+            .attr("href", &it.href)
+            .attr(
+                "class",
+                format!(
+                    "{}-item flex items-center justify-between px-4 py-2.5 text-sm text-slate-700 dark:text-slate-200 hover:bg-indigo-50 dark:hover:bg-indigo-950/50",
+                    props.id
+                ),
+            )
+            .child(Node::Text(it.label.clone()));
+        if let Some(ref sc) = it.shortcut {
+            row = row.child(Node::Element(
+                Element::new("span")
+                    .attr("class", "font-mono text-xs text-slate-400")
+                    .child(Node::Text(sc.clone())),
+            ));
+        }
+        list = list.child(Node::Element(row));
+    }
+
+    let modal = Element::new("div")
+        .attr("id", &dialog_id)
+        .attr("hidden", "true")
+        .attr("role", "dialog")
+        .attr("aria-modal", "true")
+        .attr("yav:escape", "close")
+        .attr("yav:click-outside", "close")
+        .attr(
+            "class",
+            "hidden fixed inset-0 z-50 flex items-start justify-center bg-slate-950/50 backdrop-blur-sm pt-24 px-4",
+        )
+        .child(Node::Element(
+            Element::new("div")
+                .attr(
+                    "class",
+                    "w-full max-w-lg rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden",
+                )
+                .child(Node::Element(
+                    Element::new("div")
+                        .attr("class", "border-b border-slate-200 dark:border-slate-800 p-3")
+                        .child(Node::Element(
+                            Element::new("input")
+                                .attr("type", "search")
+                                .attr("autofocus", "true")
+                                .attr("yav:filter", item_sel)
+                                .attr("placeholder", &props.placeholder)
+                                .attr(
+                                    "class",
+                                    "w-full bg-transparent text-sm text-slate-900 dark:text-white focus:outline-none",
+                                ),
+                        )),
+                ))
+                .child(Node::Element(list)),
+        ));
+
+    Node::Fragment(vec![Node::Element(trigger), Node::Element(modal)])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 16. FormModal (declarative modal form dialog)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Props for [`FormModal`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FormModalProps {
+    pub id: String,
+    pub trigger_label: String,
+    pub title: String,
+    pub action: String,
+    pub method: String,
+    pub csrf_token: String,
+    pub submit_label: String,
+    pub class: String,
+    pub children: Vec<Node>,
+}
+
+/// Functional `rsx!` modal dialog wrapping a CSRF-protected `<form>`.
+#[allow(non_snake_case)]
+pub fn FormModal(props: FormModalProps) -> Node {
+    let modal_id = if props.id.is_empty() {
+        "yav-form-modal".to_string()
+    } else {
+        props.id.clone()
+    };
+    let method = if props.method.is_empty() {
+        "post".to_string()
+    } else {
+        props.method.clone()
+    };
+    let submit_label = if props.submit_label.is_empty() {
+        "Save".to_string()
+    } else {
+        props.submit_label.clone()
+    };
+
+    let trigger = Element::new("button")
+        .attr("type", "button")
+        .attr("yav:toggle", format!("#{modal_id}"))
+        .attr(
+            "class",
+            merge_classes(&[
+                "inline-flex items-center justify-center rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700 transition-colors",
+                &props.class,
+            ]),
+        )
+        .child(Node::Text(props.trigger_label));
+
+    let mut form_el = Element::new("form")
+        .attr("method", method)
+        .attr("action", props.action)
+        .attr("class", "space-y-4");
+
+    if !props.csrf_token.is_empty() {
+        form_el = form_el.child(Node::Element(
+            Element::new("input")
+                .attr("type", "hidden")
+                .attr("name", "_csrf")
+                .attr("value", props.csrf_token),
+        ));
+    }
+    for ch in props.children {
+        form_el = form_el.child(ch);
+    }
+    form_el = form_el.child(Node::Element(
+        Element::new("div")
+            .attr("class", "flex justify-end gap-2 pt-2")
+            .child(Node::Element(
+                Element::new("button")
+                    .attr("type", "button")
+                    .attr("yav:hide", format!("#{modal_id}"))
+                    .attr(
+                        "class",
+                        "rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium",
+                    )
+                    .child(Node::text("Cancel")),
+            ))
+            .child(Node::Element(
+                Element::new("button")
+                    .attr("type", "submit")
+                    .attr(
+                        "class",
+                        "rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700",
+                    )
+                    .child(Node::Text(submit_label)),
+            )),
+    ));
+
+    let dialog = Element::new("div")
+        .attr("id", &modal_id)
+        .attr("hidden", "true")
+        .attr("role", "dialog")
+        .attr("aria-modal", "true")
+        .attr("yav:escape", "close")
+        .attr("yav:click-outside", "close")
+        .attr(
+            "class",
+            "hidden fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 backdrop-blur-sm p-4",
+        )
+        .child(Node::Element(
+            Element::new("div")
+                .attr(
+                    "class",
+                    "w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-2xl space-y-4",
+                )
+                .child(Node::Element(
+                    Element::new("h3")
+                        .attr("class", "text-lg font-bold text-slate-900 dark:text-white")
+                        .child(Node::Text(props.title)),
+                ))
+                .child(Node::Element(form_el)),
+        ));
+
+    Node::Fragment(vec![Node::Element(trigger), Node::Element(dialog)])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

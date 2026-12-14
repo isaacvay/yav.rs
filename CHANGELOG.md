@@ -5,6 +5,73 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.5] - 2026-12-14
+
+### Added
+
+- **Forms, Multipart Uploads, Auto-Binding & Session Fixation Protection (`yav-core`, `yav-ui`, `yav-server`, `yav`)**:
+  - Implemented `axum::extract::FromRequest` for `MultipartForm` (preserving binary `UploadedFile` metadata and byte payloads up to 10 MB) and re-exported it in `yav_server` and `yav::prelude`.
+  - Added `yav_core::FormFeedback`, `yav_server::{restore_form_feedback, provide_form_feedback}`, and `yav_ui::form::{FormGroup::bind, FormGroup::bound_input}` for automatic SSR inline field errors, `aria-invalid`, and preserved input values after PRG redirects.
+  - Added `Session::rotate_id`, `Session::login_user`, and `Session::logout` to regenerate session IDs and mitigate session fixation attacks.
+- **Database Introspection, Native PostgreSQL Runner, Eager Loading & LiveQuery Hooks (`yav-cli`, `yav-macros`)**:
+  - Added `postgres` feature in `yav-cli` for native Rust execution via `PostgresDatabaseAdapter` in `yav db migrate` / `rollback` / `seed` (keeping `psql` fallback when disabled).
+  - Upgraded `yav db diff` with live SQLite `PRAGMA table_info` schema introspection, automatic `UNIQUE INDEX` / `belongs_to` foreign-key & index generation, and advisory comments for orphan columns.
+  - Added batch `Model::eager_load_<relation>` (`WHERE fk IN (...)` avoiding N+1 queries) and `LiveQuery` mutation hooks (`notify_table_change`, `notify_row_change`, `insert_live`, `update_live`, `delete_live`) to `#[derive(Model)]`.
+- **Advanced `.yav` Routes, Automatic Streaming `loading.rs` & Diagnostics (`yav-macros`, `yav-server`)**:
+  - `.yav` route frontmatter now registers `post` / `put` / `delete` / `patch` handlers directly in `auto_routes!`.
+  - Added scoped `loading.rs` / `_loading.rs` streaming fallbacks via `BoxedHandler::with_streaming_loading` (`StreamingHtml` swap chunks).
+  - Improved `.yav` macro compile errors with exact frontmatter/template starting line numbers via `split_frontmatter_with_lines`.
+- **Asset Manifest Head Helper & CI Template Verification (`yav-build`, CI)**:
+  - Added `AssetManifest::head_links_html` and `preload_links_html` for `<Head>` inclusion of fingerprinted production assets.
+  - Expanded `.github/workflows/ci.yml` smoke test to check all starter templates (`minimal`, `saas`, `ai-rag`, `docs`).
+- **Production-Grade SSG (`yav export`), Static Preview (`yav preview`) & Native Yav SEO Engine (`yav-core`, `yav-server`, `yav-build`, `yav-cli`)**:
+  - Added native `RobotsMeta`, `ArticleMeta`, typed Schema.org `JsonLd` builders (`Organization`, `WebSite`, `WebPage`, `Article`, `BreadcrumbList`, `FAQPage`, `SoftwareApplication`), `SiteSeo` (`YavApp::seo`), fluent SEO helpers on `HtmlPage`, auto-canonical/OpenGraph/Twitter enrichment (`enrich_seo_head_tags`), crawler-ready PNG social card generation (`/_yav/og?format=png`, `generate_og_png`), `Sitemap` `xhtml:link` alternates & `image:image` tags, and `SitemapIndex`.
+  - Fixed `YavApp::export_static` and added `export_static_with_options`, `ExportOptions`, `ExportReport`, `TrailingSlashMode`, and `.static_paths(...)` dynamic route expansion with bounded concurrency, full `Session`/`CsrfToken`/`State`/`Extension` injection (including `not_found_handler`), `/sitemap.xml` & `/robots.txt` file handling without directory collisions, and HTTP status / `Content-Type` filtering.
+  - Upgraded `yav export` (`--release`, `--clean`, `--target generic|cloudflare|netlify|github-pages|vercel|s3`, `--trailing-slash dir|file`, `--jobs`, `--no-sitemap`, `--no-robots`, `--no-minify`, `--no-fingerprint`, `--strict`), running `AssetPipeline` before SSR export, computing SHA-256 CSP inline-script hashes for `_headers` / `vercel.json`, supporting `--base-url` subpaths, generating `.gz` precompressed HTML/XML, auditing broken links/runtime hazards, and updating `yav new` templates with native SEO defaults.
+  - Added `yav preview` local static CDN server supporting clean URLs, `404.html`, `.gz` negotiation, `_headers`, and `_redirects`.
+- **Full CLI Audit Fixes & Developer Experience Hardening (`yav-cli`, `yav-server`, `yav-build`)**:
+  - `yav bench`: converted benchmark suite and `--http` loopback runner to native `async` inside `#[tokio::main]` (eliminating nested Tokio runtime panic) and implemented `--ssr`, `--router`, and `--escaping` flags.
+  - `yav build --edge`: stopped forcing `--target wasm32-unknown-unknown` on standard `axum`/`tokio` apps, added explicit `--target <triple>`, implemented real proxy/asset edge shims, and honored `[build].public_dir` + `[assets].static_dirs` in `BuildPipeline`.
+  - `yav docker` & `yav deploy`: replaced broken `/dev/tcp` Debian healthchecks with `curl`, compiled Tailwind in `deploy docker`, created `/app/data` owned by non-root user, removed weak `changeme-in-production` fallback, added `build.rs` + `tauri-build` to `deploy tauri`, and protected existing `docker-compose.yml` / `.dockerignore` with `--force`.
+  - `yav db`: shared comment/dollar-quote/trigger-aware SQL splitter (`split_sql_statements`), added `_yav_migrations` DB-table sync for `status`/`migrate`/`rollback`, `--steps` on `rollback`, idempotent `seed.sql`, and nested-paren schema parsing in `diff`.
+  - `yav routes`, `yav sitemap`, `yav check`, `yav pwa`, `yav dev`, `yav analyze`, `yav add`, `yav generate`, `yav doctor`, `yav test`, `yav workspace`, `yav migrate`, `yav run`, `yav ext`, and `yav docs`: AST (`syn`) method/model scanning, `--force` flags, `package.yavml` path awareness, `yav migrate <framework> --path` CLI parity, monorepo shared-package cache invalidation, and `docs/cli.md` alignment.
+
+## [0.2.4] - 2026-12-07
+
+### Added
+
+- **Native SQLite CLI Migrations & Incremental AST `yav db diff` (`yav-cli`)**:
+  - `yav db migrate`, `rollback`, and `seed` now execute SQLite SQL natively in Rust via `SqliteDatabaseAdapter` (`default = ["sqlite"]` feature in `yav-cli`), eliminating external `sqlite3` CLI dependencies.
+  - `yav db diff` now parses `#[derive(Model)]` structs with `syn` (`#[model(table = "...")]`, `#[table("...")]`, `#[model(skip/unique/column)]`) and diffs against existing `migrations/*.sql` to emit incremental `ALTER TABLE ... ADD COLUMN ...` statements.
+- **Full `yav new --template` Starters (`yav-cli`)**:
+  - Upgraded `saas` (`CommandPalette`, `FormModal`, PRG `ValidatedForm`, `semantic_tokens_style()`), `ai-rag` (`SemanticChunker`, `VectorIndex`, `stream_text_sse`), and `docs` (`parse_markdown`, `SearchIndex`) into real compilable starter routes registered in `src/routes/mod.rs`.
+- **Route Error Boundaries, `.yav` Middlewares & ORM Pagination (`yav-macros`, `yav-server`)**:
+  - `auto_routes!` now supports scoped `error.rs` / `_error.rs` directory error boundaries (`BoxedHandler::with_error_boundary`) and wires folder middlewares/error boundaries onto `.yav` / `.rsx` route files.
+  - Added `Model::paginate_query(page, per_page)` and `Model::paginate(db, page, per_page)` helpers to `#[derive(Model)]`.
+- **Transport-Agnostic Dispatch & PRG Form Workflows (`yav-server`, `yav`)**:
+  - Added `YavApp::dispatch_in_process` / `dispatch_router` (`InProcessResponse`) for zero-socket HTTP dispatch.
+  - Added Post/Redirect/Get validation helpers (`ActionResponse::redirect_with_errors`, `flash_form_errors`, `restore_form_errors`).
+- **Scoped Style Deduplication (`yav-core`)**:
+  - `render_to_string` / `render_to_buf` now deduplicate `<style data-yav-scoped="...">` tags automatically when a `.yav` component renders multiple times on the same page.
+
+## [0.2.3] - 2026-12-07
+
+### Added
+
+- **`.yav` Single-File Component Ergonomics (`yav-macros`)**:
+  - Auto-import `yav::ui::prelude::*` (`*Props`) when importing `"yav/ui"` in `.yav` frontmatter, `<slot />` / `<slot></slot>` expansion to `{props.children.clone()}` (with auto-injected `children: Vec<Node>`), and `<style scoped>` deterministic `.yav-s-<hash>` namespacing.
+- **Server Extractors & Persistent Jobs (`yav-server`)**:
+  - Added `ValidatedForm<T>` (`FromRequest` using `FromFormData`), `CsrfToken` (`FromRequestParts` bound to `Session` + `SessionSecret`), and `PersistentJobQueue` / `PersistentJobRecord` backed by `DatabaseAdapter` with retry and dead-letter lifecycle.
+- **UI Tokens & Interactive Composites (`yav-ui`)**:
+  - Added `semantic_tokens_style()` (`--yav-surface`, `--yav-border`, `--yav-accent`, `--yav-fg`, `--yav-muted` for light & `.dark`), `CommandPalette` (`yav:hotkey="ctrl+k"`, `yav:toggle`, `yav:filter`), and `FormModal`.
+- **Automatic `yav-ui` Tailwind Safelist (`yav-build`)**:
+  - `TailwindManager::run_build` and `run_watch` now auto-generate `.yav/cache/yav-ui-safelist.html` so external `yav new` apps retain all `yav-ui` utility classes.
+- **Developer Experience & CLI Commands (`yav-cli`)**:
+  - `yav dev`: passive 24-hour crates.io update notifier (non-blocking, notifies without auto-updating) and browser error overlay on compilation failures (`notify_error` / `notify_clear_error`).
+  - `yav db diff`: scans `src/**/*.rs` for `#[derive(Model)]` + `#[table("...")]` structs to generate timestamped `-- Up` / `-- Down` SQL migrations.
+  - `yav check --zero-js`: enforces zero client-side JavaScript markers in `src/`.
+  - `yav new --template <minimal|saas|ai-rag|docs>`: starter templates for new projects.
+
 ## [0.2.2] - 2026-12-02
 
 ### Improved

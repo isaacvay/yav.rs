@@ -11,25 +11,37 @@ pub fn run(force: bool) -> Result<(), Box<dyn std::error::Error>> {
     let compose_path = Path::new("docker-compose.yml");
     let ignore_path = Path::new(".dockerignore");
 
-    if dockerfile_path.exists() && !force {
-        println!("⚠️  Dockerfile already exists. Use --force to overwrite.");
-        return Ok(());
-    }
-
-    // Detect package name from Cargo.toml or package.yavml
-    let app_name = detect_app_name().unwrap_or_else(|| "yav-app".to_string());
+    // Detect package name and Tailwind/public configuration from package.yavml / Cargo.toml
+    let manifest = yav_build::PackageYav::discover().ok();
+    let app_name = manifest
+        .as_ref()
+        .map(|m| m.package.name.clone())
+        .or_else(detect_app_name)
+        .unwrap_or_else(|| "yav-app".to_string());
+    let tw_version = manifest
+        .as_ref()
+        .map(|m| m.tailwind.version.clone())
+        .unwrap_or_else(|| "3.4.17".to_string());
 
     let has_crates = Path::new("crates").exists();
     let has_public = Path::new("public").exists();
 
     // 1. Dockerfile
-    let dockerfile_content = generate_dockerfile(&app_name, has_crates, has_public);
-    fs::write(dockerfile_path, dockerfile_content)?;
-    println!("  created Dockerfile (multi-stage minimal Alpine build)");
+    if dockerfile_path.exists() && !force {
+        println!("⚠️  Dockerfile already exists (use --force to overwrite).");
+    } else {
+        let dockerfile_content =
+            generate_dockerfile_with_tw(&app_name, has_crates, has_public, &tw_version);
+        fs::write(dockerfile_path, dockerfile_content)?;
+        println!("  created Dockerfile (multi-stage minimal Alpine build)");
+    }
 
     // 2. docker-compose.yml
-    let compose_content = format!(
-        r#"services:
+    if compose_path.exists() && !force {
+        println!("ℹ️  docker-compose.yml already exists (use --force to overwrite).");
+    } else {
+        let compose_content = format!(
+            r#"services:
   web:
     build: .
     container_name: {app_name}
@@ -40,25 +52,37 @@ pub fn run(force: bool) -> Result<(), Box<dyn std::error::Error>> {
       - HOST=0.0.0.0
       - PORT=3000
       - RUST_LOG=info
+      - DATABASE_URL=sqlite:///app/data/app.db
       - SESSION_SECRET=${{SESSION_SECRET:?ERROR: Set SESSION_SECRET environment variable before starting}}
+    volumes:
+      - app-data:/app/data
     restart: unless-stopped
+
+volumes:
+  app-data:
 "#
-    );
-    fs::write(compose_path, compose_content)?;
-    println!("  created docker-compose.yml");
+        );
+        fs::write(compose_path, compose_content)?;
+        println!("  created docker-compose.yml");
+    }
 
     // 3. .dockerignore
-    let ignore_content = r#"target/
+    if ignore_path.exists() && !force {
+        println!("ℹ️  .dockerignore already exists (use --force to overwrite).");
+    } else {
+        let ignore_content = r#"target/
 .git/
 .gitignore
 .env*
 *.md
 docs/
+dist/
 "#;
-    fs::write(ignore_path, ignore_content)?;
-    println!("  created .dockerignore");
+        fs::write(ignore_path, ignore_content)?;
+        println!("  created .dockerignore");
+    }
 
-    println!("\n✨ Docker configuration generated successfully!");
+    println!("\n✨ Docker configuration check/generation complete!");
     println!("Run with: docker compose up --build");
     Ok(())
 }
@@ -77,8 +101,19 @@ fn detect_app_name() -> Option<String> {
     None
 }
 
-/// Generate Dockerfile contents tailored to project structure.
+/// Generate Dockerfile contents tailored to project structure (default Tailwind v3.4.17).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn generate_dockerfile(app_name: &str, has_crates: bool, has_public: bool) -> String {
+    generate_dockerfile_with_tw(app_name, has_crates, has_public, "3.4.17")
+}
+
+/// Generate Dockerfile contents tailored to project structure and pinned Tailwind version.
+pub fn generate_dockerfile_with_tw(
+    app_name: &str,
+    has_crates: bool,
+    has_public: bool,
+    tw_version: &str,
+) -> String {
     let copy_crates = if has_crates {
         "COPY crates ./crates/\n"
     } else {
@@ -86,11 +121,6 @@ pub fn generate_dockerfile(app_name: &str, has_crates: bool, has_public: bool) -
     };
     let copy_public = if has_public {
         "COPY public ./public/\n"
-    } else {
-        ""
-    };
-    let copy_runtime_public = if has_public {
-        "COPY --from=builder /app/public /app/public\n"
     } else {
         ""
     };
@@ -102,7 +132,7 @@ pub fn generate_dockerfile(app_name: &str, has_crates: bool, has_public: bool) -
 # ==========================================
 
 # 1. Builder Stage
-FROM rust:1.88-alpine3.20 AS builder
+FROM rust:1.94-alpine3.21 AS builder
 WORKDIR /app
 
 RUN apk add --no-cache musl-dev curl build-base
@@ -111,18 +141,19 @@ RUN apk add --no-cache musl-dev curl build-base
 COPY Cargo.toml Cargo.lock* package.yavml* ./
 {copy_crates}COPY src ./src/
 {copy_public}
-# Build application in release mode and compile Tailwind CSS if present
+# Always ensure /app/public exists (even when public/ was not in context yet)
+# and compile Tailwind CSS if input exists
 ENV CARGO_INCREMENTAL=0
-RUN cargo build --release && \
+RUN mkdir -p public && \
+    cargo build --release && \
     TW_IN=""; \
     if [ -f "src/styles/app.css" ]; then TW_IN="src/styles/app.css"; \
     elif [ -f "public/input.css" ]; then TW_IN="public/input.css"; fi; \
     if [ -n "$TW_IN" ]; then \
-      mkdir -p public && \
       ARCH=$(uname -m); \
       if [ "$ARCH" = "aarch64" ]; then TW_ARCH="linux-arm64-musl"; TW_SHA="69b1378b8133192d7d2feb12a116fa12d035594f58db3eff215879e4ad8cf39b"; else TW_ARCH="linux-x64-musl"; TW_SHA="7d24f7fa191d2193b78cd5f5a42a6093e14409521908529f42d80b11fde1f1d4"; fi; \
-      curl -sSL "https://github.com/tailwindlabs/tailwindcss/releases/download/v3.4.17/tailwindcss-${{TW_ARCH}}" -o /tmp/tailwindcss && \
-      echo "$TW_SHA  /tmp/tailwindcss" | sha256sum -c - && \
+      curl -sSL "https://github.com/tailwindlabs/tailwindcss/releases/download/v{tw_version}/tailwindcss-${{TW_ARCH}}" -o /tmp/tailwindcss && \
+      if [ "{tw_version}" = "3.4.17" ]; then echo "$TW_SHA  /tmp/tailwindcss" | sha256sum -c -; fi && \
       chmod +x /tmp/tailwindcss && \
       /tmp/tailwindcss -i "$TW_IN" -o public/styles.css --content "./src/**/*.{{rs,yavml,yav,rsx,html}},./public/**/*.html" --minify; \
     fi
@@ -135,8 +166,8 @@ WORKDIR /app
 RUN addgroup -S appgroup && adduser -S appuser -G appgroup
 
 COPY --from=builder /app/target/release/{app_name} /app/server
-{copy_runtime_public}
-RUN chown -R appuser:appgroup /app
+COPY --from=builder /app/public /app/public
+RUN mkdir -p /app/data && chown -R appuser:appgroup /app
 USER appuser
 
 ENV YAV_ENV=production

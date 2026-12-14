@@ -99,17 +99,25 @@ async fn run_unit_tests(args: &[String]) -> Result<(), Box<dyn std::error::Error
 }
 
 async fn run_e2e_tests(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    println!("  \x1b[90mLooking for E2E tests in tests/e2e/ ...\x1b[0m\n");
+    println!("  \x1b[90mLooking for E2E tests in tests/e2e ...\x1b[0m\n");
 
-    let test_dir = std::path::Path::new("tests/e2e");
-    if !test_dir.exists() {
-        println!("\x1b[33m⚠ No tests/e2e/ directory found.\x1b[0m");
-        println!("  Create tests/e2e/*.rs files with #[tokio::test] functions.");
+    let e2e_file = std::path::Path::new("tests/e2e.rs");
+    let e2e_main = std::path::Path::new("tests/e2e/main.rs");
+    let e2e_dir = std::path::Path::new("tests/e2e");
+
+    if !e2e_file.is_file() && !e2e_dir.is_dir() {
+        println!("\x1b[33m⚠ No tests/e2e.rs or tests/e2e/ directory found.\x1b[0m");
+        println!("  Create tests/e2e.rs (or tests/e2e/main.rs) with #[tokio::test] functions.");
         println!("  Use `TestClient` for HTTP assertions.\n");
         return Ok(());
     }
 
-    let mut cmd_args = vec!["--test".to_string(), "e2e".to_string()];
+    let mut cmd_args = if e2e_file.is_file() || e2e_main.is_file() {
+        vec!["--test".to_string(), "e2e".to_string()]
+    } else {
+        // Folder tests/e2e/*.rs without main.rs: run Cargo test filtered by `e2e`
+        vec!["e2e".to_string()]
+    };
     cmd_args.extend_from_slice(args);
 
     let status = tokio::process::Command::new("cargo")
@@ -137,7 +145,20 @@ async fn run_visual_tests(args: &[String]) -> Result<(), Box<dyn std::error::Err
         println!("  Use `insta::assert_snapshot!()` in your tests.\n");
     }
 
-    let mut cmd_args = vec!["--features".to_string(), "visual-tests".to_string()];
+    let has_visual_feature = std::fs::read_to_string("Cargo.toml")
+        .map(|s| s.contains("visual-tests"))
+        .unwrap_or(false);
+
+    let mut cmd_args = if has_visual_feature {
+        vec!["--features".to_string(), "visual-tests".to_string()]
+    } else {
+        println!("  \x1b[90mNo `visual-tests` feature in Cargo.toml; filtering tests matching `visual`...\x1b[0m");
+        if args.iter().any(|a| !a.starts_with('-')) {
+            Vec::new()
+        } else {
+            vec!["visual".to_string()]
+        }
+    };
     cmd_args.extend_from_slice(args);
 
     let status = tokio::process::Command::new("cargo")
@@ -161,13 +182,12 @@ async fn run_visual_tests(args: &[String]) -> Result<(), Box<dyn std::error::Err
 async fn run_coverage_tests(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     println!("  \x1b[90mRunning tests with coverage instrumentation...\x1b[0m\n");
 
-    // Try cargo-llvm-cov first, then fall back to source-based coverage
     let llvm_cov = tokio::process::Command::new("cargo")
         .args(["llvm-cov", "--version"])
         .output()
         .await;
 
-    if llvm_cov.is_ok() && llvm_cov.unwrap().status.success() {
+    if llvm_cov.is_ok_and(|o| o.status.success()) {
         let mut cmd_args = vec![
             "llvm-cov".to_string(),
             "--html".to_string(),
@@ -188,10 +208,9 @@ async fn run_coverage_tests(args: &[String]) -> Result<(), Box<dyn std::error::E
             Err("Coverage run failed".into())
         }
     } else {
-        println!("  \x1b[33m⚠ cargo-llvm-cov not installed.\x1b[0m");
-        println!("  Install with: cargo install cargo-llvm-cov");
-        println!("  Falling back to standard test run...\n");
-        run_unit_tests(args).await
+        eprintln!("  \x1b[31m✖ cargo-llvm-cov is not installed in PATH.\x1b[0m");
+        eprintln!("    Install it with: cargo install cargo-llvm-cov");
+        Err("`cargo-llvm-cov` is required for `yav test --coverage`".into())
     }
 }
 

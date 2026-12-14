@@ -5,6 +5,43 @@
 use std::process::{Command, ExitStatus};
 use yav_build::manifest::PackageYav;
 
+fn load_dotenv_vars() -> Vec<(String, String)> {
+    let mut vars = Vec::new();
+    let Ok(content) = std::fs::read_to_string(".env") else {
+        return vars;
+    };
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let clean_line = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+        if let Some((key, raw_val)) = clean_line.split_once('=') {
+            let k = key.trim();
+            if k.is_empty() || std::env::var_os(k).is_some() {
+                continue;
+            }
+            let v_trim = raw_val.trim();
+            let val = if let Some(q) = v_trim.chars().next().filter(|&c| c == '"' || c == '\'') {
+                if let Some(end) = v_trim[q.len_utf8()..].find(q) {
+                    v_trim[q.len_utf8()..q.len_utf8() + end].to_string()
+                } else {
+                    v_trim.to_string()
+                }
+            } else {
+                v_trim
+                    .split('#')
+                    .next()
+                    .unwrap_or(v_trim)
+                    .trim()
+                    .to_string()
+            };
+            vars.push((k.to_string(), val));
+        }
+    }
+    vars
+}
+
 /// Execute a named script defined in `package.yavml`.
 ///
 /// **Security:** The script template from `package.yavml` is executed via the
@@ -28,12 +65,19 @@ pub fn run(script: &str, args: &[String]) -> Result<(), Box<dyn std::error::Erro
         } else {
             format!("{} {}", cmd_template, display_args)
         };
+        let dotenv = load_dotenv_vars();
 
         #[cfg(target_os = "windows")]
-        let status = Command::new("cmd").args(["/C", &full_cmd]).status()?;
+        let status = Command::new("cmd")
+            .args(["/C", &full_cmd])
+            .envs(dotenv)
+            .status()?;
 
         #[cfg(not(target_os = "windows"))]
-        let status = Command::new("sh").args(["-c", &full_cmd]).status()?;
+        let status = Command::new("sh")
+            .args(["-c", &full_cmd])
+            .envs(dotenv)
+            .status()?;
 
         handle_exit_status(status);
         Ok(())

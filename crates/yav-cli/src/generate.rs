@@ -170,7 +170,7 @@ pub async fn handler(_req: Request) -> HtmlPage {{
         .collect::<Vec<_>>()
         .join("::");
     println!(
-        "\x1b[36mℹ Wire in main.rs:\x1b[0m .get(\"{route_pattern}\", routes::{mod_chain}::handler)"
+        "\x1b[36mℹ Active automatically via yav::auto_routes! (or wire manually: .get(\"{route_pattern}\", routes::{mod_chain}::handler))\x1b[0m"
     );
 
     Ok(())
@@ -600,6 +600,61 @@ pub fn scan_api_models(root: &Path) -> Vec<ScannedModel> {
     models
 }
 
+fn syn_type_to_rust_string(ty: &syn::Type) -> String {
+    match ty {
+        syn::Type::Path(tp) => {
+            let mut segs = Vec::new();
+            for seg in &tp.path.segments {
+                let name = seg.ident.to_string();
+                match &seg.arguments {
+                    syn::PathArguments::AngleBracketed(args) => {
+                        let inner: Vec<String> = args
+                            .args
+                            .iter()
+                            .filter_map(|a| match a {
+                                syn::GenericArgument::Type(t) => Some(syn_type_to_rust_string(t)),
+                                _ => None,
+                            })
+                            .collect();
+                        if inner.is_empty() {
+                            segs.push(name);
+                        } else {
+                            segs.push(format!("{name}<{}>", inner.join(", ")));
+                        }
+                    }
+                    _ => segs.push(name),
+                }
+            }
+            segs.join("::")
+        }
+        syn::Type::Reference(tr) => {
+            format!("&{}", syn_type_to_rust_string(&tr.elem))
+        }
+        _ => "unknown".to_string(),
+    }
+}
+
+fn has_api_schema_derive(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if !attr.path().is_ident("derive") {
+            return false;
+        }
+        let mut found = false;
+        let _ = attr.parse_nested_meta(|meta| {
+            if let Some(last) = meta.path.segments.last() {
+                if matches!(
+                    last.ident.to_string().as_str(),
+                    "Serialize" | "Deserialize" | "ApiSchema" | "JsonSchema" | "TS" | "Model"
+                ) {
+                    found = true;
+                }
+            }
+            Ok(())
+        });
+        found
+    })
+}
+
 fn collect_models_recursive(dir: &Path, acc: &mut Vec<ScannedModel>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -616,89 +671,64 @@ fn collect_models_recursive(dir: &Path, acc: &mut Vec<ScannedModel>) {
         let Ok(content) = fs::read_to_string(&path) else {
             continue;
         };
-        let lines: Vec<&str> = content.lines().collect();
-        let mut i = 0;
-        let mut pending_schema_derive = false;
-        while i < lines.len() {
-            let trimmed = lines[i].trim();
-            if trimmed.starts_with("#[derive(")
-                && (trimmed.contains("Serialize")
-                    || trimmed.contains("Deserialize")
-                    || trimmed.contains("ApiSchema")
-                    || trimmed.contains("JsonSchema")
-                    || trimmed.contains("TS"))
-            {
-                pending_schema_derive = true;
-                i += 1;
+        let Ok(parsed) = syn::parse_file(&content) else {
+            continue;
+        };
+        for item in &parsed.items {
+            let syn::Item::Struct(st) = item else {
+                continue;
+            };
+            if !has_api_schema_derive(&st.attrs) {
                 continue;
             }
-            if pending_schema_derive && trimmed.starts_with("#[") {
-                i += 1;
+            let syn::Fields::Named(ref named) = st.fields else {
                 continue;
-            }
-            if pending_schema_derive {
-                pending_schema_derive = false;
-                if let Some(rest) = trimmed
-                    .strip_prefix("pub struct ")
-                    .or_else(|| trimmed.strip_prefix("struct "))
-                {
-                    let name: String = rest
-                        .chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                        .collect();
-                    if !name.is_empty() && trimmed.contains('{') {
-                        let mut fields = Vec::new();
-                        let mut j = i + 1;
-                        while j < lines.len() {
-                            let f_line = lines[j].trim();
-                            if f_line.starts_with('}') {
-                                break;
+            };
+            let mut fields = Vec::new();
+            for field in &named.named {
+                let Some(ident) = field.ident.as_ref() else {
+                    continue;
+                };
+                let mut skip = false;
+                let mut field_name = ident.to_string();
+                for attr in &field.attrs {
+                    if attr.path().is_ident("serde") {
+                        let _ = attr.parse_nested_meta(|meta| {
+                            if meta.path.is_ident("skip") {
+                                skip = true;
+                            } else if meta.path.is_ident("rename") {
+                                let _eq: syn::Token![=] = meta.input.parse()?;
+                                let lit: syn::LitStr = meta.input.parse()?;
+                                field_name = lit.value();
                             }
-                            if let Some((f_left, f_right)) = f_line.split_once(':') {
-                                let clean_name = f_left
-                                    .trim()
-                                    .strip_prefix("pub ")
-                                    .unwrap_or(f_left.trim())
-                                    .trim();
-                                if !clean_name.is_empty()
-                                    && !clean_name.starts_with("//")
-                                    && !clean_name.starts_with('#')
-                                    && clean_name
-                                        .chars()
-                                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
-                                {
-                                    let raw_ty = f_right
-                                        .split("//")
-                                        .next()
-                                        .unwrap_or("")
-                                        .trim()
-                                        .trim_end_matches(',')
-                                        .trim();
-                                    let (optional, inner_ty) = if let Some(inner) = raw_ty
-                                        .strip_prefix("Option<")
-                                        .and_then(|s| s.strip_suffix('>'))
-                                    {
-                                        (true, inner.trim().to_string())
-                                    } else {
-                                        (false, raw_ty.to_string())
-                                    };
-                                    fields.push(ScannedField {
-                                        name: clean_name.to_string(),
-                                        rust_type: inner_ty,
-                                        optional,
-                                    });
-                                }
-                            }
-                            j += 1;
-                        }
-                        if !fields.is_empty() {
-                            acc.push(ScannedModel { name, fields });
-                        }
-                        i = j;
+                            Ok(())
+                        });
                     }
                 }
+                if skip {
+                    continue;
+                }
+                let raw_ty = syn_type_to_rust_string(&field.ty);
+                let (optional, inner_ty) = if let Some(inner) = raw_ty
+                    .strip_prefix("Option<")
+                    .and_then(|s| s.strip_suffix('>'))
+                {
+                    (true, inner.trim().to_string())
+                } else {
+                    (false, raw_ty)
+                };
+                fields.push(ScannedField {
+                    name: field_name,
+                    rust_type: inner_ty,
+                    optional,
+                });
             }
-            i += 1;
+            if !fields.is_empty() {
+                acc.push(ScannedModel {
+                    name: st.ident.to_string(),
+                    fields,
+                });
+            }
         }
     }
 }
@@ -843,11 +873,31 @@ pub fn generate_openapi(
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("openapi.json"));
 
-    let routes = scan_route_patterns(root);
+    let routes_dir = root.join("src").join("routes");
+    let inspected = crate::routes_cmd::inspect_routes(&routes_dir);
+    let route_methods: Vec<(String, Vec<String>)> = if inspected.is_empty() {
+        scan_route_patterns(root)
+            .into_iter()
+            .map(|p| (p, vec!["get".to_string()]))
+            .collect()
+    } else {
+        inspected
+            .into_iter()
+            .map(|row| {
+                let m = row
+                    .methods
+                    .split(',')
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                (row.pattern, m)
+            })
+            .collect()
+    };
 
     let mut paths_obj = serde_json::Map::new();
 
-    for route in routes {
+    for (route, methods) in route_methods {
         // Convert :id to {id} for OpenAPI standards
         let mut openapi_path = String::new();
         let mut path_params = Vec::new();
@@ -875,38 +925,39 @@ pub fn generate_openapi(
             openapi_path = "/".to_string();
         }
 
-        let mut get_op = serde_json::json!({
-            "summary": format!("Handler for {}", route),
-            "operationId": format!("get_{}", route.replace('/', "_").replace([':', '*', '{', '}'], "")),
-            "responses": {
-                "200": {
-                    "description": "Successful HTML or JSON response",
-                    "content": {
-                        "text/html": {
-                            "schema": { "type": "string" }
+        let mut path_item = serde_json::Map::new();
+        for method in methods {
+            let mut op = serde_json::json!({
+                "summary": format!("{} handler for {}", method.to_uppercase(), route),
+                "operationId": format!("{}_{}", method, route.replace('/', "_").replace([':', '*', '{', '}'], "")),
+                "responses": {
+                    "200": {
+                        "description": "Successful HTML or JSON response",
+                        "content": {
+                            "text/html": {
+                                "schema": { "type": "string" }
+                            }
                         }
                     }
                 }
-            }
-        });
+            });
 
-        if !path_params.is_empty() {
-            let params_json: Vec<serde_json::Value> = path_params
-                .iter()
-                .map(|p| {
-                    serde_json::json!({
-                        "name": p,
-                        "in": "path",
-                        "required": true,
-                        "schema": { "type": "string" }
+            if !path_params.is_empty() {
+                let params_json: Vec<serde_json::Value> = path_params
+                    .iter()
+                    .map(|p| {
+                        serde_json::json!({
+                            "name": p,
+                            "in": "path",
+                            "required": true,
+                            "schema": { "type": "string" }
+                        })
                     })
-                })
-                .collect();
-            get_op["parameters"] = serde_json::Value::Array(params_json);
+                    .collect();
+                op["parameters"] = serde_json::Value::Array(params_json);
+            }
+            path_item.insert(method, op);
         }
-
-        let mut path_item = serde_json::Map::new();
-        path_item.insert("get".to_string(), get_op);
         paths_obj.insert(openapi_path, serde_json::Value::Object(path_item));
     }
 
@@ -1186,10 +1237,11 @@ pub fn page() -> Node {{
             })
             .collect();
         let detail_content = format!(
-            r#"use yav::prelude::*;
+            r#"use axum::response::Redirect;
+use yav::prelude::*;
 
-pub fn page() -> Node {{
-    rsx! {{
+pub async fn get() -> HtmlPage {{
+    HtmlPage::new(rsx! {{
         <div class="admin-card">
             <h1>"Edit {}"</h1>
             <form method="post" action="/admin/{snake}">
@@ -1200,21 +1252,32 @@ pub fn page() -> Node {{
                 </div>
             </form>
         </div>
-    }}
+    }})
+    .title("Edit {}")
+}}
+
+pub async fn post() -> Redirect {{
+    // Persist updated fields to your database model here
+    Redirect::to("/admin/{snake}")
 }}
 "#,
             model.name,
-            form_fields.join("\n")
+            form_fields.join("\n"),
+            model.name
         );
         fs::write(model_dir.join("[id].rs"), detail_content)?;
         println!("\x1b[32m✔ Created admin detail:\x1b[0m src/routes/admin/{snake}/[id].rs");
     }
 
+    let _ = ensure_mod_registered(
+        &root.join("src").join("routes").join("mod.rs"),
+        "admin",
+        false,
+    );
     println!(
-        "\n\x1b[32m✔ Admin dashboard scaffolded!\x1b[0m {} model(s) configured.",
+        "\n\x1b[32m✔ Admin dashboard scaffolded!\x1b[0m {} model(s) configured (auto-discovered via `yav::auto_routes!`).",
         filtered.len()
     );
-    println!("  Add `mod admin;` to your routes module and use `AdminLayout` as the layout.");
     Ok(())
 }
 

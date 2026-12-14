@@ -18,9 +18,17 @@ pub enum SourceFramework {
 
 #[derive(Args, Debug, Clone)]
 pub struct MigrateArgs {
+    /// Optional positional source framework (`nextjs`, `leptos`, `actix`, or `auto`)
+    #[arg(value_enum)]
+    pub source: Option<SourceFramework>,
+
     /// Source framework (`nextjs`, `leptos`, `actix`, or `auto`)
     #[arg(long, value_enum, default_value_t = SourceFramework::Auto)]
     pub from: SourceFramework,
+
+    /// Path to the existing project directory to analyze (defaults to `.`)
+    #[arg(short, long, default_value = ".")]
+    pub path: PathBuf,
 
     /// Write starter `package.yavml` and `src/routes/` stubs without overwriting existing files
     #[arg(long)]
@@ -134,7 +142,18 @@ fn scan_next_routes(base: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
                     .unwrap_or(&p)
                     .to_string_lossy()
                     .replace('\\', "/");
-                let route = format!("/{}", rel.trim_end_matches(name).trim_end_matches('/'));
+                let cleaned = rel
+                    .trim_end_matches(name)
+                    .trim_end_matches('/')
+                    .split('/')
+                    .filter(|seg| !seg.is_empty() && !(seg.starts_with('(') && seg.ends_with(')')))
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let route = if cleaned.is_empty() {
+                    "/".to_string()
+                } else {
+                    format!("/{cleaned}")
+                };
                 out.push((route, rel));
             }
         }
@@ -163,10 +182,20 @@ fn scan_rust_markers(dir: &Path, marker: &str, out: &mut Vec<(String, String)>) 
     }
 }
 
+fn route_to_yav_rel_path(route: &str) -> String {
+    let trimmed = route.trim_matches('/');
+    if trimmed.is_empty() {
+        "page.rs".to_string()
+    } else {
+        format!("{trimmed}.rs")
+    }
+}
+
 /// Execute `yav migrate`.
 pub fn run(args: &MigrateArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let root = PathBuf::from(".");
-    let report = analyze_migration(&root, args.from);
+    let root = &args.path;
+    let requested = args.source.unwrap_or(args.from);
+    let report = analyze_migration(root, requested);
 
     println!("\n  \x1b[1;36myav migrate\x1b[0m \x1b[90m— Framework Migration Analyzer\x1b[0m\n");
     println!(
@@ -186,7 +215,8 @@ pub fn run(args: &MigrateArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if args.apply {
-        let yavml = root.join("package.yavml");
+        let out_root = Path::new(".");
+        let yavml = out_root.join("package.yavml");
         if !yavml.exists() {
             fs::write(
                 &yavml,
@@ -194,14 +224,34 @@ pub fn run(args: &MigrateArgs) -> Result<(), Box<dyn std::error::Error>> {
             )?;
             println!("\n  \x1b[32m✔ Created package.yavml\x1b[0m");
         }
-        fs::create_dir_all(root.join("src").join("routes"))?;
-        let stub = root.join("src").join("routes").join("page.rs");
-        if !stub.exists() {
-            fs::write(
-                &stub,
-                "use yav::prelude::*;\n\npub fn page() -> Node {\n    rsx! { <main><h1>\"Migrated to Yav.rs\"</h1></main> }\n}\n",
-            )?;
-            println!("  \x1b[32m✔ Created starter src/routes/page.rs\x1b[0m");
+        let routes_base = out_root.join("src").join("routes");
+        fs::create_dir_all(&routes_base)?;
+        if report.detected == SourceFramework::Nextjs && !report.routes_found.is_empty() {
+            for (route, src_rel) in &report.routes_found {
+                let rel_file = route_to_yav_rel_path(route);
+                let target = routes_base.join(&rel_file);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if !target.exists() {
+                    fs::write(
+                        &target,
+                        format!(
+                            "// Migrated route from Next.js `{src_rel}`\nuse yav::prelude::*;\n\npub async fn get() -> HtmlPage {{\n    HtmlPage::new(rsx! {{ <main><h1>\"{route}\"</h1></main> }})\n        .title(\"{route}\")\n}}\n"
+                        ),
+                    )?;
+                    println!("  \x1b[32m✔ Created src/routes/{rel_file}\x1b[0m");
+                }
+            }
+        } else {
+            let stub = routes_base.join("page.rs");
+            if !stub.exists() {
+                fs::write(
+                    &stub,
+                    "use yav::prelude::*;\n\npub fn page() -> Node {\n    rsx! { <main><h1>\"Migrated to Yav.rs\"</h1></main> }\n}\n",
+                )?;
+                println!("  \x1b[32m✔ Created starter src/routes/page.rs\x1b[0m");
+            }
         }
     }
 

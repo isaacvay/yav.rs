@@ -54,3 +54,6 @@ Instead:
 - The exact rustc error (file name, line number, and compiler diagnostic) is captured.
 - An interactive, accessible dark-mode error modal (`#yav-error-overlay`) is pushed to all connected browsers.
 - Once you fix the code in your editor and save, the error overlay vanishes automatically and the page updates.
+
+### 4. Passive Update Notification
+`yav dev` runs a non-blocking background check against crates.io at most once every 24 hours (cached in `~/.yav/update-check.json`). If a newer `yav-cli` version is available, it prints a single notice suggesting `yav update` without performing any automatic installation.
