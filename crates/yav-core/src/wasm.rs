@@ -219,7 +219,7 @@ impl WasmIsland {
 impl Component for WasmIsland {
     fn render(&self) -> Node {
         let fallback_node = match &self.props.fallback {
-            Some(fb) => Node::raw(fb.clone()),
+            Some(fb) => Node::raw(crate::escape::sanitize_html_strict(fb)),
             None => Node::Element(
                 Element::new("div")
                     .attr("class", "text-xs text-slate-500 animate-pulse")

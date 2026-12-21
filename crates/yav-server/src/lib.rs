@@ -81,6 +81,7 @@ pub mod plugin;
 pub mod ppr;
 pub mod rate_limit;
 pub mod rebac;
+pub mod redis;
 pub mod replica_pool;
 pub mod resilience;
 pub mod resumable_upload;
@@ -464,8 +465,12 @@ pub mod prelude {
     pub use crate::ppr::{
         global_component_cache, ppr_placeholder, ComponentCache, PprPage, PprSlot,
     };
-    pub use crate::rate_limit::{RateLimitConfig, RateLimiter};
+    pub use crate::rate_limit::{GcraRateLimiter, RateLimitConfig, RateLimiter};
     pub use crate::rebac::{RebacGraph, RelationshipTuple};
+    pub use crate::redis::{
+        RedisCacheAdapter, RedisClient, RedisConfig, RedisDistributedLock, RedisRateLimiter,
+        RedisRevocationList,
+    };
     pub use crate::replica_pool::{DbReplicaPool, ReplicaNode, RouteTarget};
     pub use crate::resilience::{
         AdaptiveConcurrencyLimiter, BreakerState, Bulkhead, CircuitBreaker, CircuitBreakerConfig,

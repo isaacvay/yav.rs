@@ -16,7 +16,7 @@ bundle for validation and CI, not a recommended production default.
 
 ```toml
 [dependencies]
-yav = { version = "0.2.5", features = ["sqlite", "validation", "smtp"] }
+yav = { version = "0.2.6", features = ["sqlite", "validation", "smtp"] }
 ```
 
 ```bash
@@ -87,3 +87,25 @@ enabled; the `roadmap` module itself is always present and may be empty.
 
 For the reasoning and dependency versions behind these additions, see the
 [competitive roadmap](competitive-roadmap.md).
+
+## Built-in Zero-Dependency & Already-Locked Capabilities
+
+The following capabilities ship directly inside the workspace without adding uncached external crates to `Cargo.lock`:
+
+- **Memory zeroization & key rotation**: `zeroize = "1.9.2"` (already locked) wipes secret buffers on `Drop` in `SessionSecret`, `SecretKeyring`, `JwtManager`, `OAuthConfig`, `Totp`, `VapidSigner`, `PresignedUrlSigner`, `AwsSigV4Signer`, and `RedisConfig`. `SessionConfig::partitioned(true)` emits CHIPS `Partitioned` cookies alongside `Secure`.
+- **Rate limiting, LRU cache & PPR single-flight**: `GcraRateLimiter` (O(1) memory per client), doubly-linked O(1) LRU `SsrCache`, and `ComponentCache::get_or_render_async` single-flight coalescing.
+- **PDF & PKI**: Multi-page A4 pagination with optional zlib `FlateDecode` (`PdfDocument::to_bytes_compressed`, using already-locked `flate2`), pure-Rust RFC 5652 CMS/PKCS#7 PAdES-B signing, `PadesSigner::verify_pdf_with_chain`, and RFC 3161 `build_rfc3161_timestamp_req` / `parse_rfc3161_timestamp_resp`.
+- **Storage**: Pure-Rust `AwsSigV4Signer` (`AWS4-HMAC-SHA256`) query-string presigned URLs compatible with S3, R2, MinIO, and B2.
+- **Redis (RESP2)**: `yav_server::redis` pure-Rust async client (`RedisClient`, `RedisCacheAdapter`, `RedisRevocationList`, `RedisDistributedLock`, `RedisRateLimiter`) over `tokio::net::TcpStream` with timeouts, single reconnect, and bounded frame parsing.
+- **Durable jobs & Cron**: `PgJobQueue` (`FOR UPDATE SKIP LOCKED`, `enqueue_at`, `yav_jobs_dlq` DLQ + replay), pure-Rust 5-field UTC `CronSchedule`, and `render_jobs_dashboard_html` / `jobs_dashboard_response`.
+- **Observability & OpenAPI**: Atomic Prometheus histogram buckets (`yav_otel_span_duration_milliseconds_bucket`, `_sum`, `_count`), `OtelTracer::p95_ms`, `prometheus_handler`, `OpenApiSpec::from_routes`, and zero-CDN CSP-nonce interactive `openapi_explorer_html`.
+- **Search, i18n, WebSocket & CLI**: Inverted-index Okapi BM25 ranking with HTML-escaped snippets (`FuzzySearchIndex::search_bm25`), CLDR cardinal plural rules + locale number/currency/ISO-date formatting (`cldr_plural_category`, `plural_cldr`, `format_number`, `format_currency`, `format_date_iso`), tree-shaken `YAV_WS_RUNTIME_SCRIPT` with exponential backoff/jitter reconnect + heartbeat, `validate_ws_handshake` Origin/Bearer guard, and `yav dev --check-only`.
+
+## External Crate Upgrades Requiring Online Registry Resolution
+
+These optional crate swaps are not present in the offline Cargo cache / `Cargo.lock`, so they cannot be wired into `Cargo.toml` without registry access:
+
+- `ammonia` (HTML sanitization), `cms` / `x509-cert` (external CMS/X.509 crates replacing the built-in pure-Rust DER/CMS engine), `webauthn-rs` (full FIDO2/Passkey attestation verification), `axum-extra` (typed cookie jar), `tower-governor` / `governor`.
+- `resvg` / `usvg` / `fontdb` / `ab_glyph` (full OpenType/SVG rasterization for OG images), `printpdf` / `krilla` (rich PDF layout/font subsetting), `oxipng`, `brotli` / `tower-http/compression-br`, `lightningcss`, `blake3`.
+- `fancy-regex` (pure-Rust regex backend for `syntect`), `tokio-tungstenite` / `axum/ws` (server WebSocket upgrade handler), `redis` (official TLS/cluster Redis driver), `croner`, `tantivy`, `tracing-opentelemetry` / `metrics-exporter-prometheus`, `utoipa` / `aide`, `icu_plurals`, `dashmap` / `lru`, `wiremock`.
+- `object_store` backend sub-features (`aws`, `gcp`, `azure`, `fs`, `http`) remain opted in by the downstream application crate.

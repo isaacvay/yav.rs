@@ -4,8 +4,8 @@
 //! and are consumed by the subsequent page request.
 
 use crate::session::{
-    compute_hmac_sha256, constant_time_eq, is_production_mode, SessionSecret,
-    DEFAULT_DEV_SESSION_SECRET, MAX_COOKIE_VALUE_LEN,
+    compute_hmac_sha256, constant_time_eq, fallback_secret_bytes, SessionSecret,
+    MAX_COOKIE_VALUE_LEN,
 };
 use axum::{
     extract::FromRequestParts,
@@ -15,7 +15,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex, OnceLock,
+    Arc, Mutex,
 };
 
 /// Cookie name used to store serialized flash messages.
@@ -57,44 +57,18 @@ impl FlashMessage {
     }
 }
 
-/// Process-wide fallback secret, generated once so cookies can still be
-/// verified on the next request when no `SESSION_SECRET` is configured.
-static EPHEMERAL_FLASH_SECRET: OnceLock<Vec<u8>> = OnceLock::new();
-
 /// Resolve the HMAC secret key for flash cookie signing and verification.
 ///
-/// Mirrors `YavApp`: without a configured secret we use an ephemeral CSPRNG
-/// secret rather than panicking (release builds use `panic = "abort"`). Flash
-/// cookies then simply do not survive a restart. The hardcoded development key
-/// is never used in production.
+/// Shares [`fallback_secret_bytes`] with [`crate::session`] so session, CSRF,
+/// and flash cookies always use the exact same process-wide secret and never
+/// fall back to an empty HMAC key.
 fn resolve_flash_secret(custom: Option<&[u8]>) -> Vec<u8> {
     if let Some(secret) = custom {
-        return secret.to_vec();
+        if !secret.is_empty() {
+            return secret.to_vec();
+        }
     }
-    if let Ok(value) = std::env::var("SESSION_SECRET").or_else(|_| std::env::var("YAV_SECRET")) {
-        return value.into_bytes();
-    }
-    EPHEMERAL_FLASH_SECRET
-        .get_or_init(|| {
-            let mut bytes = [0u8; 32];
-            if getrandom::getrandom(&mut bytes).is_ok() {
-                tracing::warn!(
-                    "SESSION_SECRET is not set: flash cookies use an ephemeral random secret; \
-                     they are invalidated on restart. Set SESSION_SECRET for persistence."
-                );
-                return bytes.to_vec();
-            }
-            // Same fail-fast condition as `YavApp`: no secret AND no CSPRNG.
-            // Never reached on a normal request path.
-            if is_production_mode() {
-                panic!(
-                    "FATAL: SESSION_SECRET must be set when the system CSPRNG is unavailable \
-                     in production mode."
-                );
-            }
-            DEFAULT_DEV_SESSION_SECRET.to_vec()
-        })
-        .clone()
+    fallback_secret_bytes()
 }
 
 /// Axum extractor and manager for cryptographically signed flash messages.
@@ -178,7 +152,11 @@ impl Flash {
     /// Generate the HMAC-SHA256 signed `Set-Cookie` header value with an explicit signing secret.
     pub fn cookie_header_with_secret(&self, secret: &[u8]) -> Option<HeaderValue> {
         let outgoing = self.outgoing.lock().ok()?.clone();
-        let secure_flag = if is_production_mode() { "; Secure" } else { "" };
+        let secure_flag = if crate::session::is_production_mode() {
+            "; Secure"
+        } else {
+            ""
+        };
         if !outgoing.is_empty() {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

@@ -66,7 +66,7 @@ impl RebacGraph {
 
     /// Add an implication rule: having `base_relation` also grants `implied_relation`.
     pub fn define_implication(&self, base_relation: &str, implied_relation: &str) {
-        let mut imp = self.implications.write().expect("Lock poisoned");
+        let mut imp = self.implications.write().unwrap_or_else(|e| e.into_inner());
         imp.entry(base_relation.to_string())
             .or_default()
             .push(implied_relation.to_string());
@@ -79,21 +79,21 @@ impl RebacGraph {
         relation: impl Into<String>,
         object: impl Into<String>,
     ) {
-        let mut set = self.tuples.write().expect("Lock poisoned");
+        let mut set = self.tuples.write().unwrap_or_else(|e| e.into_inner());
         set.insert(RelationshipTuple::new(subject, relation, object));
     }
 
     /// Delete a relationship tuple from the graph.
     pub fn delete_tuple(&self, subject: &str, relation: &str, object: &str) -> bool {
-        let mut set = self.tuples.write().expect("Lock poisoned");
+        let mut set = self.tuples.write().unwrap_or_else(|e| e.into_inner());
         set.remove(&RelationshipTuple::new(subject, relation, object))
     }
 
     /// Check if a subject has the requested relation/permission on the given object.
     #[must_use]
     pub fn check(&self, subject: &str, relation: &str, object: &str) -> bool {
-        let tuples = self.tuples.read().expect("Lock poisoned");
-        let implications = self.implications.read().expect("Lock poisoned");
+        let tuples = self.tuples.read().unwrap_or_else(|e| e.into_inner());
+        let implications = self.implications.read().unwrap_or_else(|e| e.into_inner());
         let mut visited = HashSet::new();
 
         self.check_recursive(
@@ -103,9 +103,11 @@ impl RebacGraph {
             relation,
             object,
             &mut visited,
+            0,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_recursive(
         &self,
         tuples: &HashSet<RelationshipTuple>,
@@ -114,7 +116,12 @@ impl RebacGraph {
         relation: &str,
         object: &str,
         visited: &mut HashSet<(String, String, String)>,
+        depth: usize,
     ) -> bool {
+        const MAX_REBAC_DEPTH: usize = 64;
+        if depth >= MAX_REBAC_DEPTH {
+            return false;
+        }
         let visit_key = (
             subject.to_string(),
             relation.to_string(),
@@ -132,7 +139,15 @@ impl RebacGraph {
         // 2. Implied relations (e.g. if checking "viewer", user might have "editor" or "owner")
         for (higher_rel, implied_list) in implications {
             if implied_list.iter().any(|r| r == relation)
-                && self.check_recursive(tuples, implications, subject, higher_rel, object, visited)
+                && self.check_recursive(
+                    tuples,
+                    implications,
+                    subject,
+                    higher_rel,
+                    object,
+                    visited,
+                    depth + 1,
+                )
             {
                 return true;
             }
@@ -150,6 +165,7 @@ impl RebacGraph {
                     relation,
                     object,
                     visited,
+                    depth + 1,
                 ) {
                     return true;
                 }
@@ -167,6 +183,7 @@ impl RebacGraph {
                     relation,
                     parent_object,
                     visited,
+                    depth + 1,
                 ) {
                     return true;
                 }

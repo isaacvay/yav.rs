@@ -157,6 +157,7 @@ pub fn server_macro_impl(attr: TokenStream, item: TokenStream) -> Result<TokenSt
 /// Generate a JavaScript fetch wrapper for client-side server action calls.
 fn generate_fetch_js(fn_name: &str, endpoint: &str, inputs: &[&PatType]) -> String {
     let has_input = !inputs.is_empty();
+    let esc_endpoint = endpoint.replace('\\', "\\\\").replace('\'', "\\'");
 
     if has_input {
         format!(
@@ -164,7 +165,12 @@ fn generate_fetch_js(fn_name: &str, endpoint: &str, inputs: &[&PatType]) -> Stri
   var body;
   var headers = {{}};
   var csrfToken = document.querySelector('meta[name="csrf-token"]');
-  if (csrfToken) headers['x-csrf-token'] = csrfToken.content;
+  if (csrfToken && csrfToken.content) {{
+    try {{
+      var u = new URL('{esc_endpoint}', window.location.href);
+      if (u.origin === window.location.origin) headers['x-csrf-token'] = csrfToken.content;
+    }} catch (_) {{}}
+  }}
   if (formDataOrObj instanceof FormData) {{
     body = formDataOrObj;
   }} else if (formDataOrObj instanceof HTMLFormElement) {{
@@ -173,7 +179,7 @@ fn generate_fetch_js(fn_name: &str, endpoint: &str, inputs: &[&PatType]) -> Stri
     body = JSON.stringify(formDataOrObj);
     headers['Content-Type'] = 'application/json';
   }}
-  var res = await fetch('{endpoint}', {{ method: 'POST', headers: headers, body: body }});
+  var res = await fetch('{esc_endpoint}', {{ method: 'POST', headers: headers, body: body }});
   if (!res.ok) throw new Error('Server action failed: ' + res.status);
   var ct = res.headers.get('content-type') || '';
   if (ct.includes('application/json')) return res.json();
@@ -185,8 +191,13 @@ fn generate_fetch_js(fn_name: &str, endpoint: &str, inputs: &[&PatType]) -> Stri
             r#"async function {fn_name}() {{
   var headers = {{}};
   var csrfToken = document.querySelector('meta[name="csrf-token"]');
-  if (csrfToken) headers['x-csrf-token'] = csrfToken.content;
-  var res = await fetch('{endpoint}', {{ method: 'POST', headers: headers }});
+  if (csrfToken && csrfToken.content) {{
+    try {{
+      var u = new URL('{esc_endpoint}', window.location.href);
+      if (u.origin === window.location.origin) headers['x-csrf-token'] = csrfToken.content;
+    }} catch (_) {{}}
+  }}
+  var res = await fetch('{esc_endpoint}', {{ method: 'POST', headers: headers }});
   if (!res.ok) throw new Error('Server action failed: ' + res.status);
   var ct = res.headers.get('content-type') || '';
   if (ct.includes('application/json')) return res.json();

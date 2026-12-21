@@ -347,6 +347,10 @@ impl McpServer {
     }
 
     /// Create an Axum HTTP `POST` handler for mounting this MCP server (e.g. at `/_yav/mcp`).
+    ///
+    /// Rejects cross-origin browser requests when an `Origin` header is present that does not
+    /// match the `Host` header. For public deployments, wrap this handler in authentication
+    /// middleware or use [`Self::into_axum_handler_with_bearer`].
     pub fn into_axum_handler(
         self,
     ) -> impl Fn(
@@ -356,10 +360,70 @@ impl McpServer {
            + Send
            + Sync
            + 'static {
+        self.into_axum_handler_inner(None)
+    }
+
+    /// Create an Axum HTTP `POST` handler protected by a required `Authorization: Bearer <token>`
+    /// secret (checked in constant time) and same-origin validation when `Origin` is supplied.
+    pub fn into_axum_handler_with_bearer(
+        self,
+        expected_token: impl Into<String>,
+    ) -> impl Fn(
+        axum::extract::Request,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send>>
+           + Clone
+           + Send
+           + Sync
+           + 'static {
+        self.into_axum_handler_inner(Some(expected_token.into()))
+    }
+
+    fn into_axum_handler_inner(
+        self,
+        expected_bearer: Option<String>,
+    ) -> impl Fn(
+        axum::extract::Request,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send>>
+           + Clone
+           + Send
+           + Sync
+           + 'static {
         let server = Arc::new(self);
+        let bearer = expected_bearer.map(Arc::new);
         move |req: axum::extract::Request| {
             let srv = server.clone();
+            let expected_tok = bearer.clone();
             Box::pin(async move {
+                if let Some(origin) = req
+                    .headers()
+                    .get(axum::http::header::ORIGIN)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    let host = req
+                        .headers()
+                        .get(axum::http::header::HOST)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let origin_host = origin
+                        .split_once("://")
+                        .map(|(_, r)| r.split('/').next().unwrap_or(""))
+                        .unwrap_or(origin);
+                    if !origin_host.eq_ignore_ascii_case(host) {
+                        return StatusCode::FORBIDDEN.into_response();
+                    }
+                }
+                if let Some(ref token) = expected_tok {
+                    let provided = req
+                        .headers()
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.strip_prefix("Bearer "));
+                    match provided {
+                        Some(p)
+                            if crate::auth::constant_time_eq(p.as_bytes(), token.as_bytes()) => {}
+                        _ => return StatusCode::UNAUTHORIZED.into_response(),
+                    }
+                }
                 let bytes = match axum::body::to_bytes(req.into_body(), 4 * 1024 * 1024).await {
                     Ok(b) => b,
                     Err(_) => return StatusCode::BAD_REQUEST.into_response(),

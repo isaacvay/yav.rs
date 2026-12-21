@@ -95,7 +95,7 @@ impl Money {
         Self::new(cents, Currency::EUR)
     }
 
-    /// Add two monetary values of the same currency.
+    /// Add two monetary values of the same currency (checked against `i128` overflow).
     pub fn add(&self, other: &Money) -> Result<Money, String> {
         if self.currency != other.currency {
             return Err(format!(
@@ -104,13 +104,14 @@ impl Money {
                 other.currency.code()
             ));
         }
-        Ok(Money::new(
-            self.amount_minor + other.amount_minor,
-            self.currency.clone(),
-        ))
+        let sum = self
+            .amount_minor
+            .checked_add(other.amount_minor)
+            .ok_or_else(|| "monetary addition overflow".to_string())?;
+        Ok(Money::new(sum, self.currency.clone()))
     }
 
-    /// Subtract two monetary values of the same currency.
+    /// Subtract two monetary values of the same currency (checked against `i128` overflow).
     pub fn sub(&self, other: &Money) -> Result<Money, String> {
         if self.currency != other.currency {
             return Err(format!(
@@ -119,19 +120,20 @@ impl Money {
                 other.currency.code()
             ));
         }
-        Ok(Money::new(
-            self.amount_minor - other.amount_minor,
-            self.currency.clone(),
-        ))
+        let diff = self
+            .amount_minor
+            .checked_sub(other.amount_minor)
+            .ok_or_else(|| "monetary subtraction overflow".to_string())?;
+        Ok(Money::new(diff, self.currency.clone()))
     }
 
-    /// Multiply by basis points (10,000 bps = 100.00%) with half-up rounding.
+    /// Multiply by basis points (10,000 bps = 100.00%) with half-up rounding (saturating on extreme overflow).
     pub fn multiply_bps(&self, bps: i128) -> Money {
-        let product = self.amount_minor * bps;
+        let product = self.amount_minor.saturating_mul(bps);
         let rounded = if product >= 0 {
-            (product + 5_000) / 10_000
+            product.saturating_add(5_000) / 10_000
         } else {
-            (product - 5_000) / 10_000
+            product.saturating_sub(5_000) / 10_000
         };
         Money::new(rounded, self.currency.clone())
     }
@@ -235,9 +237,9 @@ impl WebhookVerifier {
         for part in signature_header.split(',') {
             let mut kv = part.trim().splitn(2, '=');
             if let (Some(k), Some(v)) = (kv.next(), kv.next()) {
-                match k {
-                    "t" => timestamp = v.parse::<u64>().ok(),
-                    "v1" => v1_sigs.push(v),
+                match k.trim() {
+                    "t" => timestamp = v.trim().parse::<u64>().ok(),
+                    "v1" => v1_sigs.push(v.trim()),
                     _ => {}
                 }
             }
@@ -263,13 +265,37 @@ impl WebhookVerifier {
         mac.update(payload);
         let expected_hex = to_hex(&mac.finalize().into_bytes());
 
-        let matched = v1_sigs
-            .iter()
-            .any(|sig| constant_time_eq(sig.as_bytes(), expected_hex.as_bytes()));
+        // Compare lowercase hex in constant time (accepting uppercase hex headers).
+        let matched = v1_sigs.iter().any(|sig| {
+            let normalized = sig.to_ascii_lowercase();
+            constant_time_eq(normalized.as_bytes(), expected_hex.as_bytes())
+        });
         if !matched {
             return Err("webhook HMAC signature mismatch".to_string());
         }
 
+        Ok(())
+    }
+
+    /// Verify a webhook signature and prevent replay within `tolerance_secs` using `dedup_store`.
+    pub fn verify_once(
+        &self,
+        signature_header: &str,
+        payload: &[u8],
+        now_epoch_secs: u64,
+        dedup_store: &IdempotencyStore,
+    ) -> Result<(), String> {
+        self.verify_at(signature_header, payload, now_epoch_secs)?;
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(signature_header.as_bytes());
+        hasher.update(b":");
+        hasher.update(payload);
+        let replay_key = format!("webhook:{}", to_hex(&hasher.finalize()));
+        let (_, was_cached) = dedup_store.execute_once(replay_key, || (200, String::new()));
+        if was_cached {
+            return Err("duplicate webhook delivery rejected (replay detected)".to_string());
+        }
         Ok(())
     }
 
@@ -308,14 +334,17 @@ impl IdempotencyStore {
         self.records.read().ok()?.get(key).cloned()
     }
 
-    /// Record or return existing response atomically. Returns `(record, was_cached)`.
+    /// Record or return existing response atomically under the write guard so concurrent
+    /// callers sharing an idempotency key never double-execute `f`. Returns `(record, was_cached)`.
     pub fn execute_once<F>(&self, key: impl Into<String>, f: F) -> (IdempotentRecord, bool)
     where
         F: FnOnce() -> (u16, String),
     {
+        const MAX_IDEMPOTENCY_RECORDS: usize = 50_000;
         let key_str = key.into();
-        if let Some(existing) = self.get(&key_str) {
-            return (existing, true);
+        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(&key_str) {
+            return (existing.clone(), true);
         }
         let (status_code, body) = f();
         let now = SystemTime::now()
@@ -328,10 +357,16 @@ impl IdempotencyStore {
             body,
             created_at: now,
         };
-        if let Ok(mut guard) = self.records.write() {
-            let entry = guard.entry(key_str).or_insert_with(|| record.clone());
-            return (entry.clone(), false);
+        if guard.len() >= MAX_IDEMPOTENCY_RECORDS {
+            if let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, r)| r.created_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest);
+            }
         }
+        guard.insert(key_str, record.clone());
         (record, false)
     }
 }
@@ -347,13 +382,13 @@ impl UsageMeter {
         Self::default()
     }
 
-    /// Increment usage for `tenant_id` and `metric` by `units`.
+    /// Increment usage for `tenant_id` and `metric` by `units` (saturating on overflow).
     pub fn record(&self, tenant_id: &str, metric: &str, units: u64) -> u64 {
-        let mut guard = self.counters.write().expect("usage meter lock");
+        let mut guard = self.counters.write().unwrap_or_else(|e| e.into_inner());
         let entry = guard
             .entry((tenant_id.to_string(), metric.to_string()))
             .or_insert(0);
-        *entry += units;
+        *entry = entry.saturating_add(units);
         *entry
     }
 

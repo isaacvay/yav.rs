@@ -142,9 +142,14 @@ impl LineChart {
             escape_attribute(self.title.as_deref().unwrap_or("Line chart"))
         );
 
+        static GRAD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let grad_id = format!(
+            "yav-area-grad-{}",
+            GRAD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
         let stroke = escape_attribute(&self.stroke_color);
         svg.push_str(&format!(
-            "<defs><linearGradient id=\"yav-area-grad\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\">\
+            "<defs><linearGradient id=\"{grad_id}\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\">\
             <stop offset=\"0%\" stop-color=\"{stroke}\" stop-opacity=\"0.32\"/>\
             <stop offset=\"100%\" stop-color=\"{stroke}\" stop-opacity=\"0.0\"/>\
             </linearGradient></defs>"
@@ -180,9 +185,7 @@ impl LineChart {
                 let area_d = format!(
                     "{path_d} L {last_x:.1} {baseline_y:.1} L {first_x:.1} {baseline_y:.1} Z"
                 );
-                svg.push_str(&format!(
-                    "<path d=\"{area_d}\" fill=\"url(#yav-area-grad)\" />"
-                ));
+                svg.push_str(&format!("<path d=\"{area_d}\" fill=\"url(#{grad_id})\" />"));
             }
 
             svg.push_str(&format!(

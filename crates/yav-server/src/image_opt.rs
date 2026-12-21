@@ -172,12 +172,19 @@ pub fn generate_blur_svg_data_uri(
 pub fn optimized_image_url(src: &str, width: u32, quality: u8) -> String {
     let clamped_q = quality.clamp(1, 100);
     let clamped_w = width.clamp(16, 3840);
-    format!(
-        "/_yav/image?url={}&w={}&q={}",
-        src.replace(' ', "%20"),
-        clamped_w,
-        clamped_q
-    )
+    let mut encoded = String::with_capacity(src.len() + 8);
+    for b in src.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                encoded.push(b as char);
+            }
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(&mut encoded, "%{b:02X}");
+            }
+        }
+    }
+    format!("/_yav/image?url={encoded}&w={clamped_w}&q={clamped_q}")
 }
 
 /// Validate that a relative asset path contains no parent directory (`..`)
@@ -279,6 +286,8 @@ pub fn optimize_image_bytes(
     let mut out = Vec::new();
     match format {
         OutputFormat::WebP => {
+            // Note: `image 0.25`'s pure-Rust WebPEncoder only supports lossless encoding,
+            // so `quality` does not affect WebP byte size.
             image::codecs::webp::WebPEncoder::new_lossless(&mut out)
                 .write_image(
                     resized.as_bytes(),
@@ -321,7 +330,7 @@ pub fn generate_blur_svg_document_from_bytes(
 ) -> Result<String, String> {
     use base64::Engine;
 
-    let decoded = image::load_from_memory(bytes).map_err(|err| err.to_string())?;
+    let decoded = decode_bounded_image(bytes)?;
     let (w, h) = decoded.dimensions();
     if w == 0 || h == 0 {
         return Err("image has zero dimensions".to_string());
@@ -410,6 +419,14 @@ fn sha256_etag(bytes: &[u8]) -> String {
 #[derive(Debug, Clone)]
 pub struct ImageOptimizerDir(pub PathBuf);
 
+const MAX_SOURCE_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn image_decode_semaphore() -> std::sync::Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    std::sync::Arc::clone(SEM.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4))))
+}
+
 /// Axum route handler for `/_yav/image`.
 pub async fn image_optimizer_handler(request: ImageOptRequest) -> Response {
     let params = request.params;
@@ -424,8 +441,22 @@ pub async fn image_optimizer_handler(request: ImageOptRequest) -> Response {
         return (StatusCode::BAD_REQUEST, "Invalid image path").into_response();
     };
 
+    let Ok(meta) = tokio::fs::metadata(&file_path).await else {
+        return (StatusCode::NOT_FOUND, "Image asset not found").into_response();
+    };
+    if !meta.is_file() {
+        return (StatusCode::NOT_FOUND, "Image asset not found").into_response();
+    }
+    if meta.len() > MAX_SOURCE_IMAGE_BYTES {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "Image asset too large").into_response();
+    }
+
     let Ok(bytes) = tokio::fs::read(&file_path).await else {
         return (StatusCode::NOT_FOUND, "Image asset not found").into_response();
+    };
+
+    let Ok(_permit) = image_decode_semaphore().acquire_owned().await else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "Image optimizer busy").into_response();
     };
 
     if params.blur {
@@ -444,12 +475,15 @@ pub async fn image_optimizer_handler(request: ImageOptRequest) -> Response {
                 svg,
             )
                 .into_response(),
-            Ok(Err(err)) => (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-                format!("Cannot decode source image for LQIP: {err}"),
-            )
-                .into_response(),
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "Failed to decode source image for LQIP");
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                    "Cannot decode source image for LQIP",
+                )
+                    .into_response()
+            }
             Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Image blur task failed").into_response(),
         };
     }

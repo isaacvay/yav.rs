@@ -67,20 +67,47 @@ fn sanitize_md_url(raw: &str) -> &str {
     if clean.is_empty() {
         return "#";
     }
-    let normalized: String = clean
-        .chars()
-        .filter(|c| !c.is_control() && !c.is_whitespace())
-        .collect::<String>()
-        .to_ascii_lowercase();
-    if normalized.starts_with("javascript:")
-        || normalized.starts_with("vbscript:")
-        || normalized.starts_with("data:")
-        || normalized.contains("&#")
-    {
-        "#"
-    } else {
-        clean
+    if clean.chars().any(char::is_control) {
+        return "#";
     }
+    // Allow same-origin relative URLs, fragments, and query links (reject protocol-relative // and /\)
+    if clean.starts_with('/') {
+        if clean.starts_with("//") || clean.starts_with("/\\") {
+            return "#";
+        }
+        return clean;
+    }
+    if clean.starts_with('#')
+        || clean.starts_with('?')
+        || clean.starts_with("./")
+        || clean.starts_with("../")
+    {
+        return clean;
+    }
+    let lower = clean.to_ascii_lowercase();
+    if lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("tel:")
+    {
+        return clean;
+    }
+    // Strict raster data-URI allowlist
+    if lower.starts_with("data:image/png;base64,")
+        || lower.starts_with("data:image/jpeg;base64,")
+        || lower.starts_with("data:image/gif;base64,")
+        || lower.starts_with("data:image/webp;base64,")
+    {
+        return clean;
+    }
+    // Reject any other explicit scheme (`javascript:`, `vbscript:`, `file:`, `ftp:`, etc.)
+    if let Some(colon) = lower.find(':') {
+        let first_slash = lower.find('/').unwrap_or(lower.len());
+        if colon < first_slash {
+            return "#";
+        }
+    }
+    clean
 }
 
 fn format_inline(input: &str) -> String {

@@ -5,6 +5,21 @@
 
 use std::{fs, path::Path};
 
+/// Sanitize an application name for safe interpolation into Docker, Compose,
+/// YAML, TOML, JSON, systemd, and Caddy templates.
+pub fn sanitize_app_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if cleaned.is_empty() {
+        "yav-app".to_string()
+    } else {
+        cleaned
+    }
+}
+
 /// Scaffolds production Docker deployment files.
 pub fn run(force: bool) -> Result<(), Box<dyn std::error::Error>> {
     let dockerfile_path = Path::new("Dockerfile");
@@ -13,11 +28,13 @@ pub fn run(force: bool) -> Result<(), Box<dyn std::error::Error>> {
 
     // Detect package name and Tailwind/public configuration from package.yavml / Cargo.toml
     let manifest = yav_build::PackageYav::discover().ok();
-    let app_name = manifest
-        .as_ref()
-        .map(|m| m.package.name.clone())
-        .or_else(detect_app_name)
-        .unwrap_or_else(|| "yav-app".to_string());
+    let app_name = sanitize_app_name(
+        &manifest
+            .as_ref()
+            .map(|m| m.package.name.clone())
+            .or_else(detect_app_name)
+            .unwrap_or_else(|| "yav-app".to_string()),
+    );
     let tw_version = manifest
         .as_ref()
         .map(|m| m.tailwind.version.clone())
@@ -114,6 +131,12 @@ pub fn generate_dockerfile_with_tw(
     has_public: bool,
     tw_version: &str,
 ) -> String {
+    let app_name = sanitize_app_name(app_name);
+    let tw_version = if yav_build::validate_version(tw_version).is_ok() {
+        tw_version.trim().trim_start_matches('v')
+    } else {
+        "3.4.17"
+    };
     let copy_crates = if has_crates {
         "COPY crates ./crates/\n"
     } else {
@@ -145,21 +168,22 @@ COPY Cargo.toml Cargo.lock* package.yavml* ./
 # and compile Tailwind CSS if input exists
 ENV CARGO_INCREMENTAL=0
 RUN mkdir -p public && \
-    cargo build --release && \
+    cargo build --release --locked && \
     TW_IN=""; \
     if [ -f "src/styles/app.css" ]; then TW_IN="src/styles/app.css"; \
     elif [ -f "public/input.css" ]; then TW_IN="public/input.css"; fi; \
     if [ -n "$TW_IN" ]; then \
       ARCH=$(uname -m); \
       if [ "$ARCH" = "aarch64" ]; then TW_ARCH="linux-arm64-musl"; TW_SHA="69b1378b8133192d7d2feb12a116fa12d035594f58db3eff215879e4ad8cf39b"; else TW_ARCH="linux-x64-musl"; TW_SHA="7d24f7fa191d2193b78cd5f5a42a6093e14409521908529f42d80b11fde1f1d4"; fi; \
-      curl -sSL "https://github.com/tailwindlabs/tailwindcss/releases/download/v{tw_version}/tailwindcss-${{TW_ARCH}}" -o /tmp/tailwindcss && \
-      if [ "{tw_version}" = "3.4.17" ]; then echo "$TW_SHA  /tmp/tailwindcss" | sha256sum -c -; fi && \
+      if [ "{tw_version}" != "3.4.17" ]; then echo "ERROR: unpinned Tailwind version {tw_version}; refusing unverified download" >&2; exit 1; fi; \
+      curl -fsSL "https://github.com/tailwindlabs/tailwindcss/releases/download/v{tw_version}/tailwindcss-${{TW_ARCH}}" -o /tmp/tailwindcss && \
+      echo "$TW_SHA  /tmp/tailwindcss" | sha256sum -c - && \
       chmod +x /tmp/tailwindcss && \
       /tmp/tailwindcss -i "$TW_IN" -o public/styles.css --content "./src/**/*.{{rs,yavml,yav,rsx,html}},./public/**/*.html" --minify; \
     fi
 
 # 2. Runtime Stage
-FROM alpine:3.20 AS runtime
+FROM alpine:3.21 AS runtime
 WORKDIR /app
 
 # Run as non-privileged system user for security

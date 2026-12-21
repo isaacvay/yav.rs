@@ -61,5 +61,6 @@ pub use pipeline::{
 pub use pwa::{generate_service_worker, generate_webmanifest, pwa_register_script, PwaConfig};
 pub use search::{SearchDoc, SearchHit, SearchIndex};
 pub use tailwind::{
-    construct_download_url, current_platform, detect_platform, TailwindError, TailwindManager,
+    construct_download_url, current_platform, detect_platform, validate_version, TailwindError,
+    TailwindManager,
 };

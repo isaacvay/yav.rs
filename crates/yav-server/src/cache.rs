@@ -124,7 +124,7 @@ impl CacheEntry {
         }
         out_headers.insert(
             header::VARY,
-            HeaderValue::from_static("Cookie, Accept-Language, HX-Request"),
+            HeaderValue::from_static("Cookie, Accept-Language, HX-Request, X-Yav-Request"),
         );
         resp
     }
@@ -142,13 +142,18 @@ pub struct CacheStats {
 struct StoredCacheRecord {
     entry: CacheEntry,
     tags: Vec<String>,
-    last_accessed: Instant,
     access_count: u64,
+    prev: Option<String>,
+    next: Option<String>,
 }
 
 #[derive(Debug)]
 struct SsrCacheInner {
     records: HashMap<String, StoredCacheRecord>,
+    /// Most-recently-used key.
+    head: Option<String>,
+    /// Least-recently-used key (eviction candidate in O(1)).
+    tail: Option<String>,
     max_capacity: usize,
     stats: CacheStats,
 }
@@ -157,14 +162,98 @@ impl Default for SsrCacheInner {
     fn default() -> Self {
         Self {
             records: HashMap::new(),
+            head: None,
+            tail: None,
             max_capacity: 4096,
             stats: CacheStats::default(),
         }
     }
 }
 
-/// Thread-safe in-memory SSR response cache with bounded LRU eviction and Next.js-style
-/// tag/path invalidation (`revalidate_tag`, `revalidate_path`).
+impl SsrCacheInner {
+    fn move_to_front(&mut self, key: &str) {
+        if self.head.as_deref() == Some(key) {
+            return;
+        }
+        let Some((prev, next)) = self
+            .records
+            .get(key)
+            .map(|r| (r.prev.clone(), r.next.clone()))
+        else {
+            return;
+        };
+        if let Some(ref p) = prev {
+            if let Some(node) = self.records.get_mut(p) {
+                node.next = next.clone();
+            }
+        } else {
+            self.head = next.clone();
+        }
+        if let Some(ref n) = next {
+            if let Some(node) = self.records.get_mut(n) {
+                node.prev = prev.clone();
+            }
+        } else {
+            self.tail = prev;
+        }
+        let old_head = self.head.replace(key.to_string());
+        if let Some(ref oh) = old_head {
+            if let Some(node) = self.records.get_mut(oh) {
+                node.prev = Some(key.to_string());
+            }
+        } else {
+            self.tail = Some(key.to_string());
+        }
+        if let Some(node) = self.records.get_mut(key) {
+            node.prev = None;
+            node.next = old_head;
+        }
+    }
+
+    fn push_front(&mut self, key: String, mut rec: StoredCacheRecord) {
+        let old_head = self.head.replace(key.clone());
+        rec.prev = None;
+        rec.next = old_head.clone();
+        if let Some(ref oh) = old_head {
+            if let Some(node) = self.records.get_mut(oh) {
+                node.prev = Some(key.clone());
+            }
+        } else {
+            self.tail = Some(key.clone());
+        }
+        self.records.insert(key, rec);
+    }
+
+    fn remove_entry(&mut self, key: &str) -> Option<StoredCacheRecord> {
+        let rec = self.records.remove(key)?;
+        if let Some(ref p) = rec.prev {
+            if let Some(node) = self.records.get_mut(p) {
+                node.next = rec.next.clone();
+            }
+        } else {
+            self.head = rec.next.clone();
+        }
+        if let Some(ref n) = rec.next {
+            if let Some(node) = self.records.get_mut(n) {
+                node.prev = rec.prev.clone();
+            }
+        } else {
+            self.tail = rec.prev.clone();
+        }
+        Some(rec)
+    }
+
+    fn evict_lru(&mut self) {
+        if let Some(lru_key) = self.tail.clone() {
+            if self.remove_entry(&lru_key).is_some() {
+                self.stats.evictions += 1;
+            }
+        }
+    }
+}
+
+/// Thread-safe in-memory SSR response cache with O(1) doubly-linked LRU eviction
+/// and Next.js-style tag/path invalidation (`revalidate_tag`, `revalidate_path`).
 #[derive(Clone, Default)]
 pub struct SsrCache {
     inner: Arc<RwLock<SsrCacheInner>>,
@@ -176,32 +265,37 @@ impl SsrCache {
         Self::default()
     }
 
-    /// Create a new SSR cache bounded to `max_capacity` entries using LRU eviction.
+    /// Create a new SSR cache bounded to `max_capacity` entries using O(1) LRU eviction.
     pub fn with_capacity(max_capacity: usize) -> Self {
         Self {
             inner: Arc::new(RwLock::new(SsrCacheInner {
                 records: HashMap::new(),
+                head: None,
+                tail: None,
                 max_capacity: max_capacity.max(1),
                 stats: CacheStats::default(),
             })),
         }
     }
 
-    /// Retrieve a cached entry by key (`path` or `path?query`), updating its LRU timestamp.
+    /// Retrieve a cached entry by key (`path` or `path?query`), promoting it to MRU in O(1).
     pub fn get(&self, key: &str) -> Option<CacheEntry> {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(rec) = guard.records.get_mut(key) {
-            rec.last_accessed = Instant::now();
-            rec.access_count += 1;
-            let entry = rec.entry.clone();
-            guard.stats.hits += 1;
-            crate::metrics_dashboard::record_cache_hit();
-            Some(entry)
-        } else {
-            guard.stats.misses += 1;
-            crate::metrics_dashboard::record_cache_miss();
-            None
-        }
+        let entry = match guard.records.get_mut(key) {
+            Some(rec) => {
+                rec.access_count += 1;
+                rec.entry.clone()
+            }
+            None => {
+                guard.stats.misses += 1;
+                crate::metrics_dashboard::record_cache_miss();
+                return None;
+            }
+        };
+        guard.move_to_front(key);
+        guard.stats.hits += 1;
+        crate::metrics_dashboard::record_cache_hit();
+        Some(entry)
     }
 
     /// Insert or update a cached entry without tags.
@@ -220,26 +314,20 @@ impl SsrCache {
         let tag_vec: Vec<String> = tags.into_iter().map(Into::into).collect();
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
 
-        // Evict least-recently-used entry if at capacity and inserting a new key
-        if !guard.records.contains_key(&key_str) && guard.records.len() >= guard.max_capacity {
-            if let Some(lru_key) = guard
-                .records
-                .iter()
-                .min_by_key(|(_, rec)| rec.last_accessed)
-                .map(|(k, _)| k.clone())
-            {
-                guard.records.remove(&lru_key);
-                guard.stats.evictions += 1;
-            }
+        if guard.records.contains_key(&key_str) {
+            guard.remove_entry(&key_str);
+        } else if guard.records.len() >= guard.max_capacity {
+            guard.evict_lru();
         }
 
-        guard.records.insert(
+        guard.push_front(
             key_str,
             StoredCacheRecord {
                 entry,
                 tags: tag_vec,
-                last_accessed: Instant::now(),
                 access_count: 1,
+                prev: None,
+                next: None,
             },
         );
     }
@@ -265,13 +353,12 @@ impl SsrCache {
         }
     }
 
-    /// Invalidate a specific cache key (e.g. after a POST mutation).
+    /// Invalidate a specific cache key (e.g. after a POST mutation) in O(1).
     pub fn invalidate(&self, key: &str) -> bool {
         self.inner
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .records
-            .remove(key)
+            .remove_entry(key)
             .is_some()
     }
 
@@ -279,24 +366,48 @@ impl SsrCache {
     /// Returns the number of invalidated entries.
     pub fn revalidate_tag(&self, tag: &str) -> usize {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let before = guard.records.len();
-        guard
+        let to_remove: Vec<String> = guard
             .records
-            .retain(|_, rec| !rec.tags.iter().any(|t| t == tag));
-        before - guard.records.len()
+            .iter()
+            .filter(|(_, rec)| rec.tags.iter().any(|t| t == tag))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let count = to_remove.len();
+        for k in to_remove {
+            guard.remove_entry(&k);
+        }
+        count
     }
 
     /// Revalidate (evict) all cached entries whose key matches or starts with `path_prefix`
     /// (Next.js `revalidatePath` equivalent). Returns the number of invalidated entries.
     pub fn revalidate_path(&self, path_prefix: &str) -> usize {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let before = guard.records.len();
-        guard.records.retain(|k, _| {
-            !(k == path_prefix
-                || k.starts_with(&format!("{path_prefix}?"))
-                || k.starts_with(&format!("{path_prefix}/")))
-        });
-        before - guard.records.len()
+        let clean = path_prefix.trim_end_matches('/');
+        let to_remove: Vec<String> = if clean.is_empty() {
+            guard
+                .records
+                .keys()
+                .filter(|k| *k == "/" || k.starts_with("/?"))
+                .cloned()
+                .collect()
+        } else {
+            let query_prefix = format!("{clean}?");
+            let sub_prefix = format!("{clean}/");
+            guard
+                .records
+                .keys()
+                .filter(|k| {
+                    *k == clean || k.starts_with(&query_prefix) || k.starts_with(&sub_prefix)
+                })
+                .cloned()
+                .collect()
+        };
+        let count = to_remove.len();
+        for k in to_remove {
+            guard.remove_entry(&k);
+        }
+        count
     }
 
     /// Return current cache telemetry stats (`hits`, `misses`, `evictions`).
@@ -306,11 +417,10 @@ impl SsrCache {
 
     /// Clear all cached SSR pages.
     pub fn clear(&self) {
-        self.inner
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .records
-            .clear();
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.records.clear();
+        guard.head = None;
+        guard.tail = None;
     }
 
     /// Return the number of cached routes currently in memory.

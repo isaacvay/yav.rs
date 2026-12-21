@@ -78,12 +78,16 @@ impl RouteTrie {
         let req_segments: Vec<&str> = path_part.split('/').filter(|s| !s.is_empty()).collect();
 
         let best_route = self.match_node(&self.root, &req_segments, 0, method)?;
-        let match_result = match_route(&best_route, method, raw_url)?;
+        let match_result = match_route(best_route, method, raw_url)?;
         let query = query_str
             .map(parse_query_string)
             .unwrap_or(match_result.query);
 
-        Some(RouteMatch::new(best_route, match_result.params, query))
+        Some(RouteMatch::new(
+            best_route.clone(),
+            match_result.params,
+            query,
+        ))
     }
 
     fn match_node<'a>(
@@ -92,52 +96,59 @@ impl RouteTrie {
         segments: &[&str],
         index: usize,
         method: &str,
-    ) -> Option<Route> {
-        let mut candidates = Vec::new();
+    ) -> Option<&'a Route> {
+        let mut best: Option<&'a Route> = None;
+        let mut consider = |candidate: &'a Route| {
+            best = match best {
+                Some(current) => {
+                    if compare_route_priority(candidate, current).is_gt() {
+                        Some(candidate)
+                    } else {
+                        Some(current)
+                    }
+                }
+                None => Some(candidate),
+            };
+        };
 
         // 1. If at end of segments, check terminal routes on this node
         if index == segments.len() {
             for r in &node.routes {
                 if r.matches_method(method) {
-                    candidates.push(r.clone());
+                    consider(r);
                 }
             }
         }
 
         if index < segments.len() {
-            let decoded = crate::matcher::percent_decode(segments[index]);
+            let decoded = crate::matcher::percent_decode_path_segment(segments[index]);
             let seg = decoded.as_str();
 
             // 2. Try static branch (Priority: Highest)
             if let Some(static_child) = node.static_children.get(seg) {
                 if let Some(r) = self.match_node(static_child, segments, index + 1, method) {
-                    candidates.push(r);
+                    consider(r);
                 }
             }
 
             // 3. Try dynamic branch (Priority: Medium)
             if let Some((_, ref dynamic_child)) = node.dynamic_child {
                 if let Some(r) = self.match_node(dynamic_child, segments, index + 1, method) {
-                    candidates.push(r);
+                    consider(r);
                 }
             }
         }
 
-        // 4. Try catch-all branch (Priority: Lowest)
+        // 4. Catch-all branch is terminal (no exponential backtracking over suffixes)
         if let Some((_, ref catch_all_node)) = node.catch_all_child {
             for r in &catch_all_node.routes {
                 if r.matches_method(method) {
-                    candidates.push(r.clone());
-                }
-            }
-            for i in index..=segments.len() {
-                if let Some(r) = self.match_node(catch_all_node, segments, i, method) {
-                    candidates.push(r);
+                    consider(r);
                 }
             }
         }
 
-        candidates.into_iter().max_by(compare_route_priority)
+        best
     }
 }
 

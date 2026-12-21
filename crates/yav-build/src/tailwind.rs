@@ -127,7 +127,8 @@ pub fn validate_version(version: &str) -> Result<(), TailwindError> {
     let major = parts.next().and_then(|p| p.parse::<u32>().ok());
     let minor = parts.next().and_then(|p| p.parse::<u32>().ok());
     let patch = parts.next().and_then(|p| p.parse::<u32>().ok());
-    if let (Some(_), Some(_), Some(_)) = (major, minor, patch) {
+    let no_extra = parts.next().is_none();
+    if let (Some(_), Some(_), Some(_), true) = (major, minor, patch, no_extra) {
         // Ensure no extra components or path characters
         if !clean.contains('/') && !clean.contains('\\') && !clean.contains("..") {
             return Ok(());
@@ -409,7 +410,14 @@ impl TailwindManager {
             });
         }
 
-        let temp_dest = dest_path.with_extension(format!("tmp.{}", std::process::id()));
+        static TW_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = TW_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp_dest =
+            dest_path.with_extension(format!("tmp.{}.{}.{}", std::process::id(), nanos, seq));
         tokio::fs::write(&temp_dest, &bytes).await?;
 
         #[cfg(unix)]

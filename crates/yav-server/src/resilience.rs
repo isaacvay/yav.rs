@@ -51,6 +51,7 @@ pub struct CircuitBreaker {
     state: Arc<RwLock<BreakerState>>,
     consecutive_failures: Arc<AtomicU32>,
     consecutive_successes: Arc<AtomicU32>,
+    half_open_in_flight: Arc<AtomicU32>,
     last_state_change: Arc<AtomicU64>,
 }
 
@@ -73,6 +74,7 @@ impl CircuitBreaker {
             state: Arc::new(RwLock::new(BreakerState::Closed)),
             consecutive_failures: Arc::new(AtomicU32::new(0)),
             consecutive_successes: Arc::new(AtomicU32::new(0)),
+            half_open_in_flight: Arc::new(AtomicU32::new(0)),
             last_state_change: Arc::new(AtomicU64::new(now)),
         }
     }
@@ -84,46 +86,64 @@ impl CircuitBreaker {
 
     /// Current circuit breaker state.
     pub fn state(&self) -> BreakerState {
-        let current = *self.state.read().expect("Lock poisoned");
+        let current = *self.state.read().unwrap_or_else(|e| e.into_inner());
         if current == BreakerState::Open {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
             let opened_at = self.last_state_change.load(Ordering::Relaxed);
-            if now >= opened_at + self.config.recovery_timeout_secs {
+            if now >= opened_at.saturating_add(self.config.recovery_timeout_secs) {
                 // Transition to HalfOpen
-                let mut lock = self.state.write().expect("Lock poisoned");
-                *lock = BreakerState::HalfOpen;
-                self.consecutive_successes.store(0, Ordering::Relaxed);
-                return BreakerState::HalfOpen;
+                let mut lock = self.state.write().unwrap_or_else(|e| e.into_inner());
+                if *lock == BreakerState::Open {
+                    *lock = BreakerState::HalfOpen;
+                    self.consecutive_successes.store(0, Ordering::Relaxed);
+                    self.half_open_in_flight.store(0, Ordering::Relaxed);
+                }
+                return *lock;
             }
         }
         current
     }
 
-    /// Check whether a request is allowed to proceed.
+    /// Check whether a request is allowed to proceed (gating HalfOpen probes).
     pub fn allow_request(&self) -> bool {
         match self.state() {
             BreakerState::Closed => true,
-            BreakerState::HalfOpen => true,
+            BreakerState::HalfOpen => {
+                let max_probes = self.config.success_threshold.max(1);
+                let prev = self.half_open_in_flight.fetch_add(1, Ordering::SeqCst);
+                if prev < max_probes {
+                    true
+                } else {
+                    self.half_open_in_flight.fetch_sub(1, Ordering::SeqCst);
+                    false
+                }
+            }
             BreakerState::Open => false,
         }
     }
 
     /// Record a successful operation.
     pub fn record_success(&self) {
-        let mut lock = self.state.write().expect("Lock poisoned");
+        let mut lock = self.state.write().unwrap_or_else(|e| e.into_inner());
         match *lock {
             BreakerState::Closed => {
                 self.consecutive_failures.store(0, Ordering::Relaxed);
             }
             BreakerState::HalfOpen => {
+                let _ = self.half_open_in_flight.fetch_update(
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                    |v| Some(v.saturating_sub(1)),
+                );
                 let succ = self.consecutive_successes.fetch_add(1, Ordering::Relaxed) + 1;
                 if succ >= self.config.success_threshold {
                     *lock = BreakerState::Closed;
                     self.consecutive_failures.store(0, Ordering::Relaxed);
                     self.consecutive_successes.store(0, Ordering::Relaxed);
+                    self.half_open_in_flight.store(0, Ordering::Relaxed);
                 }
             }
             BreakerState::Open => {}
@@ -132,7 +152,7 @@ impl CircuitBreaker {
 
     /// Record a failed operation.
     pub fn record_failure(&self) {
-        let mut lock = self.state.write().expect("Lock poisoned");
+        let mut lock = self.state.write().unwrap_or_else(|e| e.into_inner());
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -150,6 +170,7 @@ impl CircuitBreaker {
                 *lock = BreakerState::Open;
                 self.last_state_change.store(now, Ordering::Relaxed);
                 self.consecutive_successes.store(0, Ordering::Relaxed);
+                self.half_open_in_flight.store(0, Ordering::Relaxed);
             }
             BreakerState::Open => {}
         }

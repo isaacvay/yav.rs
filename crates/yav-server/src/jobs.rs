@@ -54,7 +54,19 @@ impl JobQueue {
         let id = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
         let name_str = name.into();
         {
+            const MAX_TRACKED_JOBS: usize = 50_000;
             let mut guard = self.jobs.write().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= MAX_TRACKED_JOBS {
+                if let Some(evict) = guard
+                    .iter()
+                    .find(|(_, j)| {
+                        matches!(j.status, JobStatus::Completed | JobStatus::Failed { .. })
+                    })
+                    .map(|(k, _)| *k)
+                {
+                    guard.remove(&evict);
+                }
+            }
             guard.insert(
                 id,
                 JobInfo {
@@ -147,7 +159,8 @@ impl JobQueue {
                     Err(e) => {
                         last_err = e;
                         if attempt < max_tries {
-                            tokio::time::sleep(base_backoff * attempt).await;
+                            let shift = attempt.saturating_sub(1).min(10);
+                            tokio::time::sleep(base_backoff.saturating_mul(1u32 << shift)).await;
                         }
                     }
                 }
@@ -235,35 +248,39 @@ impl PersistentJobQueue {
         Ok(())
     }
 
-    /// Enqueue a durable job in `'pending'` status and return its row ID.
+    /// Enqueue a durable job in `'pending'` status and return its row ID atomically.
     pub fn enqueue(
         &self,
         name: impl Into<String>,
         payload: impl Into<String>,
         max_attempts: i64,
     ) -> Result<i64, String> {
-        self.db.execute(
-            "INSERT INTO _yav_jobs (name, payload, status, attempts, max_attempts) VALUES (?1, ?2, 'pending', 0, ?3)",
+        let rows = self.db.query_rows(
+            "INSERT INTO _yav_jobs (name, payload, status, attempts, max_attempts) VALUES (?1, ?2, 'pending', 0, ?3) RETURNING id",
             &[
                 name.into(),
                 payload.into(),
                 max_attempts.max(1).to_string(),
             ],
         )?;
-        let rows = self
-            .db
-            .query_rows("SELECT id FROM _yav_jobs ORDER BY id DESC LIMIT 1", &[])?;
         rows.first()
             .and_then(|r| r.get("id"))
             .and_then(|s| s.parse::<i64>().ok())
             .ok_or_else(|| "Failed to retrieve inserted job id".to_string())
     }
 
-    /// Claim the oldest `'pending'` job, incrementing `attempts` and marking it `'running'`.
+    /// Claim the oldest `'pending'` job atomically via a conditional update to prevent double-claiming.
     pub fn claim_next(&self) -> Result<Option<PersistentJobRecord>, String> {
         let rows = self.db.query_rows(
-            "SELECT id, name, payload, status, attempts, max_attempts, last_error
-             FROM _yav_jobs WHERE status = 'pending' ORDER BY id ASC LIMIT 1",
+            "UPDATE _yav_jobs
+             SET status = 'running', attempts = attempts + 1
+             WHERE id = (
+                 SELECT id FROM _yav_jobs
+                 WHERE status = 'pending'
+                 ORDER BY id ASC
+                 LIMIT 1
+             ) AND status = 'pending'
+             RETURNING id, name, payload, status, attempts, max_attempts, last_error",
             &[],
         )?;
         let Some(row) = rows.into_iter().next() else {
@@ -276,12 +293,7 @@ impl PersistentJobQueue {
         let attempts = row
             .get("attempts")
             .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0)
-            + 1;
-        self.db.execute(
-            "UPDATE _yav_jobs SET status = 'running', attempts = ?1 WHERE id = ?2",
-            &[attempts.to_string(), id.to_string()],
-        )?;
+            .unwrap_or(1);
         Ok(Some(PersistentJobRecord {
             id,
             name: row.get("name").cloned().unwrap_or_default(),

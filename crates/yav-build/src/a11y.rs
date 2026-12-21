@@ -77,18 +77,43 @@ pub fn lint_html(html: &str) -> Vec<A11yIssue> {
         .filter_map(|label| label.value().attr("for"))
         .collect();
 
-    let input_selector = Selector::parse("input").expect("static `input` selector is valid");
-    for element in document.select(&input_selector) {
+    let control_selector =
+        Selector::parse("input, select, textarea").expect("static control selector is valid");
+    for element in document.select(&control_selector) {
+        if element.value().name() == "input" {
+            let input_type = element
+                .value()
+                .attr("type")
+                .unwrap_or("text")
+                .to_ascii_lowercase();
+            if matches!(
+                input_type.as_str(),
+                "hidden" | "submit" | "reset" | "button"
+            ) {
+                continue;
+            }
+            if input_type == "image"
+                && element
+                    .value()
+                    .attr("alt")
+                    .is_some_and(|a| !a.trim().is_empty())
+            {
+                continue;
+            }
+        }
         let has_id_label = element
             .value()
             .attr("id")
             .map(|id| labelled_ids.contains(id))
             .unwrap_or(false);
-        if !has_name(&element) && !has_id_label {
+        let has_wrapping_label = element
+            .ancestors()
+            .any(|node| ElementRef::wrap(node).is_some_and(|el| el.value().name() == "label"));
+        if !has_name(&element) && !has_id_label && !has_wrapping_label {
             issues.push(A11yIssue {
                 rule: "input-label".to_string(),
                 message:
-                    "Input has no `aria-label`, `aria-labelledby`, or associated `<label for>`."
+                    "Form control has no `aria-label`, `aria-labelledby`, or associated `<label>`."
                         .to_string(),
                 element: describe_element(&element),
             });

@@ -419,7 +419,16 @@ impl QueryBuilder {
     }
 
     /// Compile the query into `(sql_string, bound_parameters)`.
+    ///
+    /// Panics if `QueryKind::Update` has no `.value(...)` assignments; use
+    /// [`Self::try_build`] to handle that error cleanly.
     pub fn build(&self) -> (String, Vec<serde_json::Value>) {
+        self.try_build().expect("invalid QueryBuilder state")
+    }
+
+    /// Fallible variant of [`Self::build`] returning an error instead of panicking
+    /// when an `UPDATE` query has no `.value(...)` assignments.
+    pub fn try_build(&self) -> Result<(String, Vec<serde_json::Value>), String> {
         let mut params = Vec::new();
         let mut sql = String::new();
 
@@ -456,10 +465,12 @@ impl QueryBuilder {
                 }
             }
             QueryKind::Update => {
-                assert!(
-                    !self.set_clauses.is_empty(),
-                    "QueryBuilder::update requires at least one .value(col, val) assignment"
-                );
+                if self.set_clauses.is_empty() {
+                    return Err(
+                        "QueryBuilder::update requires at least one .value(col, val) assignment"
+                            .to_string(),
+                    );
+                }
                 let mut sets = Vec::with_capacity(self.set_clauses.len());
                 for (col, val) in &self.set_clauses {
                     params.push(val.clone());
@@ -505,7 +516,7 @@ impl QueryBuilder {
             sql.push_str(&format!(" OFFSET {off}"));
         }
 
-        (sql, params)
+        Ok((sql, params))
     }
 }
 
@@ -742,9 +753,12 @@ macro_rules! impl_from_db_num {
         $(
             impl FromDbValue for $t {
                 fn from_db_value(raw: Option<&str>) -> Result<Self, String> {
-                    let s = raw.unwrap_or("").trim();
-                    if s.is_empty() {
-                        return Ok(0 as $t);
+                    let Some(val) = raw else {
+                        return Err(format!("missing/NULL database value for {}", stringify!($t)));
+                    };
+                    let s = val.trim();
+                    if s.is_empty() || s.eq_ignore_ascii_case("null") {
+                        return Err(format!("empty/NULL database value for {}", stringify!($t)));
                     }
                     s.parse::<$t>()
                         .map_err(|e| format!("failed to parse '{}': {e}", s))

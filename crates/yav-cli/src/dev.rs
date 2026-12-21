@@ -203,6 +203,54 @@ async fn wait_for_server_ready(port: u16, max_duration: std::time::Duration) -> 
     false
 }
 
+/// Validate `package.yavml`, Tailwind CSS (if enabled), and run `cargo check --all-targets`
+/// without starting the live-reload server or binding an HTTP port.
+pub async fn run_check_only() -> Result<(), Box<dyn std::error::Error>> {
+    let manifest = match PackageYav::discover() {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("\n\x1b[1;31m✖ Error in package.yavml:\x1b[0m\n  {e}\n");
+            return Err(format!("package.yavml validation failed: {e}").into());
+        }
+    };
+    let config = manifest.to_config();
+    println!("\n  \x1b[1;36myav dev --check-only\x1b[0m \x1b[90m— Static Verification\x1b[0m\n");
+    println!("\x1b[32m  ✓ package.yavml valid\x1b[0m");
+
+    if config.tailwind.enabled {
+        let input_css = Path::new(&config.tailwind.input_css);
+        let output_css = Path::new(&config.tailwind.output_css);
+        if input_css.is_file() {
+            let mgr = TailwindManager::new(&config.tailwind.version);
+            if mgr.is_cached() {
+                let mut content_paths: Vec<&Path> = vec![Path::new("src")];
+                let public_dir = PathBuf::from(&config.build.public_dir);
+                content_paths.push(public_dir.as_path());
+                mgr.run_build(input_css, output_css, &content_paths, false)
+                    .await
+                    .map_err(|e| format!("Tailwind check failed: {e}"))?;
+                println!(
+                    "\x1b[32m  ✓ Tailwind CSS compiled ({})\x1b[0m",
+                    output_css.display()
+                );
+            } else {
+                println!("\x1b[33m  ! Tailwind binary not cached; skipped CSS check\x1b[0m");
+            }
+        }
+    }
+
+    let status = tokio::process::Command::new("cargo")
+        .args(["check", "--workspace", "--all-targets"])
+        .status()
+        .await
+        .map_err(|e| format!("Failed to invoke cargo check: {e}"))?;
+    if !status.success() {
+        return Err(format!("cargo check failed with status {status}").into());
+    }
+    println!("\x1b[32m  ✓ cargo check --workspace --all-targets passed\x1b[0m\n");
+    Ok(())
+}
+
 /// Executes the `yav dev` command.
 pub async fn run(cli_port: u16) -> Result<(), Box<dyn std::error::Error>> {
     // 1. Load configuration from package.yavml (or package.yav / yav.toml)
@@ -461,47 +509,24 @@ pub async fn run(cli_port: u16) -> Result<(), Box<dyn std::error::Error>> {
 
                     println!("\x1b[33m  ➜  Code modified. Building...\x1b[0m");
 
-                    // Incremental check: if we know the affected crate, run
-                    // `cargo check -p <crate>` first for fast error feedback.
-                    let check_ok = if let Some(ref krate) = changes.changed_crate {
-                        println!("\x1b[90m     Checking crate: {krate}\x1b[0m");
-                        let check_start = std::time::Instant::now();
-                        match tokio::process::Command::new("cargo")
-                            .args(["check", "-p", krate, "--color=never"])
-                            .output()
-                            .await
-                        {
-                            Ok(out) if out.status.success() => {
-                                println!(
-                                    "\x1b[32m  ✓ Check passed ({krate}) in {:.1}s\x1b[0m",
-                                    check_start.elapsed().as_secs_f64()
-                                );
-                                true
-                            }
-                            Ok(out) => {
-                                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                                eprintln!("\n\x1b[31m✖ Compiler error:\x1b[0m\n{stderr}\n");
-                                reload_server.notify_error(stderr);
-                                continue;
-                            }
-                            Err(_) => true, // fallback to full build
+                    // Run a single `cargo build` (avoiding redundant `cargo check` + `cargo build` + `cargo run`)
+                    // and propagate build failures instead of restarting a stale binary.
+                    let build_result = tokio::process::Command::new("cargo")
+                        .args(["build", "--color=never"])
+                        .output()
+                        .await;
+                    match build_result {
+                        Ok(build_out) if build_out.status.success() => {}
+                        Ok(build_out) => {
+                            let stderr = String::from_utf8_lossy(&build_out.stderr).trim().to_string();
+                            eprintln!("\n\x1b[31m✖ Compiler error:\x1b[0m\n{stderr}\n");
+                            reload_server.notify_error(stderr);
+                            continue;
                         }
-                    } else {
-                        true
-                    };
-
-                    if check_ok {
-                        if let Ok(build_out) = tokio::process::Command::new("cargo")
-                            .args(["build", "--color=never"])
-                            .output()
-                            .await
-                        {
-                            if !build_out.status.success() {
-                                let stderr = String::from_utf8_lossy(&build_out.stderr).trim().to_string();
-                                eprintln!("\n\x1b[31m✖ Compiler error:\x1b[0m\n{stderr}\n");
-                                reload_server.notify_error(stderr);
-                                continue;
-                            }
+                        Err(e) => {
+                            eprintln!("\n\x1b[31m✖ Failed to invoke cargo build:\x1b[0m {e}\n");
+                            reload_server.notify_error(format!("Failed to invoke cargo build: {e}"));
+                            continue;
                         }
                     }
 

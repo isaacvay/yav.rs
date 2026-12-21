@@ -105,6 +105,7 @@ impl UploadSession {
 pub struct ChunkedUploader {
     sessions: Arc<RwLock<HashMap<String, UploadSession>>>,
     spool_dir: Option<PathBuf>,
+    spool_write_lock: Arc<std::sync::Mutex<()>>,
 }
 
 impl ChunkedUploader {
@@ -113,6 +114,7 @@ impl ChunkedUploader {
         Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             spool_dir: None,
+            spool_write_lock: Arc::new(std::sync::Mutex::new(())),
         }
     }
 
@@ -123,6 +125,7 @@ impl ChunkedUploader {
         Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             spool_dir: Some(dir),
+            spool_write_lock: Arc::new(std::sync::Mutex::new(())),
         }
     }
 
@@ -198,7 +201,12 @@ impl ChunkedUploader {
             (self.spool_dir.clone(), session.total_size)
         };
 
-        // Perform blocking file I/O WITHOUT holding the sessions RwLock write guard
+        // Serialize spooled writes and verify the on-disk offset under the write mutex
+        // to eliminate concurrent PATCH TOCTOU races without holding `sessions` during I/O.
+        let _spool_guard = self
+            .spool_write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(ref dir) = spool_dir {
             let file_path = safe_spool_path(dir, session_id)?;
             let mut file = OpenOptions::new()
@@ -206,6 +214,16 @@ impl ChunkedUploader {
                 .append(true)
                 .open(&file_path)
                 .map_err(|e| TusError::IoError(e.to_string()))?;
+            let actual_len = file
+                .metadata()
+                .map_err(|e| TusError::IoError(e.to_string()))?
+                .len();
+            if actual_len != upload_offset {
+                return Err(TusError::OffsetMismatch {
+                    expected: actual_len,
+                    received: upload_offset,
+                });
+            }
             file.write_all(chunk)
                 .map_err(|e| TusError::IoError(e.to_string()))?;
         }
@@ -214,6 +232,12 @@ impl ChunkedUploader {
         let session = map
             .get_mut(session_id)
             .ok_or_else(|| TusError::SessionNotFound(session_id.to_string()))?;
+        if session.current_offset != upload_offset {
+            return Err(TusError::OffsetMismatch {
+                expected: session.current_offset,
+                received: upload_offset,
+            });
+        }
         let new_offset = upload_offset.saturating_add(chunk.len() as u64);
         session.current_offset = new_offset.min(total_size);
         if session.current_offset == session.total_size {
@@ -419,6 +443,27 @@ impl LocalStorageBackend {
     }
 }
 
+/// Validate a single storage path segment (no separators, traversal, NUL, drive letters, or control chars).
+fn validate_storage_segment(seg: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::path::{Component, Path};
+    if seg.is_empty()
+        || seg == "."
+        || seg == ".."
+        || seg.contains('/')
+        || seg.contains('\\')
+        || seg.contains('\0')
+        || seg.contains(':')
+        || seg.chars().any(|c| c.is_control())
+    {
+        return Err("Invalid storage path segment".into());
+    }
+    let mut comps = Path::new(seg).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err("Invalid storage path segment".into()),
+    }
+}
+
 impl UploadStorageBackend for LocalStorageBackend {
     fn store(
         &self,
@@ -427,20 +472,58 @@ impl UploadStorageBackend for LocalStorageBackend {
         data: &[u8],
         _content_type: Option<&str>,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        let dir = self.base_dir.join(session_id);
+        validate_storage_segment(session_id)?;
+        validate_storage_segment(filename)?;
+        std::fs::create_dir_all(&self.base_dir)?;
+        let canonical_base = std::fs::canonicalize(&self.base_dir)?;
+        let dir = canonical_base.join(session_id);
         std::fs::create_dir_all(&dir)?;
-        let path = dir.join(filename);
+        let canonical_dir = std::fs::canonicalize(&dir)?;
+        if !canonical_dir.starts_with(&canonical_base) {
+            return Err("Storage directory escapes base_dir".into());
+        }
+        let path = canonical_dir.join(filename);
+        if !path.starts_with(&canonical_base) {
+            return Err("Storage path escapes base_dir".into());
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() {
+                return Err("Refusing to overwrite symlink in storage backend".into());
+            }
+        }
         std::fs::write(&path, data)?;
-        Ok(path.to_string_lossy().to_string())
+        Ok(format!("{session_id}/{filename}"))
     }
 
     fn delete(&self, path: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let _ = std::fs::remove_file(path);
+        let trimmed = path.trim_start_matches(['/', '\\']);
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err("Invalid storage path".into());
+        }
+        let canonical_base = std::fs::canonicalize(&self.base_dir)?;
+        let candidate = if std::path::Path::new(path).is_absolute() {
+            PathBuf::from(path)
+        } else {
+            canonical_base.join(trimmed)
+        };
+        let canonical_target = match std::fs::canonicalize(&candidate) {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        if !canonical_target.starts_with(&canonical_base) || !canonical_target.is_file() {
+            return Err("Refusing to delete path outside base_dir".into());
+        }
+        std::fs::remove_file(canonical_target)?;
         Ok(())
     }
 
     fn public_url(&self, path: &str) -> String {
-        format!("{}/{}", self.url_prefix.trim_end_matches('/'), path)
+        format!(
+            "{}/{}",
+            self.url_prefix.trim_end_matches('/'),
+            path.trim_start_matches('/')
+        )
     }
 }
 
@@ -553,8 +636,17 @@ impl ImageTransformPipeline {
     /// watermarking, and format conversion), and returns the encoded output
     /// bytes along with the resulting MIME content-type.
     pub fn apply(&self, input_bytes: &[u8]) -> Result<(Vec<u8>, &'static str), String> {
-        let detected = image::guess_format(input_bytes).ok();
-        let mut img = image::load_from_memory(input_bytes)
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(input_bytes))
+            .with_guessed_format()
+            .map_err(|e| format!("Failed to inspect image format: {e}"))?;
+        let detected = reader.format();
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(8_192);
+        limits.max_image_height = Some(8_192);
+        limits.max_alloc = Some(128 * 1024 * 1024);
+        reader.limits(limits);
+        let mut img = reader
+            .decode()
             .map_err(|e| format!("Failed to decode image payload: {e}"))?;
 
         let mut target_format = match detected {
@@ -762,6 +854,17 @@ pub const UPLOAD_PROGRESS_SCRIPT: &str = r#"
             var fd = new FormData(form);
             var xhr = new XMLHttpRequest();
             xhr.open(form.method || 'POST', form.action);
+            var csrfMeta = document.querySelector('meta[name="csrf-token"]');
+            var csrfInput = form.querySelector('input[name="_csrf"]');
+            var csrfToken = csrfInput ? csrfInput.value : (csrfMeta ? csrfMeta.content : '');
+            if (csrfToken) {
+                try {
+                    var target = new URL(form.action || window.location.href, window.location.href);
+                    if (target.origin === window.location.origin) {
+                        xhr.setRequestHeader('X-CSRF-Token', csrfToken);
+                    }
+                } catch (_) {}
+            }
             xhr.upload.addEventListener('progress', function(ev) {
                 if (ev.lengthComputable && bar && pct) {
                     var p = Math.round((ev.loaded / ev.total) * 100);
@@ -770,8 +873,15 @@ pub const UPLOAD_PROGRESS_SCRIPT: &str = r#"
                 }
             });
             xhr.onload = function() {
-                if (bar) bar.style.width = '100%';
-                if (pct) pct.textContent = 'Done!';
+                if (xhr.status >= 200 && xhr.status < 300) {
+                    if (bar) bar.style.width = '100%';
+                    if (pct) pct.textContent = 'Done!';
+                } else {
+                    if (pct) pct.textContent = 'Upload failed (' + xhr.status + ')';
+                }
+            };
+            xhr.onerror = function() {
+                if (pct) pct.textContent = 'Network error';
             };
             xhr.send(fd);
         });

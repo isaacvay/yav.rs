@@ -423,14 +423,32 @@ async fn handle_connection(
     tx: Arc<broadcast::Sender<ReloadEvent>>,
     port: u16,
 ) -> Result<(), std::io::Error> {
-    let mut buf = [0u8; 4096];
-    let n = stream.read(&mut buf).await?;
-    if n == 0 {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+    loop {
+        if buf.len() >= 4096 {
+            break;
+        }
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            break;
+        }
+        let take = n.min(4096 - buf.len());
+        buf.extend_from_slice(&tmp[..take]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    if buf.is_empty() {
         return Ok(());
     }
 
-    let req_str = String::from_utf8_lossy(&buf[..n]);
+    let req_str = String::from_utf8_lossy(&buf);
     let req_line = req_str.lines().next().unwrap_or("");
+    let mut req_parts = req_line.split_whitespace();
+    let method = req_parts.next().unwrap_or("");
+    let raw_target = req_parts.next().unwrap_or("");
+    let req_path = raw_target.split('?').next().unwrap_or(raw_target);
 
     // Restrict CORS to exact local loopback origins only so external websites (e.g. localhost.evil.com) cannot read dev SSE events
     let allowed_origin = req_str
@@ -456,7 +474,7 @@ async fn handle_connection(
         })
         .unwrap_or_else(|| "http://127.0.0.1:3000".to_string());
 
-    if req_line.contains("/reload.js") {
+    if method == "GET" && req_path == "/reload.js" {
         let js = CLIENT_RELOAD_SCRIPT.replace("{{PORT}}", &port.to_string());
         let response = format!(
             "HTTP/1.1 200 OK\r\n\
@@ -474,7 +492,7 @@ async fn handle_connection(
         return Ok(());
     }
 
-    if req_line.contains("/reload") {
+    if method == "GET" && req_path == "/reload" {
         let headers = format!(
             "HTTP/1.1 200 OK\r\n\
              Content-Type: text/event-stream\r\n\

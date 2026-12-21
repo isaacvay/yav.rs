@@ -142,19 +142,22 @@ pub async fn live_query_sse_handler(
 
     tokio::spawn(async move {
         loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    let json = serde_json::to_string(&ev).unwrap_or_default();
-                    let msg = SseMsg::new(json).event("yav:live");
-                    if tx.send(msg).await.is_err() {
+            tokio::select! {
+                _ = tx.closed() => break,
+                res = rx.recv() => match res {
+                    Ok(ev) => {
+                        let json = serde_json::to_string(&ev).unwrap_or_default();
+                        let msg = SseMsg::new(json).event("yav:live");
+                        if tx.send(msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
                         break;
                     }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    continue;
-                }
-                Err(broadcast::error::RecvError::Closed) => {
-                    break;
                 }
             }
         }

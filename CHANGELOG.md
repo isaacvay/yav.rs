@@ -5,6 +5,42 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.6] - 2026-12-21
+
+### Added
+
+- **Pure-Rust RFC 5652 CMS/PKCS#7 PAdES-B, X.509 Chain Verification & RFC 3161 TSA (`yav-server`)**:
+  - Replaced placeholder markers with a strict ASN.1 DER encoder/decoder, self-signed RFC 5280 X.509 v3 P-256 certificate generator, detached CMS `SignedData` (`/SubFilter /ETSI.CAdES.detached`, `SigningCertificateV2`), `PadesSigner::sign_pdf_with_certificate`, `PadesSigner::verify_pdf_with_chain`, and RFC 3161 `build_rfc3161_timestamp_req` / `parse_rfc3161_timestamp_resp`.
+- **Anti-Aliased SDF Vector Glyph Rendering for OG Images (`yav-server`)**:
+  - Replaced placeholder title bars in `og::generate_og_png` with a pure-Rust anti-aliased SDF vector stroke font renderer covering ASCII, Latin-1 diacritics, ligatures, measured word wrapping, rounded pill badges, shadows, and footer branding.
+- **Secret Zeroization, Key Rotation & CHIPS Cookies (`yav-server`)**:
+  - Wired already-locked `zeroize = "1.9.2"` to wipe secret buffers on `Drop` in `SessionSecret`, `SecretKeyring`, `JwtManager`, `OAuthConfig`, `Totp`, `VapidSigner`, `PresignedUrlSigner`, `AwsSigV4Signer`, and `RedisConfig`.
+  - Added `SecretKeyring` (`SESSION_SECRET_PREVIOUS`) for zero-downtime session secret rotation and `SessionConfig::partitioned(true)` emitting CHIPS `; Partitioned` cookies alongside `; Secure`.
+- **Performance, PDF Compression, SigV4 & Async Redis RESP2 (`yav-server`)**:
+  - Added O(1)-memory-per-client `GcraRateLimiter`, doubly-linked O(1) LRU `SsrCache`, and `ComponentCache::get_or_render_async` single-flight coalescing.
+  - Added multi-page A4 PDF pagination and zlib `/Filter /FlateDecode` (`PdfDocument::to_bytes_compressed` using already-locked `flate2`).
+  - Added pure-Rust `AwsSigV4Signer` (`AWS4-HMAC-SHA256`) query-string presigned URLs for S3, R2, MinIO, and B2.
+  - Added new 61st server module `yav_server::redis` (async RESP2 client over `tokio::net::TcpStream` with timeouts, single reconnect, `RedisCacheAdapter`, `RedisRevocationList`, `RedisDistributedLock`, and `RedisRateLimiter`).
+- **Durable PostgreSQL Jobs, Cron, DLQ Dashboard & Observability (`yav-server`)**:
+  - Added `PgJobQueue` (`FOR UPDATE SKIP LOCKED`, `enqueue_at`, `retry_or_dlq`, `yav_jobs_dlq`, `replay_dlq`), 5-field UTC `CronSchedule`, and CSP-safe `render_jobs_dashboard_html` / `jobs_dashboard_response` under `durable-jobs`.
+  - Added atomic Prometheus latency histogram buckets (`yav_otel_span_duration_milliseconds_{bucket,sum,count}`), `OtelTracer::p95_ms`, `prometheus_handler`, `OpenApiSpec::from_routes`, and zero-CDN CSP-nonce `openapi_explorer_html`.
+- **BM25 Search, CLDR Plurals & Formatting, WebSocket Reconnect & CLI Check (`yav-build`, `yav-core`, `yav-server`, `yav-cli`)**:
+  - Added inverted-index Okapi BM25 ranking with HTML-escaped `<mark>` snippets (`FuzzySearchIndex::search_bm25`).
+  - Added `PluralCategory`, `cldr_plural_category`, `I18n::plural_cldr`, `format_number`, `format_currency`, and `format_date_iso`.
+  - Added tree-shaken `YAV_WS_RUNTIME_SCRIPT` (exponential backoff, jitter, heartbeat) and `validate_ws_handshake` (`Origin` + constant-time Bearer check).
+  - Added `yav dev --check-only` to validate `package.yavml`, Tailwind CSS, and `cargo check --workspace --all-targets` without binding a port.
+
+### Fixed
+
+- Completed full P0–P3 workspace security, correctness, CSP nonce (`render_with_nonce`), error-handling, and docs audit fixes across 139+ files.
+- Fixed Windows `sqlite:///C:/...` path stripping in `yav db diff` (`sqlite_url_to_fs_path`).
+- Hardened `escape_style` and `Image::blur_data_url` to allow only strictly validated base64 raster data URIs (blocking SVG/HTML data URIs) and switched `Image::blur_placeholder(true)` to a CSS gradient.
+- Restored `#[model(primary_key)]` field attribute support and `#[transactional]` context fallback in `yav-macros`, fixed `clippy::needless_bool` in `codegen.rs` (Rust 1.100), and cleared all workspace Clippy warnings under `-D warnings`.
+
+### Changed
+
+- Applied Dependabot updates from PR #7 (`actions/upload-artifact@v7` in `.github/workflows/ci.yml`) and PR #10 (`clap 4.6.10`, `hyper 1.13.1`, `serde 1.0.230`, `serde_json 1.0.157`, `tokio 1.55.0`, `sqlx 0.9.1`, `lettre 0.11.26`, `uuid 1.29.3`, `trybuild 1.0.128`), plus security/yank patches `cookie 0.18.4` (`RUSTSEC-2026-0594`), `url 2.5.9` (`RUSTSEC-2026-0592`), `libsqlite3-sys 0.40.0` (`RUSTSEC-2026-0459`), and `pin-project-lite 0.2.19`.
+
 ## [0.2.5] - 2026-12-14
 
 ### Added

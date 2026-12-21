@@ -45,6 +45,31 @@ impl OpenApiSpec {
         }
     }
 
+    /// Populate an OpenAPI specification automatically from registered `(method, path)` pairs.
+    #[must_use]
+    pub fn from_routes<'a>(
+        title: impl Into<String>,
+        version: impl Into<String>,
+        routes: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Self {
+        let mut spec = Self::new(title, version);
+        for (method, path) in routes {
+            let tag = path
+                .trim_start_matches('/')
+                .split('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default");
+            spec = spec.endpoint(
+                path,
+                method,
+                format!("{} {path}", method.to_uppercase()),
+                tag,
+            );
+        }
+        spec
+    }
+
     /// Set API description.
     pub fn description(mut self, desc: impl Into<String>) -> Self {
         self.description = desc.into();
@@ -199,6 +224,127 @@ pub fn swagger_ui_handler(title: &str, spec_url: &str) -> Response {
     render_offline_reference(title, spec_url, "Swagger layout")
 }
 
+/// Build a zero-CDN interactive OpenAPI 3.1 explorer page (filterable endpoints,
+/// method badges, schema viewer, and same-origin "Try it" requests).
+///
+/// All dynamic values from the fetched OpenAPI JSON are inserted via `textContent`
+/// (never `innerHTML`), and the optional CSP `nonce` is attached to the inline script.
+#[must_use]
+pub fn openapi_explorer_html(title: &str, spec_url: &str, nonce: Option<&str>) -> String {
+    let escaped_title = yav_core::escape_html(title);
+    let escaped_spec = serde_json::to_string(spec_url)
+        .unwrap_or_else(|_| "\"/openapi.json\"".to_string())
+        .replace('<', r"\u003c");
+    let nonce_attr = nonce
+        .map(|n| format!(" nonce=\"{}\"", yav_core::escape_attribute(n)))
+        .unwrap_or_default();
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{escaped_title}</title>
+<style>
+:root {{ color-scheme: light dark; font-family: system-ui, sans-serif; }}
+body {{ margin: 0; padding: 1.5rem; }}
+main {{ max-width: 60rem; margin: 0 auto; }}
+input[type=search] {{ width: 100%; padding: .6rem .8rem; margin: 1rem 0; border: 1px solid rgba(127,127,127,.4); border-radius: .4rem; font-size: .95rem; }}
+.op {{ border: 1px solid rgba(127,127,127,.3); border-radius: .5rem; margin-bottom: .75rem; padding: .75rem 1rem; }}
+.row {{ display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; }}
+.badge {{ font-weight: 700; font-size: .75rem; padding: .2rem .5rem; border-radius: .25rem; text-transform: uppercase; background: #1e293b; color: #f8fafc; }}
+.GET {{ background: #0f766e; }} .POST {{ background: #1d4ed8; }} .PUT,.PATCH {{ background: #b45309; }} .DELETE {{ background: #b91c1c; }}
+button {{ margin-left: auto; padding: .35rem .7rem; border-radius: .3rem; border: 1px solid rgba(127,127,127,.4); cursor: pointer; background: transparent; color: inherit; }}
+pre {{ margin-top: .6rem; padding: .75rem; border-radius: .4rem; background: rgba(127,127,127,.12); overflow-x: auto; font-size: .85rem; }}
+</style>
+</head>
+<body>
+<main>
+<h1>{escaped_title}</h1>
+<input id="filter" type="search" placeholder="Filter endpoints by path, method, or summary..." />
+<div id="list">Loading OpenAPI document...</div>
+</main>
+<script{nonce_attr}>
+(async function() {{
+  var specUrl = {escaped_spec};
+  var list = document.getElementById('list');
+  var filter = document.getElementById('filter');
+  var ops = [];
+  function render(q) {{
+    list.textContent = '';
+    var needle = (q || '').toLowerCase();
+    ops.filter(function(o) {{
+      return !needle || (o.method + ' ' + o.path + ' ' + o.summary).toLowerCase().indexOf(needle) !== -1;
+    }}).forEach(function(o) {{
+      var card = document.createElement('div');
+      card.className = 'op';
+      var row = document.createElement('div');
+      row.className = 'row';
+      var badge = document.createElement('span');
+      badge.className = 'badge ' + o.method;
+      badge.textContent = o.method;
+      var code = document.createElement('code');
+      code.textContent = o.path;
+      var summary = document.createElement('span');
+      summary.textContent = o.summary;
+      row.appendChild(badge);
+      row.appendChild(code);
+      row.appendChild(summary);
+      var out = document.createElement('pre');
+      out.hidden = true;
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = 'Try it';
+      btn.addEventListener('click', async function() {{
+        out.hidden = false;
+        out.textContent = 'Requesting...';
+        try {{
+          var r = await fetch(o.path, {{ method: o.method }});
+          var txt = await r.text();
+          out.textContent = 'HTTP ' + r.status + '\n' + txt.slice(0, 4096);
+        }} catch (err) {{
+          out.textContent = 'Request error: ' + String(err);
+        }}
+      }});
+      row.appendChild(btn);
+      card.appendChild(row);
+      card.appendChild(out);
+      list.appendChild(card);
+    }});
+    if (!list.childNodes.length) list.textContent = 'No matching endpoints.';
+  }}
+  try {{
+    var res = await fetch(specUrl);
+    var doc = await res.json();
+    var paths = doc.paths || {{}};
+    Object.keys(paths).sort().forEach(function(p) {{
+      Object.keys(paths[p]).forEach(function(m) {{
+        var meta = paths[p][m] || {{}};
+        ops.push({{ path: p, method: m.toUpperCase(), summary: meta.summary || '' }});
+      }});
+    }});
+    render('');
+    filter.addEventListener('input', function(e) {{ render(e.target.value); }});
+  }} catch (err) {{
+    list.textContent = 'Failed to load OpenAPI spec: ' + String(err);
+  }}
+}})();
+</script>
+</body>
+</html>"#
+    )
+}
+
+/// Serve the zero-CDN interactive OpenAPI explorer page with optional CSP nonce.
+pub fn openapi_explorer_handler(title: &str, spec_url: &str, nonce: Option<&str>) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        Html(openapi_explorer_html(title, spec_url, nonce)),
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,5 +390,18 @@ mod tests {
         assert!(!html.contains(r#""/onmouseover"#));
         assert!(html.contains("&lt;script&gt;"));
         assert!(html.contains("&quot;"));
+    }
+
+    #[test]
+    fn test_from_routes_and_interactive_explorer_html() {
+        let spec =
+            OpenApiSpec::from_routes("Demo", "1.0.0", [("get", "/users"), ("post", "/users")]);
+        let json = spec.to_json();
+        assert!(json.contains("/users"));
+        let html = openapi_explorer_html("Demo Explorer", "/openapi.json", Some("abc123"));
+        assert!(html.contains("nonce=\"abc123\""));
+        assert!(html.contains("textContent"));
+        assert!(!html.contains("innerHTML"));
+        assert!(!html.contains("cdn.jsdelivr.net"));
     }
 }

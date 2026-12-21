@@ -64,7 +64,9 @@ impl TurboMessage {
         if self.action == TurboAction::Remove {
             format!(r#"<turbo-stream action="{action}" target="{target}"></turbo-stream>"#)
         } else {
-            let content = self.html_content.as_deref().unwrap_or("");
+            // Prevent </template> breakout XSS (case-insensitive) inside the template container.
+            let raw_content = self.html_content.as_deref().unwrap_or("");
+            let content = escape_template_close(raw_content);
             format!(
                 r#"<turbo-stream action="{action}" target="{target}"><template>{content}</template></turbo-stream>"#
             )
@@ -138,13 +140,34 @@ impl TurboStream {
             .join("\n")
     }
 
-    /// Format as Server-Sent Event (SSE) data payload.
+    /// Format as Server-Sent Event (SSE) data payload (properly framing multi-line data and stripping `\r`).
     #[must_use]
     pub fn to_sse_event(&self) -> String {
-        let html = self.render_html();
-        let escaped = html.replace('\n', " ");
-        format!("event: turbo-stream\ndata: {escaped}\n\n")
+        let html = self.render_html().replace("\r\n", "\n").replace('\r', "");
+        let mut out = String::from("event: turbo-stream\n");
+        for line in html.split('\n') {
+            out.push_str("data: ");
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push('\n');
+        out
     }
+}
+
+fn escape_template_close(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let needle = "</template";
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find(needle) {
+        let abs = pos + rel;
+        out.push_str(&input[pos..abs]);
+        out.push_str("&lt;/template");
+        pos = abs + needle.len();
+    }
+    out.push_str(&input[pos..]);
+    out
 }
 
 /// Client runtime script providing listener for `turbo-stream` events.
@@ -160,7 +183,11 @@ window.applyTurboStream = function(html) {
   streams.forEach(stream => {
     const action = stream.getAttribute('action');
     const targetId = stream.getAttribute('target');
-    const target = document.getElementById(targetId) || document.querySelector(targetId);
+    if (!targetId) return;
+    let target = document.getElementById(targetId);
+    if (!target && targetId.startsWith('#')) {
+      try { target = document.getElementById(targetId.slice(1)); } catch (_) {}
+    }
     if (!target) return;
 
     if (action === 'remove') {

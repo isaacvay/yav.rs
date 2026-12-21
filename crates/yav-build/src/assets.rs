@@ -171,7 +171,8 @@ impl AssetManifest {
     }
 }
 
-/// Computes an 8-character hex SHA256 digest of binary content for fingerprinting.
+/// Computes an 8-character hex SHA256 prefix for cache-busting filenames
+/// (not intended as a cryptographic integrity hash).
 pub fn hash_bytes(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -330,7 +331,7 @@ impl AssetPipeline {
                     }
                     std::fs::write(&dest_fp_path, &data)?;
                     if let Some(ref gz) = gz_bytes {
-                        let _ = std::fs::write(append_gz_ext(&dest_fp_path), gz);
+                        std::fs::write(append_gz_ext(&dest_fp_path), gz)?;
                     }
                     manifest.insert(original_key.clone(), key);
 
@@ -342,7 +343,7 @@ impl AssetPipeline {
                     }
                     std::fs::write(&canonical_path, &data)?;
                     if let Some(ref gz) = gz_bytes {
-                        let _ = std::fs::write(append_gz_ext(&canonical_path), gz);
+                        std::fs::write(append_gz_ext(&canonical_path), gz)?;
                     }
                 } else {
                     let dest_full_path = base_dst.join(rel);
@@ -351,7 +352,7 @@ impl AssetPipeline {
                     }
                     std::fs::write(&dest_full_path, &data)?;
                     if let Some(ref gz) = gz_bytes {
-                        let _ = std::fs::write(append_gz_ext(&dest_full_path), gz);
+                        std::fs::write(append_gz_ext(&dest_full_path), gz)?;
                     }
                     manifest.insert(original_key.clone(), original_key);
                 }

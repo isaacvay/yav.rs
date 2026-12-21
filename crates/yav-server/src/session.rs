@@ -13,14 +13,21 @@ use std::{
 
 /// Process-wide ephemeral secret used when no `SESSION_SECRET` is configured.
 /// Generated once from the OS CSPRNG; sessions therefore do not survive a restart,
-/// which is far safer than panicking on every request (release uses `panic = "abort"`).
+/// which is far safer than signing cookies with an empty or predictable key.
 static EPHEMERAL_SECRET: OnceLock<Vec<u8>> = OnceLock::new();
 
-/// Single source of truth for the session secret used by middleware, extractors and
-/// CSRF helpers. Never returns the well-known development constant in production.
+/// Single source of truth for the session secret used by middleware, extractors,
+/// flash cookies, and CSRF helpers. Never returns an empty key or the well-known
+/// development constant in production.
 pub fn fallback_secret_bytes() -> Vec<u8> {
     if let Ok(s) = std::env::var("SESSION_SECRET").or_else(|_| std::env::var("YAV_SECRET")) {
         if !s.is_empty() {
+            if s.len() < 32 {
+                tracing::warn!(
+                    "SESSION_SECRET is shorter than 32 bytes ({} bytes); use at least 32 random bytes.",
+                    s.len()
+                );
+            }
             return s.into_bytes();
         }
     }
@@ -31,14 +38,9 @@ pub fn fallback_secret_bytes() -> Vec<u8> {
         .get_or_init(|| {
             let mut bytes = [0u8; 32];
             if getrandom::getrandom(&mut bytes).is_err() {
-                // Extremely rare: no OS entropy. Mix in process-unique values instead
-                // of reusing a publicly known constant.
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos();
-                bytes[..16].copy_from_slice(&now.to_le_bytes());
-                bytes[16..24].copy_from_slice(&std::process::id().to_le_bytes());
+                panic!(
+                    "FATAL: SESSION_SECRET must be set (>= 32 bytes) when the OS CSPRNG is unavailable in production mode."
+                );
             }
             tracing::warn!(
                 "SESSION_SECRET is not set in production: generated an ephemeral secret. \
@@ -113,8 +115,8 @@ impl Session {
         }
     }
 
-    /// Generate a fresh random `session_id` to mitigate session fixation attacks
-    /// (typically right after authentication/privilege escalation).
+    /// Generate a fresh random `session_id` and drop any cached `_csrf_token`
+    /// to mitigate session fixation attacks (typically right after login/privilege escalation).
     pub fn rotate_id(&self) -> String {
         let mut bytes = [0u8; 16];
         let new_id = if getrandom::getrandom(&mut bytes).is_ok() {
@@ -126,7 +128,11 @@ impl Session {
                 .unwrap_or(0);
             format!("yav-rot-{now}-{}", std::process::id())
         };
-        self.set("session_id", new_id.clone());
+        if let Ok(mut lock) = self.data.lock() {
+            lock.insert("session_id".to_string(), new_id.clone());
+            lock.remove("_csrf_token");
+            self.modified.store(true, Ordering::Relaxed);
+        }
         new_id
     }
 
@@ -138,10 +144,20 @@ impl Session {
         id
     }
 
-    /// Log out by clearing session claims and rotating the session identifier.
+    /// Log out by clearing all session claims so the response emits `Max-Age=0`.
+    /// When a [`SessionRevocationList`] is used, prefer [`logout_with_revocation`](Self::logout_with_revocation)
+    /// to also invalidate the previous session identifier server-side.
     pub fn logout(&self) {
         self.clear();
-        let _ = self.rotate_id();
+    }
+
+    /// Log out, revoke the previous `session_id` server-side, and clear all claims
+    /// so the response emits `Max-Age=0`.
+    pub fn logout_with_revocation(&self, revocation_list: &SessionRevocationList) {
+        if let Some(old_id) = self.get("session_id") {
+            revocation_list.revoke(old_id);
+        }
+        self.clear();
     }
 
     /// Clear all session data.
@@ -197,6 +213,11 @@ impl Session {
         let mut map = self.data.lock().ok()?.clone();
         let is_prod = config.secure.unwrap_or_else(is_production_mode);
         let secure_flag = if is_prod { "; Secure" } else { "" };
+        let partitioned_flag = if config.partitioned && is_prod {
+            "; Partitioned"
+        } else {
+            ""
+        };
         let http_only = if config.http_only { "; HttpOnly" } else { "" };
         let cookie_name = sanitize_cookie_attr(&config.cookie_name);
         let path_attr = format!("; Path={}", sanitize_cookie_attr(&config.path));
@@ -209,7 +230,7 @@ impl Session {
 
         if map.is_empty() {
             let val = format!(
-                "{cookie_name}={path_attr}; Max-Age=0{http_only}{samesite_attr}{secure_flag}{domain_attr}",
+                "{cookie_name}={path_attr}; Max-Age=0{http_only}{samesite_attr}{secure_flag}{partitioned_flag}{domain_attr}",
             );
             return HeaderValue::from_str(&val).ok();
         }
@@ -236,12 +257,17 @@ impl Session {
         };
 
         // A stable, unguessable session id makes configured revocation lists actually work.
+        // Persist it back into `self.data` so callers inspecting `session.get("session_id")`
+        // observe the same identifier that is written into the cookie.
         if !map.contains_key("session_id") {
             let id = random_bytes::<16>()
                 .map(|b| hex_encode(&b))
                 .unwrap_or_default();
             if !id.is_empty() {
-                map.insert("session_id".to_string(), id);
+                map.insert("session_id".to_string(), id.clone());
+                if let Ok(mut live) = self.data.lock() {
+                    live.entry("session_id".to_string()).or_insert(id);
+                }
             }
         }
 
@@ -256,7 +282,7 @@ impl Session {
             return None;
         }
         let cookie_val = format!(
-            "{cookie_name}={sealed}{path_attr}{http_only}{samesite_attr}{secure_flag}{domain_attr}{max_age_attr}",
+            "{cookie_name}={sealed}{path_attr}{http_only}{samesite_attr}{secure_flag}{partitioned_flag}{domain_attr}{max_age_attr}",
         );
         HeaderValue::from_str(&cookie_val).ok()
     }
@@ -385,8 +411,16 @@ fn open_session_payload(payload: &str, sig: &str, secret: &[u8]) -> Option<Strin
 }
 
 /// Cryptographic signing secret key for session verification.
+///
+/// Key bytes are automatically wiped from memory with `zeroize` when dropped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionSecret(pub Vec<u8>);
+
+impl Drop for SessionSecret {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
 
 impl SessionSecret {
     /// Create a new session secret from raw bytes or string.
@@ -397,6 +431,80 @@ impl SessionSecret {
     /// Get reference to raw secret bytes.
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
+    }
+}
+
+/// Keyring enabling zero-downtime rotation of session signing/encryption secrets.
+///
+/// New cookies are always sealed with [`Self::primary`]. Incoming cookies are
+/// verified against `primary` first, then each previous secret in order. All key
+/// buffers are zeroized on drop.
+#[derive(Clone)]
+pub struct SecretKeyring {
+    primary: Vec<u8>,
+    previous: Vec<Vec<u8>>,
+}
+
+impl std::fmt::Debug for SecretKeyring {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretKeyring")
+            .field("primary", &"[REDACTED]")
+            .field("previous_count", &self.previous.len())
+            .finish()
+    }
+}
+
+impl Drop for SecretKeyring {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.primary);
+        for key in &mut self.previous {
+            zeroize::Zeroize::zeroize(key);
+        }
+    }
+}
+
+impl SecretKeyring {
+    /// Create a keyring with a single active signing secret.
+    pub fn new(primary: impl Into<Vec<u8>>) -> Self {
+        Self {
+            primary: primary.into(),
+            previous: Vec::new(),
+        }
+    }
+
+    /// Append a retired secret accepted solely for verifying existing cookies.
+    #[must_use]
+    pub fn with_previous(mut self, previous: impl Into<Vec<u8>>) -> Self {
+        let bytes = previous.into();
+        if !bytes.is_empty() {
+            self.previous.push(bytes);
+        }
+        self
+    }
+
+    /// Build a keyring from `SESSION_SECRET` / `YAV_SECRET` plus optional
+    /// comma-separated `SESSION_SECRET_PREVIOUS`.
+    pub fn from_env() -> Self {
+        let mut ring = Self::new(fallback_secret_bytes());
+        if let Ok(prev) = std::env::var("SESSION_SECRET_PREVIOUS") {
+            for entry in prev.split(',') {
+                let trimmed = entry.trim();
+                if !trimmed.is_empty() {
+                    ring = ring.with_previous(trimmed.as_bytes().to_vec());
+                }
+            }
+        }
+        ring
+    }
+
+    /// Active secret used to seal newly issued cookies.
+    pub fn primary(&self) -> &[u8] {
+        &self.primary
+    }
+
+    /// Iterate over active and retired keys in verification order.
+    pub fn all_keys(&self) -> impl Iterator<Item = &[u8]> {
+        std::iter::once(self.primary.as_slice()).chain(self.previous.iter().map(Vec::as_slice))
     }
 }
 
@@ -481,10 +589,17 @@ impl SessionRevocationList {
         Self::default()
     }
 
-    /// Revoke a session identifier or token.
+    /// Revoke a session identifier or token (bounded to prevent unbounded memory growth).
     pub fn revoke(&self, id: impl Into<String>) {
+        const MAX_REVOKED_SESSIONS: usize = 100_000;
         if let Ok(mut set) = self.revoked.write() {
-            set.insert(id.into());
+            let id = id.into();
+            if set.len() >= MAX_REVOKED_SESSIONS && !set.contains(&id) {
+                if let Some(evict) = set.iter().next().cloned() {
+                    set.remove(&evict);
+                }
+            }
+            set.insert(id);
         }
     }
 
@@ -534,6 +649,8 @@ pub struct SessionConfig {
     pub http_only: bool,
     /// Explicit secure flag override (default: `None`, which auto-detects based on `YAV_ENV=production`).
     pub secure: Option<bool>,
+    /// Emit the CHIPS `Partitioned` attribute (only applied when `Secure` is also set).
+    pub partitioned: bool,
     /// Default Time-To-Live in seconds for sessions (optional).
     pub default_ttl: Option<u64>,
     /// Optional server-side session revocation list.
@@ -549,6 +666,7 @@ impl Default for SessionConfig {
             same_site: SameSite::Lax,
             http_only: true,
             secure: None,
+            partitioned: false,
             default_ttl: Some(DEFAULT_SESSION_TTL_SECS),
             revocation_list: None,
         }
@@ -604,6 +722,14 @@ impl SessionConfig {
         self
     }
 
+    /// Enable or disable the CHIPS `Partitioned` cookie attribute.
+    /// Per the CHIPS specification, it is only emitted alongside `Secure`.
+    #[must_use]
+    pub fn partitioned(mut self, partitioned: bool) -> Self {
+        self.partitioned = partitioned;
+        self
+    }
+
     /// Set a default expiration TTL (in seconds) for sessions.
     #[must_use]
     pub fn ttl(mut self, ttl_seconds: u64) -> Self {
@@ -632,6 +758,16 @@ pub fn extract_session_from_cookie(
     secret: &[u8],
     config: &SessionConfig,
 ) -> Session {
+    let ring = SecretKeyring::new(secret.to_vec());
+    extract_session_from_cookie_with_keyring(cookie_hdr, &ring, config)
+}
+
+/// Extract a session verifying against a [`SecretKeyring`] (primary key first, then rotated keys).
+pub fn extract_session_from_cookie_with_keyring(
+    cookie_hdr: Option<&HeaderValue>,
+    keyring: &SecretKeyring,
+    config: &SessionConfig,
+) -> Session {
     let mut session_map = HashMap::new();
 
     if let Some(cookie_hdr) = cookie_hdr {
@@ -647,23 +783,31 @@ pub fn extract_session_from_cookie(
                                 tracing::warn!("Rejected oversized session cookie payload");
                                 continue;
                             }
-                            let decoded_json = if let Some(encoded) =
-                                payload.strip_prefix(SEALED_COOKIE_PREFIX)
-                            {
-                                open_session_payload(encoded, sig, secret)
-                            } else {
-                                // Backwards compatibility: still accept signed-only cookies
-                                // issued by older versions of the framework.
-                                let expected_sig = compute_hmac_sha256(payload.as_bytes(), secret);
-                                if constant_time_eq(sig.as_bytes(), expected_sig.as_bytes()) {
-                                    hex_decode(payload).and_then(|b| String::from_utf8(b).ok())
+                            let mut decoded_json = None;
+                            for key in keyring.all_keys() {
+                                let attempt = if let Some(encoded) =
+                                    payload.strip_prefix(SEALED_COOKIE_PREFIX)
+                                {
+                                    open_session_payload(encoded, sig, key)
                                 } else {
-                                    tracing::warn!(
-                                            "Rejected session cookie with invalid HMAC-SHA256 signature"
-                                        );
-                                    None
+                                    let expected_sig = compute_hmac_sha256(payload.as_bytes(), key);
+                                    if constant_time_eq(sig.as_bytes(), expected_sig.as_bytes()) {
+                                        hex_decode(payload).and_then(|b| String::from_utf8(b).ok())
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if attempt.is_some() {
+                                    decoded_json = attempt;
+                                    break;
                                 }
-                            };
+                            }
+                            if decoded_json.is_none() && !payload.starts_with(SEALED_COOKIE_PREFIX)
+                            {
+                                tracing::warn!(
+                                    "Rejected session cookie with invalid HMAC-SHA256 signature"
+                                );
+                            }
 
                             if let Some(json) = decoded_json {
                                 if let Ok(map) =
@@ -730,18 +874,17 @@ pub async fn session_middleware(
     mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let secret = req
+    let keyring = req
         .extensions()
-        .get::<SessionSecret>()
+        .get::<SecretKeyring>()
         .cloned()
         .or_else(|| {
-            std::env::var("SESSION_SECRET")
-                .or_else(|_| std::env::var("YAV_SECRET"))
-                .ok()
-                .filter(|s| !s.is_empty())
-                .map(|s| SessionSecret::new(s.into_bytes()))
+            req.extensions()
+                .get::<SessionSecret>()
+                .cloned()
+                .map(|s| SecretKeyring::new(s.0.clone()))
         })
-        .unwrap_or_else(|| SessionSecret::new(fallback_secret_bytes()));
+        .unwrap_or_else(SecretKeyring::from_env);
 
     let config = req
         .extensions()
@@ -753,7 +896,7 @@ pub async fn session_middleware(
         existing.clone()
     } else {
         let cookie_hdr = req.headers().get(header::COOKIE);
-        let s = extract_session_from_cookie(cookie_hdr, secret.as_bytes(), &config);
+        let s = extract_session_from_cookie_with_keyring(cookie_hdr, &keyring, &config);
         req.extensions_mut().insert(s.clone());
         s
     };
@@ -762,7 +905,7 @@ pub async fn session_middleware(
         existing.clone()
     } else {
         let cookie_hdr = req.headers().get(header::COOKIE);
-        let f = crate::flash::extract_flash_from_cookie(cookie_hdr, secret.as_bytes());
+        let f = crate::flash::extract_flash_from_cookie(cookie_hdr, keyring.primary());
         req.extensions_mut().insert(f.clone());
         f
     };
@@ -770,13 +913,13 @@ pub async fn session_middleware(
     let mut response = next.run(req).await;
 
     if session.is_modified() {
-        if let Some(cookie) = session.cookie_header_with_config(secret.as_bytes(), &config) {
+        if let Some(cookie) = session.cookie_header_with_config(keyring.primary(), &config) {
             response.headers_mut().append(header::SET_COOKIE, cookie);
         }
     }
 
     if flash.should_commit() && !flash.is_committed() {
-        if let Some(cookie) = flash.cookie_header_with_secret(secret.as_bytes()) {
+        if let Some(cookie) = flash.cookie_header_with_secret(keyring.primary()) {
             response.headers_mut().append(header::SET_COOKIE, cookie);
             flash.mark_committed();
         }
@@ -796,17 +939,18 @@ where
             return Ok(existing.clone());
         }
 
-        let secret: Vec<u8> = parts
+        let keyring = parts
             .extensions
-            .get::<SessionSecret>()
-            .map(|s| s.0.clone())
+            .get::<SecretKeyring>()
+            .cloned()
             .or_else(|| {
-                std::env::var("SESSION_SECRET")
-                    .or_else(|_| std::env::var("YAV_SECRET"))
-                    .ok()
-                    .map(|s| s.into_bytes())
+                parts
+                    .extensions
+                    .get::<SessionSecret>()
+                    .filter(|s| !s.0.is_empty())
+                    .map(|s| SecretKeyring::new(s.0.clone()))
             })
-            .unwrap_or_else(fallback_secret_bytes);
+            .unwrap_or_else(SecretKeyring::from_env);
 
         let config = parts
             .extensions
@@ -814,8 +958,11 @@ where
             .cloned()
             .unwrap_or_default();
 
-        let session =
-            extract_session_from_cookie(parts.headers.get(header::COOKIE), &secret, &config);
+        let session = extract_session_from_cookie_with_keyring(
+            parts.headers.get(header::COOKIE),
+            &keyring,
+            &config,
+        );
         parts.extensions.insert(session.clone());
         Ok(session)
     }
@@ -1151,5 +1298,19 @@ mod tests {
         session.logout();
         assert_eq!(session.get("user_id"), None);
         assert_ne!(session.get("session_id").as_deref(), Some(rotated.as_str()));
+    }
+
+    #[test]
+    fn test_secret_keyring_rotation_and_partitioned_cookie() {
+        let old_key = b"old_secret_key_for_rotation_32by";
+        let new_key = b"new_secret_key_for_rotation_32by";
+        let cfg = SessionConfig::new().secure(true).partitioned(true);
+        let session = Session::new();
+        session.set("user", "eve");
+        let old_cookie = session.cookie_header_with_config(old_key, &cfg).unwrap();
+        assert!(old_cookie.to_str().unwrap().contains("; Partitioned"));
+        let ring = SecretKeyring::new(new_key.to_vec()).with_previous(old_key.to_vec());
+        let extracted = extract_session_from_cookie_with_keyring(Some(&old_cookie), &ring, &cfg);
+        assert_eq!(extracted.get("user").as_deref(), Some("eve"));
     }
 }

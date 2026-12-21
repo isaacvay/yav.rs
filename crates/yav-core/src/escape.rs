@@ -60,20 +60,17 @@ pub fn escape_attribute(input: &str) -> Cow<'_, str> {
 /// Escape a URL for use in `href` or `src` attributes.
 ///
 fn is_allowed_data_url(lower: &str) -> bool {
-    if !lower.starts_with("data:") {
-        return false;
-    }
-    // Disallow SVG as it can contain script tags or active event handlers
-    if lower.starts_with("data:image/svg") {
-        return false;
-    }
-    lower.starts_with("data:image/png")
-        || lower.starts_with("data:image/jpeg")
-        || lower.starts_with("data:image/jpg")
-        || lower.starts_with("data:image/gif")
-        || lower.starts_with("data:image/webp")
-        || lower.starts_with("data:image/avif")
-        || lower.starts_with("data:font/")
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "data:image/png;base64,",
+        "data:image/jpeg;base64,",
+        "data:image/jpg;base64,",
+        "data:image/gif;base64,",
+        "data:image/webp;base64,",
+        "data:image/avif;base64,",
+        "data:font/woff2;base64,",
+        "data:font/woff;base64,",
+    ];
+    ALLOWED_PREFIXES.iter().any(|p| lower.starts_with(p))
 }
 
 /// Strip control characters from a string, preserving all other content.
@@ -81,8 +78,11 @@ fn strip_control_chars(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect()
 }
 
-/// Rejects `javascript:` and dangerous `data:` URLs (case-insensitive) to prevent XSS.
-/// Returns `None` for dangerous URLs.
+/// Validates and escapes a URL using an explicit **allowlist** of safe schemes
+/// (`http:`, `https:`, `mailto:`, `tel:`, relative paths, query/fragment references,
+/// and strict base64 non-SVG raster/font `data:` URIs). Returns `None` for any
+/// unknown or dangerous scheme (`javascript:`, `vbscript:`, `file:`, `ftp:`, `blob:`,
+/// `data:image/svg+xml`, etc.).
 ///
 /// Control characters are stripped from the returned URL to prevent injection bypasses.
 ///
@@ -94,38 +94,42 @@ fn strip_control_chars(s: &str) -> String {
 /// ```
 pub fn escape_url(url: &str) -> Option<String> {
     let trimmed = url.trim();
-
-    // Reject or inspect URLs with embedded control characters (tabs, newlines, null bytes)
-    let has_control = trimmed.chars().any(|c| c.is_control());
-    if has_control {
-        // Build a sanitized version with control chars removed for scheme checking
-        let sanitized: String = trimmed
-            .chars()
-            .filter(|c| !c.is_control() && !c.is_whitespace())
-            .collect();
-        let lower_scheme = sanitized.to_lowercase();
-        if lower_scheme.starts_with("javascript:")
-            || lower_scheme.starts_with("vbscript:")
-            || (lower_scheme.starts_with("data:") && !is_allowed_data_url(&lower_scheme))
-        {
-            return None;
-        }
-        // Strip control characters from output to prevent injection bypasses
-        let cleaned = strip_control_chars(trimmed);
-        return Some(escape_attribute(&cleaned).into_owned());
+    if trimmed.is_empty() {
+        return Some(String::new());
     }
 
-    let lower = trimmed.to_lowercase();
+    // Build a normalized copy without whitespace/control characters for scheme inspection
+    let compact: String = trimmed
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .collect();
+    let lower_compact = compact.to_ascii_lowercase();
 
-    // Block dangerous URL schemes (javascript:, vbscript:, and non-media/SVG data: URLs)
-    if lower.starts_with("javascript:")
-        || lower.starts_with("vbscript:")
-        || (lower.starts_with("data:") && !is_allowed_data_url(&lower))
+    // Reject protocol-relative? Keep `//`? Actually allow relative paths starting with `/`, `./`, `../`, `?`, `#`.
+    let allowed = if lower_compact.starts_with("http://")
+        || lower_compact.starts_with("https://")
+        || lower_compact.starts_with("mailto:")
+        || lower_compact.starts_with("tel:")
     {
+        true
+    } else if lower_compact.starts_with("data:") {
+        is_allowed_data_url(&lower_compact)
+    } else if let Some(colon_pos) = lower_compact.find(':') {
+        // A colon before the first `/`, `?`, or `#` denotes a URL scheme.
+        // Reject any scheme not explicitly allowlisted above.
+        let before_delim = lower_compact[..colon_pos].find(['/', '?', '#']).is_none();
+        !before_delim
+    } else {
+        // Pure relative URL or fragment (`#id`, `/about`, `styles.css`, `?q=1`).
+        true
+    };
+
+    if !allowed {
         return None;
     }
 
-    Some(escape_attribute(trimmed).into_owned())
+    let cleaned = strip_control_chars(trimmed);
+    Some(escape_attribute(&cleaned).into_owned())
 }
 
 /// Escape a value for the `srcdoc` attribute of an `<iframe>`.
@@ -175,9 +179,34 @@ pub fn escape_srcdoc(input: &str) -> String {
 /// assert_eq!(escape_srcset("javascript:alert(1) 1x"), None);
 /// ```
 pub fn escape_srcset(input: &str) -> Option<String> {
+    // Split candidates on commas that are NOT part of a `data:...;base64,` URI header
+    // or a CDN transformation segment (commas without a following whitespace/descriptor boundary).
+    let mut candidates: Vec<&str> = Vec::new();
+    let bytes = input.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b',' {
+            let chunk = input[start..i].trim();
+            let lower_chunk = chunk.to_ascii_lowercase();
+            let is_data_prefix =
+                lower_chunk.starts_with("data:") && !chunk.contains(char::is_whitespace);
+            let is_cdn_transform =
+                chunk.contains("/cdn-cgi/image/") && !chunk.contains(char::is_whitespace);
+            if !is_data_prefix && !is_cdn_transform {
+                candidates.push(chunk);
+                start = i + 1;
+            }
+        }
+        i += 1;
+    }
+    let tail = input[start..].trim();
+    if !tail.is_empty() {
+        candidates.push(tail);
+    }
+
     let mut rebuilt: Vec<String> = Vec::new();
-    for candidate in input.split(',') {
-        let candidate = candidate.trim();
+    for candidate in candidates {
         let mut parts = candidate.splitn(2, char::is_whitespace);
         let url = parts.next().unwrap_or("");
         let descriptor = parts.next().unwrap_or("").trim();
@@ -258,14 +287,37 @@ pub fn escape_script_json(raw_json: &str) -> String {
     out
 }
 
-/// Strip CSS comments (`/* ... */`) and decode simple CSS backslash escapes (`\hh` or `\c`)
-/// for normalized security inspection in [`escape_style`].
+/// Strip CSS comments (`/* ... */`) outside quoted strings and decode simple CSS backslash
+/// escapes (`\hh` or `\c`) for normalized security inspection in [`escape_style`].
 fn normalize_css_for_security_check(input: &str) -> String {
     let mut no_comments = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0;
+    let mut in_quote: Option<u8> = None;
     while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            no_comments.push(b as char);
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                let ch = input[i..].chars().next().unwrap();
+                no_comments.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            no_comments.push(b as char);
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' {
             i += 2;
             while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                 i += 1;
@@ -336,28 +388,44 @@ pub fn sanitize_html_strict(html: &str) -> String {
     while i < len {
         if bytes[i] == b'<' {
             let rest = &html[i..];
-            // Strip HTML comments
-            if rest.starts_with("<!--") {
-                if let Some(end_c) = rest.find("-->") {
-                    i += end_c + 3;
+            // Strip HTML comments (including HTML5 abbreviated `<!-->` and `<!--->`)
+            if let Some(after_comment_open) = rest.strip_prefix("<!--") {
+                if rest.starts_with("<!-->") {
+                    i += 5;
+                    continue;
+                }
+                if rest.starts_with("<!--->") {
+                    i += 6;
+                    continue;
+                }
+                if let Some(end_c) = after_comment_open.find("-->") {
+                    i += 4 + end_c + 3;
                     continue;
                 }
                 break;
             }
 
-            // Find closing '>' respecting single/double quoted attribute values
+            // Find closing '>' respecting single/double quoted attribute values ONLY after `=`
+            // (so unquoted attributes containing a stray quote cannot desync tag boundaries / mXSS).
             let mut quote: Option<u8> = None;
+            let mut after_eq = false;
             let mut end_rel = None;
             for (k, &b) in rest.as_bytes().iter().enumerate().skip(1) {
                 if let Some(q) = quote {
                     if b == q {
                         quote = None;
+                        after_eq = false;
                     }
-                } else if b == b'"' || b == b'\'' {
+                } else if after_eq && (b == b'"' || b == b'\'') {
                     quote = Some(b);
-                } else if b == b'>' {
-                    end_rel = Some(k);
-                    break;
+                } else if b == b'=' {
+                    after_eq = true;
+                } else if !b.is_ascii_whitespace() {
+                    after_eq = false;
+                    if b == b'>' {
+                        end_rel = Some(k);
+                        break;
+                    }
                 }
             }
 
@@ -377,7 +445,8 @@ pub fn sanitize_html_strict(html: &str) -> String {
                 .collect::<String>()
                 .to_ascii_lowercase();
 
-            // Strip dangerous container elements along with their inner content
+            // Strip dangerous / raw-text container elements along with their inner content
+            // so inner markup cannot be promoted into the DOM (mXSS protection).
             if !is_closing
                 && matches!(
                     tag_name.as_str(),
@@ -390,18 +459,47 @@ pub fn sanitize_html_strict(html: &str) -> String {
                         | "math"
                         | "noscript"
                         | "template"
+                        | "form"
+                        | "textarea"
+                        | "xmp"
+                        | "noembed"
+                        | "noframes"
+                        | "title"
                 )
             {
                 let close_pat = format!("</{tag_name}");
                 let after_open = &html[i + end_k + 1..];
                 let lower_after = after_open.to_ascii_lowercase();
-                if let Some(c_pos) = lower_after.find(&close_pat) {
-                    if let Some(gt_pos) = after_open[c_pos..].find('>') {
-                        i = i + end_k + 1 + c_pos + gt_pos + 1;
-                        continue;
+                let mut search_from = 0usize;
+                let mut closed_at = None;
+                while let Some(rel) = lower_after[search_from..].find(&close_pat) {
+                    let c_pos = search_from + rel;
+                    let boundary = c_pos + close_pat.len();
+                    let next_byte = lower_after.as_bytes().get(boundary).copied();
+                    // Require a tag-name boundary (`>`, whitespace, or `/`) so `</scriptfoo>` does not close `<script>`.
+                    if matches!(
+                        next_byte,
+                        Some(b'>')
+                            | Some(b'/')
+                            | Some(b' ')
+                            | Some(b'\t')
+                            | Some(b'\n')
+                            | Some(b'\r')
+                            | Some(b'\x0c')
+                    ) {
+                        if let Some(gt_rel) = after_open[boundary..].find('>') {
+                            closed_at = Some(boundary + gt_rel + 1);
+                            break;
+                        }
                     }
+                    search_from = boundary;
                 }
-                i = i + end_k + 1;
+                if let Some(skip_len) = closed_at {
+                    i = i + end_k + 1 + skip_len;
+                } else {
+                    // Unclosed raw-text/dangerous container: drop remainder to fail closed.
+                    break;
+                }
                 continue;
             }
 
@@ -586,10 +684,12 @@ fn sanitize_tag_attributes(attrs: &str) -> String {
                 out.push_str(&safe_url);
                 out.push('"');
             } else {
+                // Avoid double-escaping already-valid HTML entities like `&amp;` -> `&amp;amp;`.
+                let escaped = escape_attribute(&decoded_for_check);
                 out.push(' ');
                 out.push_str(&lower_name);
                 out.push_str("=\"");
-                out.push_str(&escape_attribute(&raw_val));
+                out.push_str(&escaped);
                 out.push('"');
             }
         } else {
@@ -631,6 +731,26 @@ fn decode_basic_html_entities(input: &str) -> String {
                     out.push(':');
                     i += semi + 1;
                     continue;
+                } else if entity.eq_ignore_ascii_case("amp") {
+                    out.push('&');
+                    i += semi + 1;
+                    continue;
+                } else if entity.eq_ignore_ascii_case("lt") {
+                    out.push('<');
+                    i += semi + 1;
+                    continue;
+                } else if entity.eq_ignore_ascii_case("gt") {
+                    out.push('>');
+                    i += semi + 1;
+                    continue;
+                } else if entity.eq_ignore_ascii_case("quot") {
+                    out.push('"');
+                    i += semi + 1;
+                    continue;
+                } else if entity.eq_ignore_ascii_case("apos") {
+                    out.push('\'');
+                    i += semi + 1;
+                    continue;
                 }
             }
         }
@@ -641,24 +761,74 @@ fn decode_basic_html_entities(input: &str) -> String {
     out
 }
 
+fn all_css_data_urls_are_safe_raster(normalized_no_quotes: &str) -> bool {
+    const SAFE_PREFIXES: &[&str] = &[
+        "data:image/png;base64,",
+        "data:image/jpeg;base64,",
+        "data:image/webp;base64,",
+        "data:image/avif;base64,",
+    ];
+    let mut rest = normalized_no_quotes;
+    while let Some(pos) = rest.find("url(data:") {
+        let after_url = &rest[pos + "url(".len()..];
+        let Some(close) = after_url.find(')') else {
+            return false;
+        };
+        let uri = &after_url[..close];
+        let Some(prefix) = SAFE_PREFIXES.iter().find(|p| uri.starts_with(**p)) else {
+            return false;
+        };
+        let payload = &uri[prefix.len()..];
+        if payload.is_empty()
+            || !payload
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        {
+            return false;
+        }
+        rest = &after_url[close + 1..];
+    }
+    true
+}
+
 pub fn escape_style(input: &str) -> String {
     let normalized = normalize_css_for_security_check(input);
 
     const FORBIDDEN: &[&str] = &[
         "expression(",
         "url(javascript:",
+        "url(vbscript:",
+        "url(http:",
+        "url(https:",
+        "url(//",
         "javascript:",
         "vbscript:",
         "</style",
         "behavior:",
         "-moz-binding:",
+        "position:fixed",
+        "position:sticky",
     ];
     if FORBIDDEN.iter().any(|pat| normalized.contains(*pat)) {
         return String::new();
     }
 
-    // `@import` is only dangerous with an external origin; same-origin relative
-    // imports are left to the caller.
+    // Allow strictly validated base64 raster data URIs inside `url(...)` while blocking
+    // SVG, HTML, scripts, and external origins (consistent with `escape_url`).
+    let stripped_url_quotes = normalized.replace(['\'', '"'], "");
+    if stripped_url_quotes.contains("url(http:")
+        || stripped_url_quotes.contains("url(https:")
+        || stripped_url_quotes.contains("url(//")
+        || stripped_url_quotes.contains("url(javascript:")
+        || stripped_url_quotes.contains("url(vbscript:")
+    {
+        return String::new();
+    }
+    if !all_css_data_urls_are_safe_raster(&stripped_url_quotes) {
+        return String::new();
+    }
+
+    // `@import` is only allowed for same-origin relative stylesheets.
     if let Some(pos) = normalized.find("@import") {
         let tail = &normalized[pos + "@import".len()..];
         if tail.contains("http:")
@@ -845,5 +1015,18 @@ mod tests {
         );
         // Same-origin relative imports are allowed (no external origin).
         assert!(escape_style("@import url('theme.css');").contains("@import"));
+        // Strict base64 raster data URIs are allowed; SVG/HTML data URIs are refused.
+        assert!(
+            escape_style(r#"background-image: url("data:image/png;base64,iVBORw0KGgo=");"#)
+                .contains("data:image/png;base64,iVBORw0KGgo=")
+        );
+        assert_eq!(
+            escape_style(r#"background-image: url("data:image/svg+xml,<svg onload=alert(1)>");"#),
+            ""
+        );
+        assert_eq!(
+            escape_style(r#"background-image: url("data:text/html,<h1>x</h1>");"#),
+            ""
+        );
     }
 }

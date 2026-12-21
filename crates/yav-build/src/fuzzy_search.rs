@@ -114,11 +114,57 @@ pub struct FuzzyMatch {
     pub score: f32,
 }
 
-/// Fast in-memory typo-tolerant search index with phonetic clustering.
+/// A ranked full-text BM25 hit with an HTML-escaped highlighted snippet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Bm25Match {
+    /// Document identifier.
+    pub id: String,
+    /// Okapi BM25 relevance score (higher is better).
+    pub score: f64,
+    /// HTML-escaped excerpt wrapping matched tokens in `<mark>...</mark>`.
+    pub snippet: String,
+}
+
+fn tokenize_search_terms(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter_map(|raw| {
+            let clean = raw.to_lowercase();
+            if clean.chars().count() >= 2 {
+                Some(clean)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn escape_html_minimal(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Fast in-memory typo-tolerant search index with phonetic clustering and
+/// inverted-index Okapi BM25 full-text ranking.
 #[derive(Debug, Clone, Default)]
 pub struct FuzzySearchIndex {
     /// Map of term -> document IDs
     terms: HashMap<String, HashSet<String>>,
+    /// Inverted posting list: term -> `(doc_id, term_frequency)`
+    postings: HashMap<String, Vec<(String, usize)>>,
+    /// Token count per indexed document
+    doc_lens: HashMap<String, usize>,
+    /// Cumulative token count across all documents
+    total_tokens: usize,
     /// Map of soundex phonetic code -> list of terms
     phonetic_map: HashMap<String, Vec<String>>,
     /// All indexed documents (id -> text)
@@ -132,33 +178,111 @@ impl FuzzySearchIndex {
         Self::default()
     }
 
-    /// Add a document to the index.
+    /// Add a document to the index (updating inverted BM25 postings and phonetic clusters).
     pub fn add(&mut self, id: impl Into<String>, content: impl Into<String>) {
         let id_str = id.into();
         let content_str = content.into();
 
-        for word in content_str.split_whitespace() {
-            let clean: String = word
-                .to_lowercase()
-                .chars()
-                .filter(|c| c.is_alphanumeric())
-                .collect();
+        // Remove previous length/postings when replacing an existing document ID.
+        if let Some(prev_len) = self.doc_lens.remove(&id_str) {
+            self.total_tokens = self.total_tokens.saturating_sub(prev_len);
+            for list in self.postings.values_mut() {
+                list.retain(|(d, _)| d != &id_str);
+            }
+            for set in self.terms.values_mut() {
+                set.remove(&id_str);
+            }
+        }
 
-            if clean.len() >= 2 {
-                self.terms
-                    .entry(clean.clone())
-                    .or_default()
-                    .insert(id_str.clone());
+        let tokens = tokenize_search_terms(&content_str);
+        let mut tf_map: HashMap<String, usize> = HashMap::new();
+        for tok in &tokens {
+            *tf_map.entry(tok.clone()).or_insert(0) += 1;
+        }
+        self.total_tokens = self.total_tokens.saturating_add(tokens.len());
+        self.doc_lens.insert(id_str.clone(), tokens.len());
 
-                let snd = soundex(&clean);
-                let list = self.phonetic_map.entry(snd).or_default();
-                if !list.contains(&clean) {
-                    list.push(clean);
-                }
+        for (clean, tf) in tf_map {
+            self.terms
+                .entry(clean.clone())
+                .or_default()
+                .insert(id_str.clone());
+            self.postings
+                .entry(clean.clone())
+                .or_default()
+                .push((id_str.clone(), tf));
+
+            let snd = soundex(&clean);
+            let list = self.phonetic_map.entry(snd).or_default();
+            if !list.contains(&clean) {
+                list.push(clean);
             }
         }
 
         self.docs.insert(id_str, content_str);
+    }
+
+    /// Rank documents against `query` using Okapi BM25 (`k1 = 1.2`, `b = 0.75`)
+    /// and return HTML-escaped snippets highlighting matched query tokens.
+    #[must_use]
+    pub fn search_bm25(&self, query: &str, limit: usize) -> Vec<Bm25Match> {
+        const K1: f64 = 1.2;
+        const B: f64 = 0.75;
+
+        let n_docs = self.docs.len() as f64;
+        if n_docs == 0.0 || limit == 0 {
+            return Vec::new();
+        }
+        let avg_dl = (self.total_tokens as f64 / n_docs).max(1.0);
+        let query_terms: Vec<String> = {
+            let mut seen = HashSet::new();
+            tokenize_search_terms(query)
+                .into_iter()
+                .filter(|t| seen.insert(t.clone()))
+                .collect()
+        };
+        if query_terms.is_empty() {
+            return Vec::new();
+        }
+
+        let mut scores: HashMap<&str, f64> = HashMap::new();
+        for term in &query_terms {
+            let Some(plist) = self.postings.get(term) else {
+                continue;
+            };
+            let df = plist.len() as f64;
+            let idf = (((n_docs - df + 0.5) / (df + 0.5)) + 1.0).ln();
+            for (doc_id, tf) in plist {
+                let dl = self.doc_lens.get(doc_id).copied().unwrap_or(1) as f64;
+                let tf_f = *tf as f64;
+                let denom = tf_f + K1 * (1.0 - B + B * (dl / avg_dl));
+                *scores.entry(doc_id.as_str()).or_insert(0.0) +=
+                    idf * ((tf_f * (K1 + 1.0)) / denom);
+            }
+        }
+
+        let term_set: HashSet<&str> = query_terms.iter().map(String::as_str).collect();
+        let mut hits: Vec<Bm25Match> = scores
+            .into_iter()
+            .map(|(doc_id, score)| {
+                let text = self.docs.get(doc_id).map(String::as_str).unwrap_or("");
+                let snippet = build_highlighted_snippet(text, &term_set, 160);
+                Bm25Match {
+                    id: doc_id.to_string(),
+                    score,
+                    snippet,
+                }
+            })
+            .collect();
+
+        hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        hits.truncate(limit);
+        hits
     }
 
     /// Search the index with typo tolerance (max edit distance) and phonetic fallbacks.
@@ -168,6 +292,7 @@ impl FuzzySearchIndex {
             .to_lowercase()
             .chars()
             .filter(|c| c.is_alphanumeric())
+            .take(64)
             .collect();
 
         if query_clean.is_empty() {
@@ -175,12 +300,23 @@ impl FuzzySearchIndex {
         }
 
         let query_soundex = soundex(&query_clean);
+        let phonetic_set: HashSet<&str> = self
+            .phonetic_map
+            .get(&query_soundex)
+            .map(|v| v.iter().map(String::as_str).collect())
+            .unwrap_or_default();
         let mut matches = Vec::new();
+        let max_len_diff = max_distance.saturating_mul(2) + 2;
 
-        // 1. Direct and Levenshtein scan
+        // 1. Direct, bounded Levenshtein, and indexed phonetic lookup
         for term in self.terms.keys() {
+            let is_phonetic = phonetic_set.contains(term.as_str());
+            if !is_phonetic
+                && term.chars().count().abs_diff(query_clean.chars().count()) > max_len_diff
+            {
+                continue;
+            }
             let dist = damerau_levenshtein(&query_clean, term);
-            let is_phonetic = soundex(term) == query_soundex;
 
             if dist <= max_distance || is_phonetic {
                 let max_len = query_clean.len().max(term.len());
@@ -233,6 +369,52 @@ impl FuzzySearchIndex {
 }
 
 /// Standalone helper to find the best candidate match for a query.
+fn build_highlighted_snippet(text: &str, terms: &HashSet<&str>, max_chars: usize) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.is_empty() {
+        return String::new();
+    }
+    let first_hit = words
+        .iter()
+        .position(|w| {
+            let clean: String = w
+                .to_lowercase()
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect();
+            terms.contains(clean.as_str())
+        })
+        .unwrap_or(0);
+    let start = first_hit.saturating_sub(4);
+    let mut out = String::new();
+    if start > 0 {
+        out.push_str("… ");
+    }
+    for (idx, w) in words[start..].iter().enumerate() {
+        if out.chars().count() >= max_chars {
+            out.push_str(" …");
+            break;
+        }
+        if idx > 0 {
+            out.push(' ');
+        }
+        let clean: String = w
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect();
+        let escaped = escape_html_minimal(w);
+        if terms.contains(clean.as_str()) {
+            out.push_str("<mark>");
+            out.push_str(&escaped);
+            out.push_str("</mark>");
+        } else {
+            out.push_str(&escaped);
+        }
+    }
+    out
+}
+
 #[must_use]
 pub fn suggest_did_you_mean<'a>(query: &str, candidates: &[&'a str]) -> Option<&'a str> {
     let q = query.to_lowercase();
@@ -288,5 +470,19 @@ mod tests {
         // Suggest did you mean
         let suggestion = index.suggest_did_you_mean("optimzation");
         assert_eq!(suggestion.as_deref(), Some("optimization"));
+    }
+
+    #[test]
+    fn test_bm25_ranking_and_escaped_snippets() {
+        let mut index = FuzzySearchIndex::new();
+        index.add("a", "rust rust <script>alert(1)</script> async server");
+        index.add("b", "general web notes without repetition");
+        let hits = index.search_bm25("rust server", 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "a");
+        assert!(hits[0].score > 0.0);
+        assert!(hits[0].snippet.contains("<mark>rust</mark>"));
+        assert!(!hits[0].snippet.contains("<script>"));
+        assert!(hits[0].snippet.contains("&lt;script&gt;"));
     }
 }

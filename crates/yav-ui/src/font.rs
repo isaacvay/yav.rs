@@ -74,6 +74,47 @@ pub struct GoogleFont {
     adjust_fallback: bool,
 }
 
+fn sanitize_css_token(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\'' | '"' | '\\' | '<' | '>' | ';' | '{' | '}' | '\r' | '\n' | '\0'
+            )
+        })
+        .collect()
+}
+
+fn sanitize_css_var_name(input: &str) -> String {
+    let cleaned: String = input
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if cleaned.starts_with("--") {
+        cleaned
+    } else {
+        format!("--font-{}", cleaned.trim_start_matches('-'))
+    }
+}
+
+fn url_encode_query_value(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b',' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
 impl GoogleFont {
     /// Create a new Google Font specification by family name (e.g. `"Inter"`, `"Roboto"`, `"Geist"`).
     pub fn new(family: impl Into<String>) -> Self {
@@ -147,25 +188,37 @@ impl GoogleFont {
     /// Compute Google Fonts CSS2 API URL.
     #[must_use]
     pub fn fonts_api_url(&self) -> String {
-        let encoded_family = self.family.replace(' ', "+");
+        let encoded_family = url_encode_query_value(&self.family);
         let mut sorted_weights = self.weights.clone();
         sorted_weights.sort_unstable();
         sorted_weights.dedup();
 
-        let weights_str = sorted_weights
-            .iter()
-            .map(|w| w.to_string())
-            .collect::<Vec<_>>()
-            .join(";");
+        let axis = if self.italic {
+            let mut tuples = Vec::with_capacity(sorted_weights.len() * 2);
+            for w in &sorted_weights {
+                tuples.push(format!("0,{w}"));
+            }
+            for w in &sorted_weights {
+                tuples.push(format!("1,{w}"));
+            }
+            format!("ital,wght@{}", tuples.join(";"))
+        } else {
+            let weights_str = sorted_weights
+                .iter()
+                .map(|w| w.to_string())
+                .collect::<Vec<_>>()
+                .join(";");
+            format!("wght@{weights_str}")
+        };
 
         let mut url = format!(
-            "https://fonts.googleapis.com/css2?family={encoded_family}:wght@{weights_str}&display={}",
+            "https://fonts.googleapis.com/css2?family={encoded_family}:{axis}&display={}",
             self.display.as_str()
         );
 
         if !self.subsets.is_empty() {
             url.push_str("&subset=");
-            url.push_str(&self.subsets.join(","));
+            url.push_str(&url_encode_query_value(&self.subsets.join(",")));
         }
 
         url
@@ -223,14 +276,19 @@ impl GoogleFont {
             .unwrap_or_else(|| format!("--font-{}", self.family.to_lowercase().replace(' ', "-")))
     }
 
-    /// Render zero-CLS `@font-face` override CSS rules.
+    /// Render zero-CLS `@font-face` override CSS rules (sanitized against CSS/`</style>` injection).
     #[must_use]
     pub fn generate_override_css(&self) -> String {
-        let safe_family = self.family.replace(['\'', '"', '\\', '<', '>'], "");
+        let safe_family = sanitize_css_token(&self.family);
         let fallback_font_name = format!("{} Fallback", safe_family);
         let metrics = self.fallback_metrics();
-        let var_name = self.css_variable();
-        let fallback_chain = self.fallback.join(", ");
+        let var_name = sanitize_css_var_name(&self.css_variable());
+        let fallback_chain = self
+            .fallback
+            .iter()
+            .map(|f| sanitize_css_token(f))
+            .collect::<Vec<_>>()
+            .join(", ");
 
         format!(
             "@font-face {{\n  font-family: '{fallback_font_name}';\n  src: local('Arial'), local('Helvetica');\n  ascent-override: {};\n  descent-override: {};\n  size-adjust: {};\n  line-gap-override: {};\n}}\n:root {{\n  {var_name}: '{safe_family}', '{fallback_font_name}', {fallback_chain};\n}}",
@@ -241,20 +299,16 @@ impl GoogleFont {
         )
     }
 
-    /// Generate all HTML `<link>` and `<style>` elements for `<Head>`.
+    /// Generate all HTML `<link>` and `<style>` elements for `<Head>` with optional CSP nonce.
     #[must_use]
-    pub fn to_head_nodes(&self) -> Vec<Node> {
+    pub fn to_head_nodes_with_nonce(&self, nonce: Option<&str>) -> Vec<Node> {
         let mut nodes = Vec::new();
-
-        // 1. Preconnect to fonts.googleapis.com
         nodes.push(
             Element::new("link")
                 .attr("rel", "preconnect")
                 .attr("href", "https://fonts.googleapis.com")
                 .into_node(),
         );
-
-        // 2. Preconnect to fonts.gstatic.com with crossorigin
         nodes.push(
             Element::new("link")
                 .attr("rel", "preconnect")
@@ -262,25 +316,26 @@ impl GoogleFont {
                 .attr("crossorigin", "")
                 .into_node(),
         );
-
-        // 3. Stylesheet link
         nodes.push(
             Element::new("link")
                 .attr("rel", "stylesheet")
                 .attr("href", self.fonts_api_url())
                 .into_node(),
         );
-
-        // 4. Zero-CLS style tag if enabled
         if self.adjust_fallback {
-            nodes.push(
-                Element::new("style")
-                    .child(Node::raw(self.generate_override_css()))
-                    .into_node(),
-            );
+            let mut style_el = Element::new("style").child(Node::raw(self.generate_override_css()));
+            if let Some(n) = nonce {
+                style_el = style_el.attr("nonce", n);
+            }
+            nodes.push(style_el.into_node());
         }
-
         nodes
+    }
+
+    /// Generate all HTML `<link>` and `<style>` elements for `<Head>`.
+    #[must_use]
+    pub fn to_head_nodes(&self) -> Vec<Node> {
+        self.to_head_nodes_with_nonce(None)
     }
 }
 
@@ -362,25 +417,24 @@ impl LocalFont {
             .unwrap_or_else(|| format!("--font-{}", self.family.to_lowercase().replace(' ', "-")))
     }
 
-    /// Render `@font-face` CSS rule.
+    /// Render `@font-face` CSS rule (sanitized against CSS/`</style>` injection).
     #[must_use]
     pub fn generate_font_face_css(&self) -> String {
-        let safe_family = self.family.replace(['\'', '"', '\\', '<', '>'], "");
-        let safe_src = self.src.replace(['\'', '"', '\\', '<', '>'], "");
-        let var_name = self.css_variable();
+        let safe_family = sanitize_css_token(&self.family);
+        let safe_src = sanitize_css_token(&self.src).replace(['(', ')'], "");
+        let safe_weight = sanitize_css_token(&self.weight);
+        let safe_style = sanitize_css_token(&self.style);
+        let var_name = sanitize_css_var_name(&self.css_variable());
         format!(
-            "@font-face {{\n  font-family: '{safe_family}';\n  src: url('{safe_src}') format('woff2');\n  font-weight: {};\n  font-style: {};\n  font-display: {};\n}}\n:root {{\n  {var_name}: '{safe_family}', sans-serif;\n}}",
-            self.weight,
-            self.style,
+            "@font-face {{\n  font-family: '{safe_family}';\n  src: url('{safe_src}') format('woff2');\n  font-weight: {safe_weight};\n  font-style: {safe_style};\n  font-display: {};\n}}\n:root {{\n  {var_name}: '{safe_family}', sans-serif;\n}}",
             self.display.as_str()
         )
     }
 
-    /// Generate HTML elements for `<Head>`.
+    /// Generate HTML elements for `<Head>` with optional CSP nonce.
     #[must_use]
-    pub fn to_head_nodes(&self) -> Vec<Node> {
+    pub fn to_head_nodes_with_nonce(&self, nonce: Option<&str>) -> Vec<Node> {
         let mut nodes = Vec::new();
-
         if self.preload {
             nodes.push(
                 Element::new("link")
@@ -392,14 +446,18 @@ impl LocalFont {
                     .into_node(),
             );
         }
-
-        nodes.push(
-            Element::new("style")
-                .child(Node::raw(self.generate_font_face_css()))
-                .into_node(),
-        );
-
+        let mut style_el = Element::new("style").child(Node::raw(self.generate_font_face_css()));
+        if let Some(n) = nonce {
+            style_el = style_el.attr("nonce", n);
+        }
+        nodes.push(style_el.into_node());
         nodes
+    }
+
+    /// Generate HTML elements for `<Head>`.
+    #[must_use]
+    pub fn to_head_nodes(&self) -> Vec<Node> {
+        self.to_head_nodes_with_nonce(None)
     }
 }
 

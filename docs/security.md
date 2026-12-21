@@ -321,7 +321,7 @@ Yav implements Google Zanzibar-style relationship-based access control ([`yav_se
 
 ## 17. Unified Authentication Middleware & OIDC Discovery (`yav-server::auth`)
 
-Yav v0.2.5 builds on the modular, enterprise-grade authentication pipeline:
+Yav v0.2.6 builds on the modular, enterprise-grade authentication pipeline:
 - **Strategy Pipeline (`AuthStrategy`)**: Supports session cookies, JWT Bearer tokens, API keys, and OAuth2/OIDC providers.
 - **User-Specific Rate Limiting (`UserRateLimiter`)**: Throttles abusive authenticated accounts regardless of IP rotation or proxy hopping.
 - **OpenID Connect Discovery & Token Validation (`validate_oidc_id_token`)**:

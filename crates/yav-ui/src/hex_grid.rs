@@ -162,8 +162,10 @@ impl HexGrid {
     }
 }
 
-impl Component for HexGrid {
-    fn render(&self) -> Node {
+impl HexGrid {
+    /// Render the hex grid with an optional CSP nonce on its inline `<script>`.
+    #[must_use]
+    pub fn render_with_nonce(&self, nonce: Option<&str>) -> Node {
         let root_class = merge_classes(&[
             "yav-hex-grid bg-slate-950 border border-slate-800 rounded-xl overflow-hidden shadow-2xl relative select-none",
             &self.class,
@@ -231,16 +233,27 @@ root.addEventListener('click', (e) => {{
   }}
 }});
 }})();"##,
-            id = escape_html(&self.id),
+            id = yav_core::escape_js_str(&self.id),
         );
+
+        let mut script_el = Element::new("script").child(script);
+        if let Some(n) = nonce.filter(|s| !s.is_empty()) {
+            script_el = script_el.attr("nonce", n);
+        }
 
         let container = Element::new("div")
             .attr("id", &self.id)
             .attr("class", root_class)
             .child(Node::Raw(svg_markup))
-            .child(Element::new("script").child(script));
+            .child(script_el);
 
         Node::Element(container)
+    }
+}
+
+impl Component for HexGrid {
+    fn render(&self) -> Node {
+        self.render_with_nonce(None)
     }
 }
 

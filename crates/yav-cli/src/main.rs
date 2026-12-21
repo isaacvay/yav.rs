@@ -112,6 +112,9 @@ enum Commands {
     Dev {
         #[arg(short, long, default_value = "3000")]
         port: u16,
+        /// Validate manifest, Tailwind CSS, and run `cargo check --workspace --all-targets` without binding a port
+        #[arg(long)]
+        check_only: bool,
     },
     /// Generate TypeScript interfaces or OpenAPI specifications
     Codegen {
@@ -297,8 +300,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Sitemap { base_url, force } => {
             sitemap_cmd::run_with_options(&base_url, force)?;
         }
-        Commands::Dev { port } => {
-            dev::run(port).await?;
+        Commands::Dev { port, check_only } => {
+            if check_only {
+                dev::run_check_only().await?;
+            } else {
+                dev::run(port).await?;
+            }
         }
         Commands::Codegen {
             ts,

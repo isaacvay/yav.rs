@@ -530,27 +530,67 @@ pub fn rewrite_subpath_urls(html: &str, subpath: &str) -> String {
         return html.to_string();
     }
     let already_prefixed = format!("{prefix}/");
-    let mut out = html.to_string();
-    for attr in ["href=\"/", "src=\"/", "action=\"/", "poster=\"/"] {
-        let mut rebuilt = String::with_capacity(out.len() + 64);
-        let mut cursor = 0usize;
-        while let Some(rel) = out[cursor..].find(attr) {
-            let abs = cursor + rel;
-            rebuilt.push_str(&out[cursor..abs]);
-            let after_slash = abs + attr.len();
-            let rest = &out[after_slash..];
-            // Skip protocol-relative URLs `//cdn...` or URLs already prefixed with subpath
-            if rest.starts_with('/') || out[abs + attr.len() - 1..].starts_with(&already_prefixed) {
-                rebuilt.push_str(attr);
-            } else {
-                rebuilt.push_str(&attr[..attr.len() - 1]);
-                rebuilt.push_str(&prefix);
-                rebuilt.push('/');
+    let mut out = String::with_capacity(html.len() + 64);
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0usize;
+    // Skip `<script>...</script>` and `<style>...</style>` rawtext bodies so inline JS/CSS strings aren't rewritten.
+    while pos < html.len() {
+        let next_script = lower[pos..].find("<script").map(|i| pos + i);
+        let next_style = lower[pos..].find("<style").map(|i| pos + i);
+        let next_raw = match (next_script, next_style) {
+            (Some(a), Some(b)) => Some((a.min(b), if a < b { "</script>" } else { "</style>" })),
+            (Some(a), None) => Some((a, "</script>")),
+            (None, Some(b)) => Some((b, "</style>")),
+            (None, None) => None,
+        };
+        let (chunk_end, resume_after_raw) = if let Some((raw_start, close_tag)) = next_raw {
+            let after_raw = lower[raw_start..]
+                .find(close_tag)
+                .map(|i| raw_start + i + close_tag.len())
+                .unwrap_or(html.len());
+            (raw_start, Some(after_raw))
+        } else {
+            (html.len(), None)
+        };
+        let mut segment = html[pos..chunk_end].to_string();
+        for attr in [
+            "href=\"/",
+            "src=\"/",
+            "action=\"/",
+            "poster=\"/",
+            "href='/",
+            "src='/",
+            "action='/",
+            "poster='/",
+        ] {
+            let mut rebuilt = String::with_capacity(segment.len() + 32);
+            let mut cursor = 0usize;
+            while let Some(rel) = segment[cursor..].find(attr) {
+                let abs = cursor + rel;
+                rebuilt.push_str(&segment[cursor..abs]);
+                let after_slash = abs + attr.len();
+                let rest = &segment[after_slash..];
+                if rest.starts_with('/')
+                    || segment[abs + attr.len() - 1..].starts_with(&already_prefixed)
+                {
+                    rebuilt.push_str(attr);
+                } else {
+                    rebuilt.push_str(&attr[..attr.len() - 1]);
+                    rebuilt.push_str(&prefix);
+                    rebuilt.push('/');
+                }
+                cursor = after_slash;
             }
-            cursor = after_slash;
+            rebuilt.push_str(&segment[cursor..]);
+            segment = rebuilt;
         }
-        rebuilt.push_str(&out[cursor..]);
-        out = rebuilt;
+        out.push_str(&segment);
+        if let Some(after_raw) = resume_after_raw {
+            out.push_str(&html[chunk_end..after_raw]);
+            pos = after_raw;
+        } else {
+            break;
+        }
     }
     out
 }

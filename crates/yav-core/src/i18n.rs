@@ -5,6 +5,222 @@
 
 use std::collections::HashMap;
 
+/// CLDR cardinal plural category for integer counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluralCategory {
+    Zero,
+    One,
+    Two,
+    Few,
+    Many,
+    Other,
+}
+
+impl PluralCategory {
+    /// Suffix string used to form `{key_prefix}_{suffix}` catalog keys.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Zero => "zero",
+            Self::One => "one",
+            Self::Two => "two",
+            Self::Few => "few",
+            Self::Many => "many",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Resolve the CLDR cardinal plural category for `locale` and integer `count`.
+///
+/// Covers `en`, `de`, `es`, `it`, `pt`, `nl` (one/other), `fr` (0 and 1 -> one),
+/// `ja`/`zh`/`ko` (always other), `pl` (one/few/many/other), `ru`/`uk` (one/few/many/other),
+/// and `ar` (zero/one/two/few/many/other).
+#[must_use]
+pub fn cldr_plural_category(locale: &str, count: u64) -> PluralCategory {
+    let base = locale
+        .split(['-', '_'])
+        .next()
+        .unwrap_or(locale)
+        .to_ascii_lowercase();
+    let mod10 = count % 10;
+    let mod100 = count % 100;
+    match base.as_str() {
+        "fr" => {
+            if count <= 1 {
+                PluralCategory::One
+            } else {
+                PluralCategory::Other
+            }
+        }
+        "ja" | "zh" | "ko" => PluralCategory::Other,
+        "pl" => {
+            if count == 1 {
+                PluralCategory::One
+            } else if (2..=4).contains(&mod10) && !(12..=14).contains(&mod100) {
+                PluralCategory::Few
+            } else {
+                PluralCategory::Many
+            }
+        }
+        "ru" | "uk" => {
+            if mod10 == 1 && mod100 != 11 {
+                PluralCategory::One
+            } else if (2..=4).contains(&mod10) && !(12..=14).contains(&mod100) {
+                PluralCategory::Few
+            } else {
+                PluralCategory::Many
+            }
+        }
+        "ar" => match count {
+            0 => PluralCategory::Zero,
+            1 => PluralCategory::One,
+            2 => PluralCategory::Two,
+            _ if (3..=10).contains(&mod100) => PluralCategory::Few,
+            _ if (11..=99).contains(&mod100) => PluralCategory::Many,
+            _ => PluralCategory::Other,
+        },
+        _ => {
+            if count == 1 {
+                PluralCategory::One
+            } else {
+                PluralCategory::Other
+            }
+        }
+    }
+}
+
+fn locale_separators(locale: &str) -> (char, char) {
+    let base = locale
+        .split(['-', '_'])
+        .next()
+        .unwrap_or(locale)
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "fr" | "ru" | "uk" | "pl" => ('\u{00A0}', ','),
+        "de" | "es" | "it" | "pt" | "nl" => ('.', ','),
+        _ => (',', '.'),
+    }
+}
+
+/// Format a floating-point number with locale-appropriate grouping and decimal separators.
+#[must_use]
+pub fn format_number(locale: &str, value: f64, decimals: usize) -> String {
+    let (thousands_sep, decimal_sep) = locale_separators(locale);
+    let sign = if value.is_sign_negative() && value != 0.0 {
+        "-"
+    } else {
+        ""
+    };
+    let abs_str = format!("{:.prec$}", value.abs(), prec = decimals.min(8));
+    let (int_part, frac_part) = match abs_str.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (abs_str.as_str(), None),
+    };
+    let mut grouped = String::with_capacity(int_part.len() + int_part.len() / 3);
+    for (idx, ch) in int_part.chars().enumerate() {
+        if idx > 0 && (int_part.len() - idx).is_multiple_of(3) {
+            grouped.push(thousands_sep);
+        }
+        grouped.push(ch);
+    }
+    match frac_part {
+        Some(f) if !f.is_empty() => format!("{sign}{grouped}{decimal_sep}{f}"),
+        _ => format!("{sign}{grouped}"),
+    }
+}
+
+/// Format a currency amount according to `locale` conventions and ISO 4217 `currency` code.
+#[must_use]
+pub fn format_currency(locale: &str, amount: f64, currency: &str) -> String {
+    let code = currency.to_ascii_uppercase();
+    let decimals = match code.as_str() {
+        "JPY" | "KRW" => 0,
+        _ => 2,
+    };
+    let formatted = format_number(locale, amount, decimals);
+    let symbol = match code.as_str() {
+        "USD" => "$",
+        "EUR" => "€",
+        "GBP" => "£",
+        "JPY" => "¥",
+        "CHF" => "CHF",
+        _ => code.as_str(),
+    };
+    let base = locale
+        .split(['-', '_'])
+        .next()
+        .unwrap_or(locale)
+        .to_ascii_lowercase();
+    if matches!(base.as_str(), "fr" | "de" | "es" | "pl" | "ru" | "uk") {
+        format!("{formatted}\u{00A0}{symbol}")
+    } else if symbol.len() == 1 || matches!(symbol, "CHF") {
+        format!("{symbol}{formatted}")
+    } else {
+        format!("{formatted} {symbol}")
+    }
+}
+
+/// Format an ISO calendar date (`"YYYY-MM-DD"`) into a locale-aware display string.
+/// Returns the input unchanged if it is not formatted as `YYYY-MM-DD`.
+#[must_use]
+pub fn format_date_iso(locale: &str, iso_date: &str) -> String {
+    let parts: Vec<&str> = iso_date.split('-').collect();
+    if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 {
+        return iso_date.to_string();
+    }
+    let (Ok(year), Ok(month), Ok(day)) = (
+        parts[0].parse::<u32>(),
+        parts[1].parse::<usize>(),
+        parts[2].parse::<u32>(),
+    ) else {
+        return iso_date.to_string();
+    };
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return iso_date.to_string();
+    }
+    let base = locale
+        .split(['-', '_'])
+        .next()
+        .unwrap_or(locale)
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "fr" | "es" | "it" | "pt" => format!("{day:02}/{month:02}/{year:04}"),
+        "de" | "pl" | "ru" | "uk" => format!("{day:02}.{month:02}.{year:04}"),
+        "ja" | "zh" => format!("{year:04}/{month:02}/{day:02}"),
+        _ => {
+            const EN_MONTHS: [&str; 12] = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            format!("{} {day}, {year:04}", EN_MONTHS[month - 1])
+        }
+    }
+}
+
+impl I18n {
+    /// Translate using CLDR plural category selection (`zero`, `one`, `two`, `few`, `many`, `other`)
+    /// with automatic fallback to `{key_prefix}_other` and `{count}` interpolation.
+    pub fn plural_cldr(
+        &self,
+        locale: &str,
+        count: u64,
+        key_prefix: &str,
+        params: &[(&str, &str)],
+    ) -> String {
+        let cat = cldr_plural_category(locale, count);
+        let exact_key = format!("{key_prefix}_{}", cat.as_str());
+        let target_key = if self.has_key(locale, &exact_key) {
+            exact_key
+        } else {
+            format!("{key_prefix}_other")
+        };
+        let mut all_params = params.to_vec();
+        let count_str = count.to_string();
+        all_params.push(("count", &count_str));
+        self.translate(locale, &target_key, &all_params)
+    }
+}
+
 /// An internationalization catalog and translator.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct I18n {
@@ -164,17 +380,14 @@ impl I18n {
                 continue;
             }
 
-            let split_pos = match (trimmed.find('='), trimmed.find(':')) {
-                (Some(i), Some(j)) => Some(i.min(j)),
-                (Some(i), None) => Some(i),
-                (None, Some(j)) => Some(j),
-                (None, None) => None,
-            };
+            // Prefer `=` over `:` so values/keys containing `:` (e.g. URLs or `error:title = ...`)
+            // are parsed accurately; fall back to `:` only when `=` is absent.
+            let split_pos = trimmed.find('=').or_else(|| trimmed.find(':'));
             if let Some(pos) = split_pos {
                 let k = &trimmed[..pos];
                 let v = &trimmed[pos + 1..];
-                let key = k.trim().trim_matches('"').trim_matches('\'');
-                let val = v.trim().trim_matches('"').trim_matches('\'');
+                let key = unquote_single_pair(k.trim());
+                let val = unquote_single_pair(v.trim());
                 map.insert(key.to_string(), val.to_string());
             }
         }
@@ -291,7 +504,7 @@ impl I18n {
         let safe_locale = escape_json(current_locale);
         format!(
             r##"<script id="yav-i18n-payload" type="application/json">{json}</script>
-<script>(function(){{var p=document.getElementById('yav-i18n-payload');var d=p?JSON.parse(p.textContent||'{{}}'):{{}};window.yavI18n={{locale:"{safe_locale}",setLocale:function(loc){{if(!d[loc])return;this.locale=loc;document.documentElement.lang=loc;document.cookie='yav_locale='+encodeURIComponent(loc)+';path=/;max-age=31536000';var dict=d[loc];document.querySelectorAll('[data-i18n]').forEach(function(el){{var k=el.getAttribute('data-i18n');if(dict[k])el.textContent=dict[k]}});document.querySelectorAll('[data-i18n-attr]').forEach(function(el){{var s=el.getAttribute('data-i18n-attr');s.split(',').forEach(function(pair){{var pts=pair.split(':');if(pts.length===2){{var attr=pts[0].trim();var key=pts[1].trim();if(dict[key])el.setAttribute(attr,dict[key])}} }})}})}};}})();</script>"##,
+<script>(function(){{var SAFE_ATTRS={{placeholder:1,title:1,'aria-label':1,'aria-description':1,alt:1,label:1}};var p=document.getElementById('yav-i18n-payload');var d=p?JSON.parse(p.textContent||'{{}}'):{{}};window.yavI18n={{locale:"{safe_locale}",setLocale:function(loc){{if(!Object.prototype.hasOwnProperty.call(d,loc))return;this.locale=loc;document.documentElement.lang=loc;var sec=window.location.protocol==='https:'?';Secure':'';document.cookie='yav_locale='+encodeURIComponent(loc)+';path=/;max-age=31536000;SameSite=Lax'+sec;var dict=d[loc];document.querySelectorAll('[data-i18n]').forEach(function(el){{var k=el.getAttribute('data-i18n');if(Object.prototype.hasOwnProperty.call(dict,k))el.textContent=dict[k]}});document.querySelectorAll('[data-i18n-placeholder]').forEach(function(el){{var k=el.getAttribute('data-i18n-placeholder');if(Object.prototype.hasOwnProperty.call(dict,k))el.setAttribute('placeholder',dict[k])}});document.querySelectorAll('[data-i18n-attr]').forEach(function(el){{var s=el.getAttribute('data-i18n-attr');s.split(',').forEach(function(pair){{var idx=pair.indexOf(':');if(idx>0){{var attr=pair.slice(0,idx).trim().toLowerCase();var key=pair.slice(idx+1).trim();if(SAFE_ATTRS[attr]&&Object.prototype.hasOwnProperty.call(dict,key))el.setAttribute(attr,dict[key])}} }})}})}};}})();</script>"##,
             json = json,
             safe_locale = safe_locale,
         )
@@ -303,6 +516,17 @@ impl I18n {
     }
 }
 
+fn unquote_single_pair(s: &str) -> &str {
+    if s.len() >= 2 {
+        if let (Some(first), Some(last)) = (s.chars().next(), s.chars().last()) {
+            if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+                return &s[1..s.len() - 1];
+            }
+        }
+    }
+    s
+}
+
 fn escape_json(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -310,6 +534,8 @@ fn escape_json(s: &str) -> String {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '/' => out.push_str("\\/"),
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
@@ -376,7 +602,15 @@ fn interpolate_single_pass(template: &str, params: &[(&str, &str)], escape_value
 /// assert_eq!(i18n_path("en", "/"), "/en/");
 /// ```
 pub fn i18n_path(locale: &str, path: &str) -> String {
-    format!("/{locale}{path}")
+    let clean_loc = locale.trim_matches('/');
+    if path.is_empty() || path == "/" {
+        return format!("/{clean_loc}/");
+    }
+    if path.starts_with('/') {
+        format!("/{clean_loc}{path}")
+    } else {
+        format!("/{clean_loc}/{path}")
+    }
 }
 
 /// Extract the locale prefix from a request path.
@@ -453,19 +687,33 @@ impl I18n {
             .collect()
     }
 
-    /// Generate `<link rel="alternate" hreflang="...">` HTML tags.
+    /// Generate `<link rel="alternate" hreflang="...">` HTML tags with proper attribute/URL escaping.
     pub fn alternate_link_tags(&self, path: &str, base_url: &str) -> String {
+        let base_trimmed = base_url.trim_end_matches('/');
         let mut html = String::new();
         for (loc, loc_path) in self.alternate_links(path) {
-            html.push_str(&format!(
-                r#"<link rel="alternate" hreflang="{loc}" href="{base_url}{loc_path}" />"#
-            ));
-            html.push('\n');
+            let safe_loc = crate::escape::escape_attribute(&loc);
+            let full_url = format!("{base_trimmed}{loc_path}");
+            let safe_href = crate::escape::escape_url(&full_url).unwrap_or_default();
+            if !safe_href.is_empty() {
+                html.push_str(&format!(
+                    r#"<link rel="alternate" hreflang="{safe_loc}" href="{safe_href}" />"#
+                ));
+                html.push('\n');
+            }
         }
         // x-default
-        html.push_str(&format!(
-            r#"<link rel="alternate" hreflang="x-default" href="{base_url}{path}" />"#
-        ));
+        let norm_path = if path.starts_with('/') || path.is_empty() {
+            path.to_string()
+        } else {
+            format!("/{path}")
+        };
+        let default_url = format!("{base_trimmed}{norm_path}");
+        if let Some(safe_default) = crate::escape::escape_url(&default_url) {
+            html.push_str(&format!(
+                r#"<link rel="alternate" hreflang="x-default" href="{safe_default}" />"#
+            ));
+        }
         html
     }
 
@@ -645,5 +893,37 @@ mod tests {
             i18n.translate("en", "user.greeting", &[("name", "Bob")]),
             "Hello, Bob!"
         );
+    }
+
+    #[test]
+    fn test_cldr_plurals_and_locale_formatting() {
+        assert_eq!(cldr_plural_category("fr", 0), PluralCategory::One);
+        assert_eq!(cldr_plural_category("fr", 2), PluralCategory::Other);
+        assert_eq!(cldr_plural_category("ru", 1), PluralCategory::One);
+        assert_eq!(cldr_plural_category("ru", 3), PluralCategory::Few);
+        assert_eq!(cldr_plural_category("ru", 5), PluralCategory::Many);
+        assert_eq!(cldr_plural_category("ar", 0), PluralCategory::Zero);
+        assert_eq!(cldr_plural_category("ar", 2), PluralCategory::Two);
+        assert_eq!(cldr_plural_category("ar", 5), PluralCategory::Few);
+        assert_eq!(cldr_plural_category("ja", 1), PluralCategory::Other);
+
+        let i18n = I18n::new("ru")
+            .add_translation("ru", "files_one", "{count} файл")
+            .add_translation("ru", "files_few", "{count} файла")
+            .add_translation("ru", "files_many", "{count} файлов");
+        assert_eq!(i18n.plural_cldr("ru", 1, "files", &[]), "1 файл");
+        assert_eq!(i18n.plural_cldr("ru", 2, "files", &[]), "2 файла");
+        assert_eq!(i18n.plural_cldr("ru", 5, "files", &[]), "5 файлов");
+
+        assert_eq!(format_number("en-US", 1234567.89, 2), "1,234,567.89");
+        assert_eq!(
+            format_number("fr-FR", 1234567.89, 2),
+            "1\u{00A0}234\u{00A0}567,89"
+        );
+        assert_eq!(format_currency("en-US", 42.5, "USD"), "$42.50");
+        assert_eq!(format_currency("fr-FR", 42.5, "EUR"), "42,50\u{00A0}€");
+        assert_eq!(format_date_iso("fr-FR", "2026-12-21"), "21/12/2026");
+        assert_eq!(format_date_iso("de-DE", "2026-12-21"), "21.12.2026");
+        assert_eq!(format_date_iso("en-US", "2026-12-21"), "Dec 21, 2026");
     }
 }

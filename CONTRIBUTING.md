@@ -40,10 +40,10 @@ unit tests of the command functions.
 
 CI runs the same commands on Linux, macOS and Windows plus `cargo audit` and
 a dedicated **MSRV job** pinned to the `rust-version` in the workspace
-manifest. The current verified MSRV is **Rust 1.88** (`cargo +1.88.0 check
+manifest. The current verified MSRV is **Rust 1.94** (`cargo +1.94.0 check
 --workspace --locked`); don't use language or library features newer than
 that without discussing it first, and don't bump dependency versions without
-re-running the MSRV check — several transitive crates already require 1.88.
+re-running the MSRV check — several transitive crates already require 1.94.
 
 ## Coding rules
 

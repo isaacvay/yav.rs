@@ -97,8 +97,14 @@ fn analyze_type(ty: &Type) -> (String, String, bool) {
                         false,
                     )
                 }
-                "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64"
-                | "u128" | "usize" => {
+                "i64" | "i128" | "isize" | "u64" | "u128" | "usize" => {
+                    return (
+                        r#"{"type":"integer","format":"int64"}"#.to_string(),
+                        "number | string".to_string(),
+                        false,
+                    )
+                }
+                "i8" | "i16" | "i32" | "u8" | "u16" | "u32" => {
                     return (
                         r#"{"type":"integer"}"#.to_string(),
                         "number".to_string(),
@@ -157,7 +163,32 @@ pub fn derive_api_schema_impl(input: DeriveInput) -> Result<TokenStream> {
     let mut ts_lines = Vec::new();
 
     for field in fields {
-        let f_name = field.ident.as_ref().unwrap().to_string();
+        let raw_name = field
+            .ident
+            .as_ref()
+            .ok_or_else(|| syn::Error::new_spanned(field, "Expected named struct field"))?
+            .to_string();
+        let mut f_name = raw_name.strip_prefix("r#").unwrap_or(&raw_name).to_string();
+        let mut skip_field = false;
+        for attr in &field.attrs {
+            if attr.path().is_ident("serde") {
+                let _ = attr.parse_nested_meta(|meta| {
+                    if meta.path.is_ident("skip") {
+                        skip_field = true;
+                        return Ok(());
+                    }
+                    if meta.path.is_ident("rename") {
+                        let lit: syn::LitStr = meta.value()?.parse()?;
+                        f_name = lit.value();
+                        return Ok(());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        if skip_field {
+            continue;
+        }
         let (oa_json, ts_ty, is_opt) = analyze_type(&field.ty);
         prop_entries.push(format!(r#""{f_name}":{oa_json}"#));
         if !is_opt {

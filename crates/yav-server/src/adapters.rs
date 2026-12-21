@@ -232,10 +232,11 @@ impl DatabaseAdapter for MockDatabaseAdapter {
 )]
 pub type EmbeddedDatabaseAdapter = MockDatabaseAdapter;
 
-/// Default cache adapter backed by Yav's bounded LRU [`SsrCache`].
+/// Default cache adapter backed by Yav's bounded LRU [`SsrCache`] with per-entry TTL enforcement.
 #[derive(Clone)]
 pub struct MemoryCacheAdapter {
     cache: SsrCache,
+    ttls: Arc<std::sync::RwLock<HashMap<String, Option<std::time::Duration>>>>,
 }
 
 impl Default for MemoryCacheAdapter {
@@ -248,18 +249,35 @@ impl MemoryCacheAdapter {
     pub fn new(max_entries: usize) -> Self {
         Self {
             cache: SsrCache::with_capacity(max_entries),
+            ttls: Arc::new(std::sync::RwLock::new(HashMap::new())),
         }
     }
 }
 
 impl CacheAdapter for MemoryCacheAdapter {
     fn get(&self, key: &str) -> Option<String> {
-        self.cache
+        let entry = self.cache.get(key)?;
+        let ttl = self
+            .ttls
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .get(key)
-            .map(|e| String::from_utf8_lossy(&e.body).into_owned())
+            .copied()
+            .flatten();
+        if let Some(limit) = ttl {
+            if !entry.is_fresh(limit) {
+                self.cache.invalidate(key);
+                self.ttls
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(key);
+                return None;
+            }
+        }
+        Some(String::from_utf8_lossy(&entry.body).into_owned())
     }
 
-    fn set(&self, key: &str, value: String, _ttl_secs: u64, tags: Vec<String>) {
+    fn set(&self, key: &str, value: String, ttl_secs: u64, tags: Vec<String>) {
         let entry = CacheEntry {
             status: StatusCode::OK,
             content_type: "text/html; charset=utf-8".to_string(),
@@ -268,10 +286,23 @@ impl CacheAdapter for MemoryCacheAdapter {
             revalidating: false,
             headers: axum::http::HeaderMap::new(),
         };
+        let ttl = if ttl_secs == 0 {
+            None
+        } else {
+            Some(std::time::Duration::from_secs(ttl_secs))
+        };
+        self.ttls
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_string(), ttl);
         self.cache.insert_with_tags(key, entry, tags);
     }
 
     fn invalidate_key(&self, key: &str) -> bool {
+        self.ttls
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
         self.cache.invalidate(key)
     }
 
@@ -289,7 +320,11 @@ pub struct MemoryStorageAdapter {
 
 impl Default for MemoryStorageAdapter {
     fn default() -> Self {
-        Self::new(b"yav-default-storage-secret", "https://storage.local")
+        let mut secret = [0u8; 32];
+        if getrandom::getrandom(&mut secret).is_err() {
+            panic!("FATAL: OS CSPRNG getrandom failed while initializing MemoryStorageAdapter");
+        }
+        Self::new(&secret, "https://storage.local")
     }
 }
 

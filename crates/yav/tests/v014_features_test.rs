@@ -158,10 +158,10 @@ fn test_i18n_xss_safe_json_escaping() {
 
     let json = i18n.to_json();
     assert!(
-        !json.contains("</script>"),
-        "I18n JSON must escape forward slashes to prevent </script> breakout: {json}"
+        !json.contains("</script>") && !json.contains('<') && !json.contains('>'),
+        "I18n JSON must escape angle brackets and slashes to prevent </script> breakout: {json}"
     );
-    assert!(json.contains(r#"<\/script>"#));
+    assert!(json.contains(r#"\u003c\/script\u003e"#));
 }
 
 #[test]

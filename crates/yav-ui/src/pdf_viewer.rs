@@ -116,8 +116,18 @@ impl PdfViewer {
     }
 }
 
-impl Component for PdfViewer {
-    fn render(&self) -> Node {
+impl PdfViewer {
+    /// Render the PDF viewer with an optional CSP nonce on its interactive `<script>`.
+    #[must_use]
+    pub fn render_with_nonce(&self, nonce: Option<&str>) -> Node {
+        let safe_zoom = if self.zoom.is_finite() {
+            self.zoom.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let safe_src =
+            yav_core::escape_url(&self.src_url).unwrap_or_else(|| "about:blank".to_string());
+        let dl_src = yav_core::escape_url(&self.src_url).unwrap_or_else(|| "#".to_string());
         let container_class = merge_classes(&[
             "yav-pdf-viewer flex flex-col rounded-2xl border border-gray-200 dark:border-gray-800 bg-gray-100 dark:bg-gray-950 shadow-xl overflow-hidden select-none",
             &self.class,
@@ -129,15 +139,15 @@ impl Component for PdfViewer {
                     <span class=\"font-bold truncate max-w-[200px] text-gray-900 dark:text-gray-100\">{title}</span>\
                     <span class=\"text-gray-400\">|</span>\
                     <div class=\"flex items-center space-x-1\">\
-                        <button type=\"button\" class=\"p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-30\" {prev_dis}>&larr;</button>\
-                        <span>Page {cur} / {total}</span>\
-                        <button type=\"button\" class=\"p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-30\" {next_dis}>&rarr;</button>\
+                        <button type=\"button\" data-pdf-prev aria-label=\"Previous page\" class=\"p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-30\" {prev_dis}>&larr;</button>\
+                        <span data-pdf-page-label>Page {cur} / {total}</span>\
+                        <button type=\"button\" data-pdf-next aria-label=\"Next page\" class=\"p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-30\" {next_dis}>&rarr;</button>\
                     </div>\
                 </div>\
                 <div class=\"flex items-center space-x-2\">\
-                    <button type=\"button\" class=\"px-2 py-1 rounded border border-gray-300 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-800 text-xs\">&minus; Zoom</button>\
-                    <span class=\"font-mono text-xs\">{zoom:.0}%</span>\
-                    <button type=\"button\" class=\"px-2 py-1 rounded border border-gray-300 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-800 text-xs\">+ Zoom</button>\
+                    <button type=\"button\" data-pdf-zoom-out aria-label=\"Zoom out\" class=\"px-2 py-1 rounded border border-gray-300 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-800 text-xs\">&minus; Zoom</button>\
+                    <span data-pdf-zoom-label class=\"font-mono text-xs\">{zoom:.0}%</span>\
+                    <button type=\"button\" data-pdf-zoom-in aria-label=\"Zoom in\" class=\"px-2 py-1 rounded border border-gray-300 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-800 text-xs\">+ Zoom</button>\
                     <a href=\"{url}\" download class=\"ml-2 px-3 py-1 rounded-lg bg-indigo-600 text-white font-semibold hover:bg-indigo-700 transition-colors shadow-sm\">Download</a>\
                 </div>\
             </div>",
@@ -146,39 +156,41 @@ impl Component for PdfViewer {
             total = self.total_pages,
             prev_dis = if self.current_page <= 1 { "disabled" } else { "" },
             next_dis = if self.current_page >= self.total_pages { "disabled" } else { "" },
-            zoom = self.zoom * 100.0,
-            url = yav_core::escape_url(&self.src_url).unwrap_or_else(|| "#".to_string())
+            zoom = safe_zoom * 100.0,
+            url = dl_src
         );
 
-        // Page vector representation with A4 aspect ratio (595 x 842 pt)
-        let page_w = 595.0 * self.zoom;
-        let page_h = 842.0 * self.zoom;
+        let page_w = 595.0 * safe_zoom;
+        let page_h = 842.0 * safe_zoom;
 
         let mut annotations_svg = String::new();
         for ann in &self.annotations {
-            if ann.page == self.current_page {
+            if ann.page == self.current_page
+                && ann.x.is_finite()
+                && ann.y.is_finite()
+                && ann.width.is_finite()
+                && ann.height.is_finite()
+            {
                 if ann.text.is_empty() {
-                    // Transparent highlight rectangle
                     annotations_svg.push_str(&format!(
                         "<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" fill=\"{color}\" rx=\"2\" />\n",
-                        x = ann.x * self.zoom,
-                        y = ann.y * self.zoom,
-                        w = ann.width * self.zoom,
-                        h = ann.height * self.zoom,
+                        x = ann.x * safe_zoom,
+                        y = ann.y * safe_zoom,
+                        w = ann.width.max(0.0) * safe_zoom,
+                        h = ann.height.max(0.0) * safe_zoom,
                         color = escape_html(&ann.color)
                     ));
                 } else {
-                    // Sticky note callout
                     annotations_svg.push_str(&format!(
                         "<g transform=\"translate({x:.1}, {y:.1})\">\
                             <rect width=\"{w:.1}\" height=\"{h:.1}\" rx=\"6\" fill=\"{color}\" filter=\"drop-shadow(0 2px 4px rgba(0,0,0,0.15))\" />\
                             <text x=\"8\" y=\"18\" font-size=\"10\" font-weight=\"bold\" fill=\"#713f12\">Note</text>\
                             <text x=\"8\" y=\"34\" font-size=\"9\" fill=\"#854d0e\">{text}</text>\
                         </g>\n",
-                        x = ann.x * self.zoom,
-                        y = ann.y * self.zoom,
-                        w = ann.width * self.zoom,
-                        h = ann.height * self.zoom,
+                        x = ann.x * safe_zoom,
+                        y = ann.y * safe_zoom,
+                        w = ann.width.max(0.0) * safe_zoom,
+                        h = ann.height.max(0.0) * safe_zoom,
                         color = escape_html(&ann.color),
                         text = escape_html(&ann.text)
                     ));
@@ -188,30 +200,69 @@ impl Component for PdfViewer {
 
         let page_content = format!(
             "<div class=\"flex justify-center p-6 overflow-auto max-h-[680px]\">\
-                <div class=\"relative bg-white shadow-2xl border border-gray-300 dark:border-gray-700 rounded-sm\" style=\"width: {pw:.0}px; height: {ph:.0}px;\">\
-                    <!-- Embedded Vector Page Shell / Annotations Layer -->\
+                <div data-pdf-frame class=\"relative bg-white shadow-2xl border border-gray-300 dark:border-gray-700 rounded-sm\" style=\"width: {pw:.0}px; height: {ph:.0}px;\">\
                     <svg viewBox=\"0 0 {pw:.0} {ph:.0}\" class=\"absolute inset-0 w-full h-full pointer-events-none\">\
                         {annotations}\
                     </svg>\
-                    <!-- Fallback / PDF iframe render layer -->\
-                    <iframe src=\"{url}#page={page}\" class=\"w-full h-full border-none pointer-events-auto\" title=\"{title}\"></iframe>\
+                    <iframe data-pdf-iframe src=\"{url}#page={page}\" sandbox=\"allow-same-origin allow-scripts\" referrerpolicy=\"no-referrer\" class=\"w-full h-full border-none pointer-events-auto\" title=\"{title}\"></iframe>\
                 </div>\
             </div>",
             pw = page_w,
             ph = page_h,
             annotations = annotations_svg,
-            url = yav_core::escape_url(&self.src_url).unwrap_or_else(|| "about:blank".to_string()),
+            url = safe_src,
             page = self.current_page,
             title = escape_html(&self.title)
         );
+
+        let script = format!(
+            r#"(function(){{
+var root=document.getElementById('{id}');if(!root)return;
+var page={cur},total={total},zoom={zoom:.2},baseUrl='{url}';
+var prev=root.querySelector('[data-pdf-prev]'),next=root.querySelector('[data-pdf-next]');
+var pLbl=root.querySelector('[data-pdf-page-label]'),zLbl=root.querySelector('[data-pdf-zoom-label]');
+var zIn=root.querySelector('[data-pdf-zoom-in]'),zOut=root.querySelector('[data-pdf-zoom-out]');
+var frame=root.querySelector('[data-pdf-frame]'),iframe=root.querySelector('[data-pdf-iframe]');
+function sync(){{
+  if(pLbl)pLbl.textContent='Page '+page+' / '+total;
+  if(prev)prev.disabled=page<=1;
+  if(next)next.disabled=page>=total;
+  if(zLbl)zLbl.textContent=Math.round(zoom*100)+'%';
+  if(frame){{frame.style.width=Math.round(595*zoom)+'px';frame.style.height=Math.round(842*zoom)+'px';}}
+  if(iframe&&baseUrl!=='about:blank')iframe.src=baseUrl+'#page='+page;
+}}
+if(prev)prev.addEventListener('click',function(){{if(page>1){{page--;sync();}}}});
+if(next)next.addEventListener('click',function(){{if(page<total){{page++;sync();}}}});
+if(zOut)zOut.addEventListener('click',function(){{zoom=Math.max(0.25,+(zoom-0.25).toFixed(2));sync();}});
+if(zIn)zIn.addEventListener('click',function(){{zoom=Math.min(4.0,+(zoom+0.25).toFixed(2));sync();}});
+}})();"#,
+            id = yav_core::escape_js_str(&self.id),
+            cur = self.current_page,
+            total = self.total_pages,
+            zoom = safe_zoom,
+            url = yav_core::escape_js_str(&safe_src),
+        );
+        let mut script_el = Element::new("script").child(Node::Raw(script));
+        if let Some(n) = nonce {
+            if !n.is_empty() {
+                script_el = script_el.attr("nonce", n);
+            }
+        }
 
         Node::Element(
             Element::new("div")
                 .attr("id", &self.id)
                 .attr("class", &container_class)
                 .child(Node::Raw(toolbar))
-                .child(Node::Raw(page_content)),
+                .child(Node::Raw(page_content))
+                .child(script_el),
         )
+    }
+}
+
+impl Component for PdfViewer {
+    fn render(&self) -> Node {
+        self.render_with_nonce(None)
     }
 }
 

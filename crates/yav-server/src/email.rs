@@ -93,8 +93,9 @@ impl EmailMessage {
             .preheader
             .as_deref()
             .map(|p| {
+                let safe_p = yav_core::escape_html(p);
                 format!(
-                    "<div style=\"display:none;max-height:0;overflow:hidden;mso-hide:all;\">{p}</div>"
+                    "<div style=\"display:none;max-height:0;overflow:hidden;mso-hide:all;\">{safe_p}</div>"
                 )
             })
             .unwrap_or_default();
@@ -110,7 +111,7 @@ impl EmailMessage {
             <table role=\"presentation\" width=\"600\" cellspacing=\"0\" cellpadding=\"0\" border=\"0\" style=\"max-width:600px;width:100%;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;padding:32px;\">\
             <tr><td>{inner_html}</td></tr>\
             </table></td></tr></table></body></html>",
-            subject = self.subject
+            subject = yav_core::escape_html(&self.subject)
         );
 
         let mut plain = String::new();
@@ -119,23 +120,47 @@ impl EmailMessage {
         self
     }
 
-    /// Format this message as a standard RFC 5322 `.eml` MIME payload.
+    /// Format this message as a standard RFC 5322 `.eml` MIME payload with CRLF
+    /// header-injection stripping, `Cc` support, and a collision-resistant boundary.
     pub fn to_eml(&self) -> String {
-        let boundary = "yav_mime_boundary_2026";
+        fn clean_hdr(s: &str) -> String {
+            s.chars()
+                .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+                .collect()
+        }
+        let mut nonce = [0u8; 12];
+        let _ = getrandom::getrandom(&mut nonce);
+        let mut boundary = String::from("yav_mime_");
+        for b in nonce {
+            use std::fmt::Write;
+            let _ = write!(&mut boundary, "{b:02x}");
+        }
+        let from = clean_hdr(&self.from);
+        let to = self
+            .to
+            .iter()
+            .map(|r| clean_hdr(r))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let cc_hdr = if self.cc.is_empty() {
+            String::new()
+        } else {
+            let cc = self
+                .cc
+                .iter()
+                .map(|r| clean_hdr(r))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("Cc: {cc}\r\n")
+        };
+        let subject = clean_hdr(&self.subject);
+        let safe_text = self.text_body.replace(&format!("--{boundary}"), "");
+        let safe_html = self.html_body.replace(&format!("--{boundary}"), "");
         format!(
-            "From: {}\r\nTo: {}\r\nSubject: {}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"{}\"\r\n\r\n\
-            --{}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n\r\n\
-            --{}\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{}\r\n\r\n\
-            --{}--\r\n",
-            self.from,
-            self.to.join(", "),
-            self.subject,
-            boundary,
-            boundary,
-            self.text_body,
-            boundary,
-            self.html_body,
-            boundary
+            "From: {from}\r\nTo: {to}\r\n{cc_hdr}Subject: {subject}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"{boundary}\"\r\n\r\n\
+            --{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{safe_text}\r\n\r\n\
+            --{boundary}\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{safe_html}\r\n\r\n\
+            --{boundary}--\r\n"
         )
     }
 }
@@ -236,11 +261,23 @@ impl Mailer {
         msg: &EmailMessage,
         dir: impl AsRef<Path>,
     ) -> Result<std::path::PathBuf, String> {
+        static EML_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let d = dir.as_ref();
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-        let idx = self.sent_count() + 1;
-        let file_path = d.join(format!("email_{idx}.eml"));
-        std::fs::write(&file_path, msg.to_eml()).map_err(|e| e.to_string())?;
+        let seq = EML_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let file_path = d.join(format!("email_{ts}_{seq}.eml"));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&file_path)
+            .map_err(|e| e.to_string())?;
+        use std::io::Write;
+        file.write_all(msg.to_eml().as_bytes())
+            .map_err(|e| e.to_string())?;
         Ok(file_path)
     }
 

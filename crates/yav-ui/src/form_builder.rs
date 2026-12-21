@@ -23,7 +23,7 @@ impl DynamicForm {
             schema,
             action: action.into(),
             method: "POST".to_string(),
-            submit_label: "Enregistrer".to_string(),
+            submit_label: "Save".to_string(),
             form_id: None,
         }
     }

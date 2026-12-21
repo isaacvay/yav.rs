@@ -2,7 +2,7 @@
   "name": "yav-vscode",
   "displayName": "Yav Framework Support",
   "description": "Rich syntax highlighting, snippets, and language configuration for Yav components (.yav, .rsx)",
-  "version": "0.1.7",
+  "version": "0.2.6",
   "publisher": "yav-framework",
   "author": {
     "name": "Yav Framework Team"

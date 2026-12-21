@@ -12,7 +12,7 @@
 use axum::extract::Request;
 use axum::http::{HeaderName, HeaderValue};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
@@ -103,21 +103,50 @@ impl TraceParent {
 }
 
 fn random_hex_64() -> String {
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let mut hasher = Sha256::new();
-    hasher.update(nanos.to_le_bytes());
-    hasher.update(seq.to_le_bytes());
-    let digest = hasher.finalize();
+    let mut bytes = [0u8; 32];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let mut hasher = Sha256::new();
+        hasher.update(nanos.to_le_bytes());
+        hasher.update(seq.to_le_bytes());
+        hasher.update(std::process::id().to_le_bytes());
+        bytes.copy_from_slice(&hasher.finalize());
+    }
     let mut out = String::with_capacity(64);
-    for b in digest {
-        out.push_str(&format!("{b:02x}"));
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+fn escape_prom_label(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn otlp_span_kind(kind: &str) -> u8 {
+    match kind {
+        "INTERNAL" => 1,
+        "SERVER" => 2,
+        "CLIENT" => 3,
+        "PRODUCER" => 4,
+        "CONSUMER" => 5,
+        _ => 0,
+    }
 }
 
 /// Recorded OpenTelemetry span.
@@ -143,6 +172,11 @@ pub struct SpanRecord {
     pub attributes: HashMap<String, String>,
 }
 
+/// Fixed latency histogram upper bounds (milliseconds) exported to Prometheus.
+pub const HISTOGRAM_BUCKETS_MS: [f64; 13] = [
+    0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0,
+];
+
 /// OpenTelemetry tracer and exporter.
 #[derive(Debug, Clone)]
 pub struct OtelTracer {
@@ -151,6 +185,8 @@ pub struct OtelTracer {
     total_spans: Arc<std::sync::atomic::AtomicU64>,
     total_errors: Arc<std::sync::atomic::AtomicU64>,
     total_duration_us: Arc<std::sync::atomic::AtomicU64>,
+    /// Lock-free histogram bucket counters (13 finite bounds + `+Inf`).
+    duration_buckets: Arc<[std::sync::atomic::AtomicU64; 14]>,
     /// Instant at which this tracer was created, used for real (non-fabricated) uptime.
     created_at: Instant,
 }
@@ -171,6 +207,9 @@ impl OtelTracer {
             total_spans: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             total_errors: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             total_duration_us: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            duration_buckets: Arc::new(std::array::from_fn(|_| {
+                std::sync::atomic::AtomicU64::new(0)
+            })),
             created_at: Instant::now(),
         }
     }
@@ -213,6 +252,12 @@ impl OtelTracer {
         }
         self.total_duration_us
             .fetch_add(span.duration_us, std::sync::atomic::Ordering::Relaxed);
+        let dur_ms = span.duration_us as f64 / 1000.0;
+        let bucket_idx = HISTOGRAM_BUCKETS_MS
+            .iter()
+            .position(|&bound| dur_ms <= bound)
+            .unwrap_or(HISTOGRAM_BUCKETS_MS.len());
+        self.duration_buckets[bucket_idx].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         let mut lock = self.spans.lock().unwrap_or_else(|e| e.into_inner());
         if lock.len() >= MAX_SPANS {
@@ -246,6 +291,36 @@ impl OtelTracer {
         (pct(0.50), pct(0.90), pct(0.99))
     }
 
+    /// Compute the 95th-percentile span latency in milliseconds across buffered spans.
+    #[must_use]
+    pub fn p95_ms(&self) -> f64 {
+        let mut durations: Vec<u64> = {
+            let lock = self.spans.lock().unwrap_or_else(|e| e.into_inner());
+            lock.iter().map(|s| s.duration_us).collect()
+        };
+        if durations.is_empty() {
+            return 0.0;
+        }
+        durations.sort_unstable();
+        let idx = ((durations.len() - 1) as f64 * 0.95).round() as usize;
+        durations[idx.min(durations.len() - 1)] as f64 / 1000.0
+    }
+
+    /// Return cumulative histogram bucket observations `(le_ms, cumulative_count)`.
+    #[must_use]
+    pub fn histogram_snapshot(&self) -> Vec<(f64, u64)> {
+        let mut cumulative = 0u64;
+        let mut out = Vec::with_capacity(HISTOGRAM_BUCKETS_MS.len() + 1);
+        for (idx, &bound) in HISTOGRAM_BUCKETS_MS.iter().enumerate() {
+            cumulative += self.duration_buckets[idx].load(std::sync::atomic::Ordering::Relaxed);
+            out.push((bound, cumulative));
+        }
+        cumulative += self.duration_buckets[HISTOGRAM_BUCKETS_MS.len()]
+            .load(std::sync::atomic::Ordering::Relaxed);
+        out.push((f64::INFINITY, cumulative));
+        out
+    }
+
     /// Export buffered spans in standard OTLP/HTTP JSON format (`resourceSpans`).
     #[must_use]
     pub fn export_otlp_json(&self) -> serde_json::Value {
@@ -269,7 +344,7 @@ impl OtelTracer {
                     "spanId": s.span_id,
                     "parentSpanId": s.parent_span_id.clone().unwrap_or_default(),
                     "name": s.name,
-                    "kind": s.kind,
+                    "kind": otlp_span_kind(&s.kind),
                     "startTimeUnixNano": s.start_time_unix_nano.to_string(),
                     "endTimeUnixNano": end_nano.to_string(),
                     "attributes": attrs,
@@ -294,7 +369,7 @@ impl OtelTracer {
         })
     }
 
-    /// Export span metrics in Prometheus text exposition format.
+    /// Export span metrics and cumulative latency histogram in Prometheus text exposition format.
     #[must_use]
     pub fn export_prometheus(&self) -> String {
         let total = self.total_spans.load(std::sync::atomic::Ordering::Relaxed);
@@ -302,8 +377,8 @@ impl OtelTracer {
         let total_duration_us = self
             .total_duration_us
             .load(std::sync::atomic::Ordering::Relaxed);
-
-        format!(
+        let svc = escape_prom_label(&self.service_name);
+        let mut out = format!(
             "# HELP yav_otel_spans_total Total number of recorded OpenTelemetry spans\n\
              # TYPE yav_otel_spans_total counter\n\
              yav_otel_spans_total{{service=\"{svc}\"}} {total}\n\
@@ -312,9 +387,26 @@ impl OtelTracer {
              yav_otel_span_errors_total{{service=\"{svc}\"}} {errors}\n\
              # HELP yav_otel_span_duration_microseconds_sum Cumulative span duration in microseconds\n\
              # TYPE yav_otel_span_duration_microseconds_sum counter\n\
-             yav_otel_span_duration_microseconds_sum{{service=\"{svc}\"}} {total_duration_us}\n",
-            svc = self.service_name
-        )
+             yav_otel_span_duration_microseconds_sum{{service=\"{svc}\"}} {total_duration_us}\n\
+             # HELP yav_otel_span_duration_milliseconds Span duration distribution in milliseconds\n\
+             # TYPE yav_otel_span_duration_milliseconds histogram\n"
+        );
+        for (bound, cum) in self.histogram_snapshot() {
+            let le = if bound.is_infinite() {
+                "+Inf".to_string()
+            } else {
+                format!("{bound}")
+            };
+            out.push_str(&format!(
+                "yav_otel_span_duration_milliseconds_bucket{{service=\"{svc}\",le=\"{le}\"}} {cum}\n"
+            ));
+        }
+        let sum_ms = total_duration_us as f64 / 1000.0;
+        out.push_str(&format!(
+            "yav_otel_span_duration_milliseconds_sum{{service=\"{svc}\"}} {sum_ms:.3}\n\
+             yav_otel_span_duration_milliseconds_count{{service=\"{svc}\"}} {total}\n"
+        ));
+        out
     }
 
     /// Clear all buffered spans.
@@ -341,33 +433,116 @@ impl OtelTracer {
         collector_url: &str,
         timeout_secs: u64,
     ) -> Result<(), OtelExportError> {
-        let payload = serde_json::to_vec(&self.export_otlp_json())
-            .map_err(|e| OtelExportError::SerializationError(e.to_string()))?;
+        // Atomically snapshot & drain so spans recorded while the POST is in flight
+        // are neither duplicated nor wiped when export completes.
+        let batch: Vec<SpanRecord> = {
+            let mut lock = self.spans.lock().unwrap_or_else(|e| e.into_inner());
+            lock.drain(..).collect()
+        };
+        let payload = serde_json::to_vec(&self.export_otlp_json_for(&batch)).map_err(|e| {
+            self.restore_spans(batch.clone());
+            OtelExportError::SerializationError(e.to_string())
+        })?;
 
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(timeout_secs))
-            .build()
-            .map_err(|e| OtelExportError::HttpError(e.to_string()))?;
+        static OTLP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+        let client = OTLP_CLIENT.get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        });
 
         let resp = client
             .post(collector_url)
+            .timeout(std::time::Duration::from_secs(timeout_secs))
             .header("Content-Type", "application/json")
             .body(payload)
             .send()
             .await
-            .map_err(|e| OtelExportError::HttpError(e.to_string()))?;
+            .map_err(|e| {
+                self.restore_spans(batch.clone());
+                OtelExportError::HttpError(e.to_string())
+            })?;
 
         if resp.status().is_success() {
-            // Clear buffered spans after successful export
-            self.clear();
             Ok(())
         } else {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let mut resp = resp;
+            let mut buf = Vec::new();
+            while buf.len() < 4096 {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        let take = chunk.len().min(4096 - buf.len());
+                        buf.extend_from_slice(&chunk[..take]);
+                        if take < chunk.len() {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            self.restore_spans(batch);
             Err(OtelExportError::HttpError(format!(
-                "Collector returned HTTP {status}: {body}"
+                "Collector returned HTTP {status}: {}",
+                String::from_utf8_lossy(&buf)
             )))
         }
+    }
+
+    fn restore_spans(&self, mut batch: Vec<SpanRecord>) {
+        let mut lock = self.spans.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(span) = batch.pop() {
+            if lock.len() >= MAX_SPANS {
+                break;
+            }
+            lock.push_front(span);
+        }
+    }
+
+    fn export_otlp_json_for(&self, spans: &[SpanRecord]) -> serde_json::Value {
+        let otlp_spans: Vec<serde_json::Value> = spans
+            .iter()
+            .map(|s| {
+                let end_nano = s.start_time_unix_nano + s.duration_us * 1000;
+                let attrs: Vec<serde_json::Value> = s
+                    .attributes
+                    .iter()
+                    .map(|(k, v)| {
+                        serde_json::json!({
+                            "key": k,
+                            "value": { "stringValue": v }
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "traceId": s.trace_id,
+                    "spanId": s.span_id,
+                    "parentSpanId": s.parent_span_id.clone().unwrap_or_default(),
+                    "name": s.name,
+                    "kind": otlp_span_kind(&s.kind),
+                    "startTimeUnixNano": s.start_time_unix_nano.to_string(),
+                    "endTimeUnixNano": end_nano.to_string(),
+                    "attributes": attrs,
+                    "status": { "code": if s.status == "OK" { 1 } else { 2 } }
+                })
+            })
+            .collect();
+
+        serde_json::json!({
+            "resourceSpans": [{
+                "resource": {
+                    "attributes": [{
+                        "key": "service.name",
+                        "value": { "stringValue": self.service_name }
+                    }]
+                },
+                "scopeSpans": [{
+                    "scope": { "name": "yav.otel", "version": env!("CARGO_PKG_VERSION") },
+                    "spans": otlp_spans
+                }]
+            }]
+        })
     }
 }
 
@@ -395,6 +570,19 @@ impl std::error::Error for OtelExportError {}
 pub fn global_tracer() -> &'static OtelTracer {
     static TRACER: OnceLock<OtelTracer> = OnceLock::new();
     TRACER.get_or_init(|| OtelTracer::new("yav-server"))
+}
+
+/// Ready-to-mount Axum handler exposing Prometheus metrics (`text/plain; version=0.0.4`).
+pub async fn prometheus_handler() -> Response {
+    (
+        axum::http::StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        global_tracer().export_prometheus(),
+    )
+        .into_response()
 }
 
 /// Axum middleware that extracts or generates W3C `traceparent` headers,

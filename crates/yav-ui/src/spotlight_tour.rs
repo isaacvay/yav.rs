@@ -3,7 +3,7 @@
 //! Interactive step-by-step guided tour with element spotlighting,
 //! dark cutout mask overlay, popover tooltips, and local storage state persistence.
 
-use yav_core::{escape_html, Component, Element, Node};
+use yav_core::{Component, Element, Node};
 
 use crate::utils::merge_classes;
 
@@ -144,8 +144,10 @@ impl SpotlightTour {
     }
 }
 
-impl Component for SpotlightTour {
-    fn render(&self) -> Node {
+impl SpotlightTour {
+    /// Render the spotlight tour with an optional CSP nonce on its inline `<script>`.
+    #[must_use]
+    pub fn render_with_nonce(&self, nonce: Option<&str>) -> Node {
         let root_class = merge_classes(&[
             "yav-spotlight-tour fixed inset-0 pointer-events-none z-[9999] hidden",
             &self.class,
@@ -222,7 +224,7 @@ impl Component for SpotlightTour {
                             "class",
                             "yav-tour-skip text-xs text-slate-400 hover:text-slate-200 transition-colors",
                         )
-                        .attr("title", "Passer la visite")
+                        .attr("title", "Skip tour")
                         .child("✕"),
                 );
             }
@@ -260,15 +262,15 @@ impl Component for SpotlightTour {
                         "yav-tour-prev px-2.5 py-1 text-xs font-medium rounded bg-slate-800 hover:bg-slate-700 text-slate-300 transition-colors{prev_disabled}"
                     ),
                 )
-                .child("Précédent");
+                .child("Previous");
             footer = footer.child(prev_btn);
 
             // Next or Finish button
             let is_last = idx == total_steps - 1;
             let (next_label, next_class) = if is_last {
-                ("Terminer", "bg-emerald-600 hover:bg-emerald-500 text-white")
+                ("Finish", "bg-emerald-600 hover:bg-emerald-500 text-white")
             } else {
-                ("Suivant", "bg-indigo-600 hover:bg-indigo-500 text-white")
+                ("Next", "bg-indigo-600 hover:bg-indigo-500 text-white")
             };
 
             let next_btn = Element::new("button")
@@ -392,13 +394,18 @@ window.addEventListener('keydown', (e) => {{
   if (e.key === 'ArrowLeft' && currentStep > 0) updateStep(currentStep - 1);
 }});
 
-window.yavStartTour_{id} = showTour;
-window.yavResetTour_{id} = function() {{ localStorage.removeItem(storageKey); showTour(); }};
+window.yavStartTour_{js_ident} = showTour;
+window.yavResetTour_{js_ident} = function() {{ try {{ localStorage.removeItem(storageKey); }} catch (_) {{}} showTour(); }};
 
 setTimeout(showTour, 300);
 }})();"##,
-            id = escape_html(&self.id),
-            storage_key = escape_html(&self.storage_key),
+            id = yav_core::escape_js_str(&self.id),
+            js_ident = self
+                .id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect::<String>(),
+            storage_key = yav_core::escape_js_str(&self.storage_key),
         );
 
         let mut container = Element::new("div")
@@ -411,9 +418,19 @@ setTimeout(showTour, 300);
             container = container.child(card);
         }
 
-        container = container.child(Element::new("script").child(script));
+        let mut script_el = Element::new("script").child(script);
+        if let Some(n) = nonce.filter(|s| !s.is_empty()) {
+            script_el = script_el.attr("nonce", n);
+        }
+        container = container.child(script_el);
 
         Node::Element(container)
+    }
+}
+
+impl Component for SpotlightTour {
+    fn render(&self) -> Node {
+        self.render_with_nonce(None)
     }
 }
 

@@ -97,7 +97,18 @@ fn is_forbidden_dot_component(component: &std::ffi::OsStr) -> bool {
     let Some(name) = component.to_str() else {
         return true;
     };
-    name.starts_with('.') && name != "." && name != ".." && name != ".well-known"
+    if name.contains(':') {
+        // Block Windows Alternate Data Streams (`secret.txt::$DATA`) and drive prefixes.
+        return true;
+    }
+    if name.starts_with('.') && name != "." && name != ".." && name != ".well-known" {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    const FORBIDDEN_EXTS: &[&str] = &[
+        ".db", ".sqlite", ".sqlite3", ".wal", ".shm", ".pem", ".key", ".p12", ".pfx", ".env",
+    ];
+    FORBIDDEN_EXTS.iter().any(|ext| lower.ends_with(ext))
 }
 
 /// Safely resolve a request path relative to a base directory, preventing path traversal attacks.
@@ -363,7 +374,8 @@ pub async fn serve_static_file_with_encoding(
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let file_etag = format!("W/\"{:x}-{:x}\"", meta.len(), mtime_secs);
+    let enc_tag = content_encoding.unwrap_or("id");
+    let file_etag = format!("W/\"{:x}-{:x}-{enc_tag}\"", meta.len(), mtime_secs);
 
     let is_fingerprinted = file_path
         .file_name()

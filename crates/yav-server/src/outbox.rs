@@ -127,7 +127,10 @@ impl TransactionalOutbox {
             aggregate_id,
             payload,
         );
-        self.messages.write().expect("Lock poisoned").push(msg);
+        self.messages
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(msg);
         id
     }
 
@@ -138,7 +141,7 @@ impl TransactionalOutbox {
             .unwrap_or_default()
             .as_secs();
 
-        let mut lock = self.messages.write().expect("Lock poisoned");
+        let mut lock = self.messages.write().unwrap_or_else(|e| e.into_inner());
         let mut claimed = Vec::new();
 
         for msg in lock.iter_mut() {
@@ -157,7 +160,7 @@ impl TransactionalOutbox {
 
     /// Mark an outbox message as successfully delivered.
     pub fn mark_delivered(&self, message_id: &str) {
-        let mut lock = self.messages.write().expect("Lock poisoned");
+        let mut lock = self.messages.write().unwrap_or_else(|e| e.into_inner());
         if let Some(msg) = lock.iter_mut().find(|m| m.id == message_id) {
             msg.status = OutboxStatus::Delivered;
             msg.last_error = None;
@@ -171,7 +174,7 @@ impl TransactionalOutbox {
             .unwrap_or_default()
             .as_secs();
 
-        let mut lock = self.messages.write().expect("Lock poisoned");
+        let mut lock = self.messages.write().unwrap_or_else(|e| e.into_inner());
         if let Some(msg) = lock.iter_mut().find(|m| m.id == message_id) {
             let err_str = error.into();
             msg.last_error = Some(err_str);
@@ -189,7 +192,7 @@ impl TransactionalOutbox {
 
     /// Query statistics overview of the outbox queue.
     pub fn stats(&self) -> OutboxStats {
-        let lock = self.messages.read().expect("Lock poisoned");
+        let lock = self.messages.read().unwrap_or_else(|e| e.into_inner());
         let mut stats = OutboxStats {
             pending: 0,
             processing: 0,

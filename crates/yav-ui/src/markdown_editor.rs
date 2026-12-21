@@ -93,9 +93,16 @@ fn escape_disallowed(raw: &str) -> String {
     out
 }
 
-/// Locate the `>` that closes a tag starting at `start`, ignoring `>` inside
-/// quoted attribute values. Returns `None` for an unterminated tag.
+/// Locate the `>` that closes a tag (or `-->` for HTML comments) starting at
+/// `start`, ignoring `>` inside quoted attribute values. Returns `None` if unterminated.
 fn find_tag_end(s: &str, start: usize) -> Option<usize> {
+    if s[start..].starts_with("<!--") {
+        let rest = &s[start + 4..];
+        if let Some(rel_end) = rest.find("-->") {
+            return Some(start + 4 + rel_end + 2);
+        }
+        return None;
+    }
     let bytes = s.as_bytes();
     let mut quote = 0u8;
     let mut i = start + 1;
@@ -188,20 +195,8 @@ fn safe_url(value: &str) -> Option<String> {
     if contains_encoded_scheme(value) {
         return None;
     }
-    let trimmed = value.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("javascript:")
-        || lower.starts_with("vbscript:")
-        || lower.starts_with("data:")
-    {
-        return None;
-    }
-    // Reject control characters (including embedded tabs/newlines) outright.
-    if trimmed.chars().any(char::is_control) {
-        return None;
-    }
-    // Attribute escaping: reuse the framework's HTML escaper.
-    Some(yav_core::escape_attribute(trimmed).into_owned())
+    // Delegate to `yav_core::escape_url` strict scheme allowlist.
+    yav_core::escape_url(value)
 }
 
 /// Rewrite a single `<tag …>` into a safe form, or return `None` when the
@@ -410,7 +405,7 @@ impl Component for MarkdownEditor {
             .child(
                 Element::new("div")
                     .attr("class", "ml-auto text-slate-500 font-mono text-[11px]")
-                    .child(Node::text("Markdown + KaTeX")),
+                    .child(Node::text("Markdown")),
             );
 
         // Left pane: Raw Markdown Textarea
@@ -421,7 +416,7 @@ impl Component for MarkdownEditor {
                 "class",
                 "w-full h-full bg-slate-950 p-4 font-mono text-xs text-slate-200 outline-none resize-none leading-relaxed border-r border-slate-800",
             )
-            .attr("placeholder", "# Écrivez votre document en Markdown ici...")
+            .attr("placeholder", "# Write your Markdown document here...")
             .child(Node::text(self.initial_value.clone()));
 
         if let Some(ep) = &self.endpoint {
@@ -441,7 +436,7 @@ impl Component for MarkdownEditor {
             Some(html) if self.preview_is_trusted => Node::raw(html.clone()),
             Some(html) => Node::raw(sanitize_preview_html(html)),
             None => Node::raw(
-                r#"<p class="text-slate-500 italic">La prévisualisation apparaîtra ici en temps réel...</p>"#,
+                r#"<p class="text-slate-500 italic">Preview will appear here in real time...</p>"#,
             ),
         };
 

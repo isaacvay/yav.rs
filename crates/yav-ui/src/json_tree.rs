@@ -162,8 +162,10 @@ impl JsonTreeViewer {
     }
 }
 
-impl Component for JsonTreeViewer {
-    fn render(&self) -> Node {
+impl JsonTreeViewer {
+    /// Render the JSON tree viewer with an optional CSP nonce on its inline `<script>`.
+    #[must_use]
+    pub fn render_with_nonce(&self, nonce: Option<&str>) -> Node {
         let root_class = merge_classes(&[
             "yav-json-tree bg-slate-950 border border-slate-800 rounded-xl p-4 font-mono text-xs overflow-auto shadow-2xl select-text max-w-full",
             &self.class,
@@ -206,16 +208,27 @@ root.addEventListener('click', (e) => {{
   }}
 }});
 }})();"##,
-            id = escape_html(&self.id),
+            id = yav_core::escape_js_str(&self.id),
         );
+
+        let mut script_el = Element::new("script").child(script);
+        if let Some(n) = nonce.filter(|s| !s.is_empty()) {
+            script_el = script_el.attr("nonce", n);
+        }
 
         let container = Element::new("div")
             .attr("id", &self.id)
             .attr("class", root_class)
             .child(Node::Raw(tree_content))
-            .child(Element::new("script").child(script));
+            .child(script_el);
 
         Node::Element(container)
+    }
+}
+
+impl Component for JsonTreeViewer {
+    fn render(&self) -> Node {
+        self.render_with_nonce(None)
     }
 }
 

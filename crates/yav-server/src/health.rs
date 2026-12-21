@@ -113,8 +113,21 @@ pub async fn healthz() -> impl IntoResponse {
 }
 
 /// Default readiness check handler returning HTTP 200 OK.
+///
+/// NOTE: For production deployments with a database or downstream dependency,
+/// use [`readyz_with_check`] to verify real readiness before accepting traffic.
 pub async fn readyz() -> impl IntoResponse {
     (StatusCode::OK, "ready")
+}
+
+/// Build a readiness response by probing an application-supplied health predicate
+/// (for example `|| db.health_check()`). Returns HTTP 503 when unhealthy.
+pub async fn readyz_with_check(check: impl FnOnce() -> bool) -> Response {
+    if check() {
+        (StatusCode::OK, "ready").into_response()
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "not ready").into_response()
+    }
 }
 
 /// Metrics handler returning a JSON snapshot of the server metrics.

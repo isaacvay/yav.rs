@@ -73,7 +73,7 @@ impl VatRule {
             "CY" => 1900,
             "CZ" => 2100,
             "DK" => 2500,
-            "EE" => 2200,
+            "EE" => 2400, // Standard rate increased to 24% on 2025-07-01
             "FI" => 2550,
             "FR" => 2000,
             "DE" => 1900,
@@ -207,16 +207,32 @@ impl VatRule {
 }
 
 /// Extract geolocation context from HTTP request headers.
+///
+/// Security note: proxy headers (`CF-IPCountry`, `X-Country-Code`, `X-Geo-Country`)
+/// are client-spoofable unless your reverse proxy strips/overwrites them. For
+/// untrusted direct exposure, prefer [`extract_geo_context_with_trust`] with `false`.
 pub fn extract_geo_context(headers: &HeaderMap) -> GeoIpContext {
-    // 1. Resolve country from Cloudflare / Edge proxy headers
-    let country_code = headers
-        .get("cf-ipcountry")
-        .or_else(|| headers.get("x-country-code"))
-        .or_else(|| headers.get("x-geo-country"))
-        .and_then(|h| h.to_str().ok())
-        .map(|s| s.trim().to_uppercase())
-        .filter(|s| s.len() == 2)
-        .unwrap_or_else(|| "US".to_string());
+    extract_geo_context_with_trust(headers, true)
+}
+
+/// Extract geolocation context with explicit control over whether proxy country headers are trusted.
+pub fn extract_geo_context_with_trust(
+    headers: &HeaderMap,
+    trust_proxy_headers: bool,
+) -> GeoIpContext {
+    // 1. Resolve country from Cloudflare / Edge proxy headers (opt-in when exposed directly)
+    let country_code = if trust_proxy_headers {
+        headers
+            .get("cf-ipcountry")
+            .or_else(|| headers.get("x-country-code"))
+            .or_else(|| headers.get("x-geo-country"))
+            .and_then(|h| h.to_str().ok())
+            .map(|s| s.trim().to_uppercase())
+            .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_uppercase()))
+            .unwrap_or_else(|| "US".to_string())
+    } else {
+        "US".to_string()
+    };
 
     // 2. Resolve language from Accept-Language (e.g. "fr-FR,fr;q=0.9,en;q=0.8")
     let language = headers
@@ -301,7 +317,7 @@ mod tests {
             ("CY", 19.0),
             ("CZ", 21.0),
             ("DK", 25.0),
-            ("EE", 22.0),
+            ("EE", 24.0),
             ("FI", 25.5),
             ("FR", 20.0),
             ("DE", 19.0),

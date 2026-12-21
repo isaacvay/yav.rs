@@ -55,6 +55,12 @@ fn escape_json_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 || c == '\u{2028}' || c == '\u{2029}' => {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "\\u{:04x}", c as u32);
+            }
             _ => out.push(c),
         }
     }
@@ -81,13 +87,9 @@ impl OfflineMutation {
         }
     }
 
-    /// Serialize mutation to compact JSON string.
+    /// Serialize mutation to compact JSON string (never injects unvalidated raw payloads).
     pub fn to_json(&self) -> String {
-        let payload_json = if self.payload.starts_with('{') || self.payload.starts_with('[') {
-            self.payload.clone()
-        } else {
-            format!("\"{}\"", escape_json_string(&self.payload))
-        };
+        let payload_json = format!("\"{}\"", escape_json_string(&self.payload));
         format!(
             r#"{{"id":"{}","entity":"{}","type":"{}","payload":{},"timestamp_ms":{},"sequence":{},"synced":{}}}"#,
             escape_json_string(&self.id),
@@ -221,12 +223,18 @@ impl Default for LocalStoreConfig {
 
 /// Client runtime script providing transparent IndexedDB offline queues and auto-sync on reconnect.
 pub const YAV_LOCAL_FIRST_SCRIPT: &str = r#"<script>(function(){
-  var DB_NAME = 'yav_local_first_db';
-  var STORE_NAME = 'mutations';
+  var DB_NAME = 'yav_offline_db';
+  var STORE_NAME = 'mutation_queue';
   var seq = 0;
+  var syncing = false;
+
+  function genId(prefix) {
+    if (window.crypto && crypto.randomUUID) return prefix + crypto.randomUUID();
+    return prefix + Date.now() + '_' + Math.random().toString(36).slice(2, 11);
+  }
 
   function openDb() {
-    return new Promise(function(resolve, reject) {
+    return new Promise(function(resolve) {
       if (!window.indexedDB) { return resolve(null); }
       var req = indexedDB.open(DB_NAME, 1);
       req.onupgradeneeded = function(e) {
@@ -236,14 +244,14 @@ pub const YAV_LOCAL_FIRST_SCRIPT: &str = r#"<script>(function(){
         }
       };
       req.onsuccess = function(e) { resolve(e.target.result); };
-      req.onerror = function(e) { resolve(null); };
+      req.onerror = function() { resolve(null); };
     });
   }
 
   function queueMutation(entity, type, payload) {
     seq++;
     var mut = {
-      id: 'mut_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9),
+      id: genId('mut_'),
       entity: entity,
       mutation_type: type,
       payload: JSON.stringify(payload),
@@ -263,29 +271,44 @@ pub const YAV_LOCAL_FIRST_SCRIPT: &str = r#"<script>(function(){
   }
 
   function triggerSync() {
+    if (syncing) return;
+    syncing = true;
     openDb().then(function(db) {
-      if (!db) return;
+      if (!db) { syncing = false; return; }
       var tx = db.transaction([STORE_NAME], 'readonly');
       var store = tx.objectStore(STORE_NAME);
       var req = store.getAll();
       req.onsuccess = function() {
         var items = req.result || [];
         var pending = items.filter(function(m){ return !m.synced; });
-        if (pending.length === 0) return;
+        if (pending.length === 0) { syncing = false; return; }
 
         var syncUrl = document.body.getAttribute('yav:offline-sync') || '/api/sync';
+        var headers = { 'Content-Type': 'application/json' };
+        var cm = document.querySelector('meta[name="csrf-token"]');
+        var ci = document.querySelector('input[name="_csrf"]');
+        var ct = cm ? cm.getAttribute('content') : (ci ? ci.value : '');
+        if (ct) {
+          try {
+            var target = new URL(syncUrl, window.location.href);
+            if (target.origin === window.location.origin) headers['X-CSRF-Token'] = ct;
+          } catch (_) {}
+        }
+        var clientId = localStorage.getItem('yav_client_id');
+        if (!clientId) {
+          clientId = genId('c_');
+          try { localStorage.setItem('yav_client_id', clientId); } catch (_) {}
+        }
         fetch(syncUrl, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: headers,
           body: JSON.stringify({
-            client_id: localStorage.getItem('yav_client_id') || 'c_' + Math.random().toString(36).substr(2, 9),
+            client_id: clientId,
             last_sync_timestamp: Date.now(),
             mutations: pending
           })
         }).then(function(res) {
-          if (res.ok) {
-            return res.json();
-          }
+          if (res.ok) return res.json();
         }).then(function(data) {
           if (!data || !data.resolutions) return;
           var rwTx = db.transaction([STORE_NAME], 'readwrite');
@@ -295,9 +318,10 @@ pub const YAV_LOCAL_FIRST_SCRIPT: &str = r#"<script>(function(){
               rwStore.delete(r.mutation_id);
             }
           });
-        }).catch(function(err){});
+        }).catch(function(){}).finally(function(){ syncing = false; });
       };
-    });
+      req.onerror = function() { syncing = false; };
+    }).catch(function(){ syncing = false; });
   }
 
   window.addEventListener('online', triggerSync);
@@ -316,7 +340,7 @@ pub const YAV_LOCAL_FIRST_SCRIPT: &str = r#"<script>(function(){
 
       var toast = document.createElement('div');
       toast.className = 'fixed bottom-4 right-4 bg-amber-600 text-white px-4 py-2 rounded-lg shadow-xl text-sm z-50';
-      toast.textContent = 'Enregistré hors ligne. Synchronisation dès reconnexion.';
+      toast.textContent = 'Saved offline. Will sync when back online.';
       document.body.appendChild(toast);
       setTimeout(function(){ toast.remove(); }, 3500);
     }

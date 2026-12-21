@@ -356,17 +356,59 @@ fn is_sqlite_url(db_url: &str) -> bool {
     db_url.starts_with("sqlite:") || db_url.ends_with(".db") || db_url.ends_with(".sqlite")
 }
 
+fn percent_decode_db_component(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn redact_db_url(url: &str) -> String {
+    if let Some((scheme, rest)) = url.split_once("://") {
+        if let Some((_, host)) = rest.rsplit_once('@') {
+            return format!("{scheme}://***@{host}");
+        }
+    }
+    url.split('?').next().unwrap_or(url).to_string()
+}
+
+fn sqlite_url_to_fs_path(db_url: &str) -> String {
+    let stripped = if let Some(rest) = db_url.strip_prefix("sqlite:///") {
+        // Distinguish Windows drive-letter URIs (`sqlite:///C:/...`) from Unix absolute paths (`sqlite:///var/...`).
+        if rest.len() >= 2 && rest.as_bytes()[1] == b':' {
+            rest
+        } else {
+            &db_url["sqlite://".len()..]
+        }
+    } else {
+        db_url
+            .strip_prefix("sqlite://")
+            .or_else(|| db_url.strip_prefix("sqlite:"))
+            .unwrap_or(db_url)
+    };
+    let no_query = stripped.split('?').next().unwrap_or("");
+    percent_decode_db_component(no_query)
+}
+
 #[cfg(feature = "sqlite")]
 fn prepare_sqlite_file_for_url(db_url: &str) -> Result<String, String> {
-    let raw_path = db_url
-        .strip_prefix("sqlite://")
-        .or_else(|| db_url.strip_prefix("sqlite:"))
-        .unwrap_or(db_url)
-        .split('?')
-        .next()
-        .unwrap_or("");
+    let raw_path = sqlite_url_to_fs_path(db_url);
     if raw_path != ":memory:" && !raw_path.is_empty() {
-        let path = Path::new(raw_path);
+        let path = Path::new(&raw_path);
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)
@@ -383,17 +425,18 @@ fn prepare_sqlite_file_for_url(db_url: &str) -> Result<String, String> {
                     format!("Failed to create SQLite database '{}': {e}", path.display())
                 })?;
         }
-        Ok(format!(
-            "sqlite://{}",
-            path.to_string_lossy().replace('\\', "/")
-        ))
+        let normalized = path.to_string_lossy().replace('\\', "/");
+        if normalized.starts_with('/') {
+            Ok(format!("sqlite://{normalized}"))
+        } else if normalized.len() >= 2 && normalized.as_bytes()[1] == b':' {
+            Ok(format!("sqlite:///{normalized}"))
+        } else {
+            Ok(format!("sqlite://{normalized}"))
+        }
     } else {
         Ok("sqlite::memory:".to_string())
     }
 }
-
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
-fn _unused_placeholder() {}
 
 fn execute_sql_against_database(sql: &str) -> Result<(), String> {
     let Some(db_url) = read_database_url() else {
@@ -417,27 +460,32 @@ fn execute_sql_against_database(sql: &str) -> Result<(), String> {
         }
         #[cfg(not(feature = "sqlite"))]
         {
-            let db_path = db_url
-                .strip_prefix("sqlite://")
-                .or_else(|| db_url.strip_prefix("sqlite:"))
-                .unwrap_or(&db_url);
-            let status = std::process::Command::new("sqlite3")
-                .arg(db_path)
-                .arg(sql)
-                .status();
-            match status {
-                Ok(s) if s.success() => {
-                    println!("  🎯 Executed SQL via sqlite3 on '{db_path}'");
-                    Ok(())
-                }
-                Ok(s) => Err(format!(
-                    "sqlite3 returned non-zero exit code: {:?}",
-                    s.code()
-                )),
-                Err(_) => Err(
+            let db_path = sqlite_url_to_fs_path(&db_url);
+            let mut child = std::process::Command::new("sqlite3")
+                .arg(&db_path)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|_| {
                     "sqlite3 binary not found in PATH. Enable `sqlite` feature or install sqlite3."
-                        .to_string(),
-                ),
+                        .to_string()
+                })?;
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                stdin
+                    .write_all(sql.as_bytes())
+                    .map_err(|e| format!("Failed to write SQL to sqlite3 stdin: {e}"))?;
+            }
+            let status = child
+                .wait()
+                .map_err(|e| format!("Failed waiting for sqlite3: {e}"))?;
+            if status.success() {
+                println!("  🎯 Executed SQL via sqlite3 on '{db_path}'");
+                Ok(())
+            } else {
+                Err(format!(
+                    "sqlite3 returned non-zero exit code: {:?}",
+                    status.code()
+                ))
             }
         }
     } else if db_url.starts_with("postgres://") || db_url.starts_with("postgresql://") {
@@ -457,12 +505,12 @@ fn execute_sql_against_database(sql: &str) -> Result<(), String> {
             let mut cmd = std::process::Command::new("psql");
             // Strip embedded credentials from argv so `ps` cannot expose DB passwords.
             if let Some((scheme_rest, host_part)) = db_url.split_once("://") {
-                if let Some((userinfo, authority_and_db)) = host_part.split_once('@') {
+                if let Some((userinfo, authority_and_db)) = host_part.rsplit_once('@') {
                     if let Some((user, pass)) = userinfo.split_once(':') {
-                        cmd.env("PGUSER", user);
-                        cmd.env("PGPASSWORD", pass);
+                        cmd.env("PGUSER", percent_decode_db_component(user));
+                        cmd.env("PGPASSWORD", percent_decode_db_component(pass));
                     } else {
-                        cmd.env("PGUSER", userinfo);
+                        cmd.env("PGUSER", percent_decode_db_component(userinfo));
                     }
                     cmd.arg(format!("{scheme_rest}://{authority_and_db}"));
                 } else {
@@ -471,22 +519,37 @@ fn execute_sql_against_database(sql: &str) -> Result<(), String> {
             } else {
                 cmd.arg(&db_url);
             }
-            let status = cmd.arg("-c").arg(sql).status();
-            match status {
-                Ok(s) if s.success() => {
-                    println!("  🎯 Executed SQL via psql on database");
-                    Ok(())
-                }
-                Ok(s) => Err(format!("psql returned non-zero exit code: {:?}", s.code())),
-                Err(_) => Err(
+            let mut child = cmd
+                .args(["-v", "ON_ERROR_STOP=1", "-f", "-"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|_| {
                     "psql binary not found in PATH. Enable `postgres` feature or install PostgreSQL client tools."
-                        .to_string(),
-                ),
+                        .to_string()
+                })?;
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                stdin
+                    .write_all(sql.as_bytes())
+                    .map_err(|e| format!("Failed to write SQL to psql stdin: {e}"))?;
+            }
+            let status = child
+                .wait()
+                .map_err(|e| format!("Failed waiting for psql: {e}"))?;
+            if status.success() {
+                println!("  🎯 Executed SQL via psql on database");
+                Ok(())
+            } else {
+                Err(format!(
+                    "psql returned non-zero exit code: {:?}",
+                    status.code()
+                ))
             }
         }
     } else {
         Err(format!(
-            "Unsupported DATABASE_URL format: '{db_url}'. Supported formats: sqlite:path, postgres://..., postgresql://..."
+            "Unsupported DATABASE_URL format: '{}'. Supported formats: sqlite:path, postgres://..., postgresql://...",
+            redact_db_url(&db_url)
         ))
     }
 }
@@ -790,14 +853,8 @@ fn introspect_live_sqlite_schema(
 ) {
     use yav_server::adapters::DatabaseAdapter;
 
-    let raw_path = db_url
-        .strip_prefix("sqlite://")
-        .or_else(|| db_url.strip_prefix("sqlite:"))
-        .unwrap_or(db_url)
-        .split('?')
-        .next()
-        .unwrap_or("");
-    if raw_path != ":memory:" && !Path::new(raw_path).is_file() {
+    let raw_path = sqlite_url_to_fs_path(db_url);
+    if raw_path != ":memory:" && !Path::new(&raw_path).is_file() {
         return;
     }
 

@@ -18,7 +18,7 @@
 //! 6. [HTTP Server, File Routing & Reverse Routing](#http-server-file-routing--reverse-routing)
 //! 7. [State, Sessions & Typed Form Validation](#state-sessions--typed-form-validation)
 //! 8. [Real-Time WebSockets Live Swap](#real-time-websockets-live-swap)
-//! 9. [45+ UI Components & Icons](#45-ui-components--icons)
+//! 9. [82+ UI Components & Icons](#82-ui-components--icons)
 //! 10. [SEO, Sitemaps & Static Site Generation](#seo-sitemaps--static-site-generation)
 //! 11. [Interactive API Documentation (OpenAPI / Scalar)](#interactive-api-documentation-openapi--scalar)
 //! 12. [Modules and Prelude](#modules-and-prelude)
@@ -31,7 +31,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! yav = "0.2.0"
+//! yav = "0.2.6"
 //! tokio = { version = "1", features = ["full"] }
 //! ```
 //!

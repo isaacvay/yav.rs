@@ -133,6 +133,9 @@ pub fn minify_css(css: &str) -> String {
                 in_block += 1;
             } else if ch == '}' {
                 in_block = in_block.saturating_sub(1);
+                if out.ends_with(';') {
+                    out.pop();
+                }
             } else if ch == ':'
                 && in_block == 0
                 && prev_space
@@ -156,7 +159,7 @@ pub fn minify_css(css: &str) -> String {
         }
     }
 
-    out.replace(";}", "}")
+    out
 }
 
 fn is_tag_match(preview: &str, tag_name: &str) -> bool {
@@ -175,12 +178,14 @@ pub fn minify_html(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut prev_space = false;
     let mut preserve_depth: usize = 0;
+    let mut rawtext_tag: Option<&'static str> = None;
     let chars: Vec<char> = html.chars().collect();
     let mut i = 0;
 
     while i < chars.len() {
         // Strip HTML comments only outside rawtext/preformatted blocks
         if preserve_depth == 0
+            && rawtext_tag.is_none()
             && i + 3 < chars.len()
             && chars[i] == '<'
             && chars[i + 1] == '!'
@@ -197,7 +202,7 @@ pub fn minify_html(html: &str) -> String {
             continue;
         }
 
-        let was_preserved = preserve_depth > 0;
+        let was_preserved = preserve_depth > 0 || rawtext_tag.is_some();
         let ch = chars[i];
         if !was_preserved && ch.is_whitespace() {
             prev_space = true;
@@ -218,21 +223,27 @@ pub fn minify_html(html: &str) -> String {
                 .collect::<String>()
                 .to_ascii_lowercase();
 
-            if let Some(rest) = tag_preview.strip_prefix("</") {
+            if let Some(active_raw) = rawtext_tag {
+                if let Some(rest) = tag_preview.strip_prefix("</") {
+                    if is_tag_match(rest, active_raw) {
+                        rawtext_tag = None;
+                    }
+                }
+            } else if let Some(rest) = tag_preview.strip_prefix("</") {
                 if is_tag_match(rest, "pre")
                     || is_tag_match(rest, "code")
                     || is_tag_match(rest, "textarea")
-                    || is_tag_match(rest, "script")
-                    || is_tag_match(rest, "style")
                 {
                     preserve_depth = preserve_depth.saturating_sub(1);
                 }
             } else if let Some(rest) = tag_preview.strip_prefix('<') {
-                if is_tag_match(rest, "pre")
+                if is_tag_match(rest, "script") {
+                    rawtext_tag = Some("script");
+                } else if is_tag_match(rest, "style") {
+                    rawtext_tag = Some("style");
+                } else if is_tag_match(rest, "pre")
                     || is_tag_match(rest, "code")
                     || is_tag_match(rest, "textarea")
-                    || is_tag_match(rest, "script")
-                    || is_tag_match(rest, "style")
                 {
                     preserve_depth += 1;
                 }

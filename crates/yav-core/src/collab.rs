@@ -304,8 +304,10 @@ impl LexoRank {
                         }
                         return prefix;
                     }
-                    // Adjacent strings ("a" and "a0...0"): append '0' beyond n to mark minimum boundary fallback
-                    return format!("{n}0");
+                    // Degenerate adjacent strings ("a" vs "a0...0"): no strictly intermediate
+                    // string exists in ALPHABET order since '0' is the minimum symbol; return `p`
+                    // rather than `format!("{n}0")` which would exceed `next`.
+                    return p.to_string();
                 }
 
                 // Case 2: Diverge at index `i` with `p_bytes[i] < n_bytes[i]`

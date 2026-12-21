@@ -272,8 +272,25 @@ impl FederationGateway {
         self
     }
 
-    /// Refuse to proxy unless the upstream host is explicitly allowlisted.
+    /// Refuse to proxy unless the upstream host is explicitly allowlisted and uses http(s).
     fn ensure_host_allowed(&self, url: &str) -> Result<(), FederationError> {
+        let lower_url = url.to_ascii_lowercase();
+        if !lower_url.starts_with("http://") && !lower_url.starts_with("https://") {
+            return Err(FederationError::HostNotAllowed(
+                "upstream URL must use http:// or https://".to_string(),
+            ));
+        }
+        if let Some(after_scheme) = url.split_once("://").map(|(_, r)| r) {
+            let authority = after_scheme
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or_default();
+            if authority.contains('@') {
+                return Err(FederationError::HostNotAllowed(
+                    "userinfo is not permitted in upstream URL".to_string(),
+                ));
+            }
+        }
         let host = extract_host(url).unwrap_or_default();
         if self.allowed_upstream_hosts.is_empty() {
             return Err(FederationError::HostNotAllowed(format!(
@@ -310,7 +327,7 @@ impl FederationGateway {
         })
     }
 
-    /// Compute target upstream URL for a request path.
+    /// Compute target upstream URL for a request path (normalizing away traversal segments).
     pub fn target_url(&self, route: &FederationRoute, request_path: &str) -> String {
         let base = route.upstream_url.trim_end_matches('/');
         let path = if route.strip_prefix {
@@ -320,8 +337,23 @@ impl FederationGateway {
         } else {
             request_path
         };
-        let clean_path = if path.starts_with('/') { path } else { "/" };
-        format!("{base}{clean_path}")
+        let (path_only, query) = match path.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (path, None),
+        };
+        let safe_segs: Vec<&str> = path_only
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+            .collect();
+        let clean_path = if safe_segs.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", safe_segs.join("/"))
+        };
+        match query {
+            Some(q) if !q.is_empty() => format!("{base}{clean_path}?{q}"),
+            _ => format!("{base}{clean_path}"),
+        }
     }
 
     /// Seamlessly stitch an upstream microservice HTML fragment into a parent
@@ -361,7 +393,8 @@ impl FederationGateway {
             return out;
         }
 
-        format!("{parent_shell}\n<!-- Appended Federated Slot: {slot_name} -->\n{fragment}")
+        let safe_slot = yav_core::escape_html(slot_name).replace("--", "- -");
+        format!("{parent_shell}\n<!-- Appended Federated Slot: {safe_slot} -->\n{fragment}")
     }
 
     /// Merge deduplicated safe `<head>` `<link>`/`<meta>` tags from upstream documents
@@ -372,16 +405,28 @@ impl FederationGateway {
         let mut extra_head = Vec::new();
         let mut out = parent_shell.to_string();
 
+        fn has_inline_event_attr(tag_lower: &str) -> bool {
+            tag_lower
+                .split(|c: char| c.is_ascii_whitespace() || c == '<' || c == '>' || c == '/')
+                .any(|tok| {
+                    tok.split_once('=')
+                        .is_some_and(|(name, _)| name.starts_with("on") && name.len() > 2)
+                })
+        }
+
         for (slot_name, full_doc) in slots {
             let (head, body) = Self::parse_upstream_document(full_doc);
             for raw_line in head.lines() {
                 let t = raw_line.trim();
                 let lower = t.to_ascii_lowercase();
-                if (lower.starts_with("<link ") || lower.starts_with("<meta "))
+                let is_safe_head_tag = (lower.starts_with("<link ") || lower.starts_with("<meta "))
                     && !lower.contains("javascript:")
-                    && !lower.contains("on")
-                    && seen_head_lines.insert(t.to_string())
-                {
+                    && !lower.contains("vbscript:")
+                    && !lower.contains("http-equiv")
+                    && !lower.contains("rel=\"import\"")
+                    && !lower.contains("rel='import'")
+                    && !has_inline_event_attr(&lower);
+                if is_safe_head_tag && seen_head_lines.insert(t.to_string()) {
                     extra_head.push(t.to_string());
                 }
             }
@@ -467,16 +512,13 @@ impl FederationGateway {
                 .expect("failed to build federation reqwest client")
         });
 
-        let req_method = method.to_ascii_uppercase();
-        let mut builder = match req_method.as_str() {
-            "GET" => client.get(&target_url),
-            "POST" => client.post(&target_url),
-            "PUT" => client.put(&target_url),
-            "DELETE" => client.delete(&target_url),
-            "PATCH" => client.patch(&target_url),
-            _ => client.get(&target_url),
-        }
-        .timeout(Duration::from_secs(timeout_secs));
+        let req_method = reqwest::Method::from_bytes(method.trim().to_ascii_uppercase().as_bytes())
+            .map_err(|_| {
+                FederationError::UpstreamError(format!("Invalid HTTP method: {method}"))
+            })?;
+        let mut builder = client
+            .request(req_method, &target_url)
+            .timeout(Duration::from_secs(timeout_secs));
 
         if route.forward_auth {
             if let Some(cookie) = cookie_header {
@@ -491,7 +533,7 @@ impl FederationGateway {
             builder = builder.body(b.to_vec());
         }
 
-        let resp = builder.send().await.map_err(|e| {
+        let mut resp = builder.send().await.map_err(|e| {
             if e.is_timeout() {
                 FederationError::Timeout
             } else {
@@ -506,10 +548,21 @@ impl FederationGateway {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("text/html")
             .to_string();
-        let resp_body = resp
-            .text()
+        const MAX_UPSTREAM_BODY_BYTES: usize = 8 * 1024 * 1024;
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| FederationError::UpstreamError(e.to_string()))?;
+            .map_err(|e| FederationError::UpstreamError(e.to_string()))?
+        {
+            if buf.len().saturating_add(chunk.len()) > MAX_UPSTREAM_BODY_BYTES {
+                return Err(FederationError::UpstreamError(
+                    "Upstream response exceeded 8 MB limit".to_string(),
+                ));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let resp_body = String::from_utf8_lossy(&buf).into_owned();
 
         Ok(ProxyResult {
             status,

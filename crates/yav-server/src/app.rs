@@ -678,8 +678,9 @@ impl YavApp {
     /// directory exists on disk.
     /// Falls back to default settings (host: `127.0.0.1`, port: `3000`) if
     /// no config file is found.
-    #[must_use]
-    pub fn new() -> Self {
+    /// Create a new `YavApp` instance, returning an explicit error instead of panicking
+    /// if `package.yavml` / `yav.toml` exists on disk and fails to parse.
+    pub fn try_new() -> Result<Self, String> {
         let manifest = match PackageYav::discover() {
             Ok(m) => m,
             Err(e) => {
@@ -689,8 +690,9 @@ impl YavApp {
                 if !path_yavml.exists() && !path_yav.exists() && !path_toml.exists() {
                     PackageYav::default()
                 } else {
-                    eprintln!("\n\x1b[1;31m❌ [YavApp] Fatal configuration error in package.yavml:\x1b[0m\n  {e}\n");
-                    panic!("Failed to initialize YavApp: error in package.yavml: {e}");
+                    return Err(format!(
+                        "Failed to initialize YavApp: error in package.yavml: {e}"
+                    ));
                 }
             }
         };
@@ -717,7 +719,7 @@ impl YavApp {
             None
         };
 
-        Self {
+        Ok(Self {
             routes: Vec::new(),
             static_dir,
             port,
@@ -743,7 +745,15 @@ impl YavApp {
             plugins: crate::plugin::PluginRegistry::new(),
             site_seo: None,
             static_paths: BTreeMap::new(),
-        }
+        })
+    }
+
+    #[must_use]
+    pub fn new() -> Self {
+        Self::try_new().unwrap_or_else(|e| {
+            eprintln!("\n\x1b[1;31m❌ [YavApp] Fatal configuration error:\x1b[0m\n  {e}\n");
+            panic!("{e}");
+        })
     }
 
     /// Configure application-wide SEO defaults (`canonical`, OpenGraph, Twitter Cards, Schema.org, verification).
@@ -1032,6 +1042,11 @@ impl YavApp {
             static_paths: BTreeMap::new(),
         };
         let configured = configure(sub);
+        let group_auth = configured.auth_config.map(Arc::new);
+        let group_limiter = group_auth.as_ref().and_then(|cfg| {
+            cfg.per_user_rate_limit
+                .map(|limit| Arc::new(crate::auth::UserRateLimiter::new(limit)))
+        });
         for mut r in configured.routes {
             let clean_path = r.path.trim_start_matches('/');
             r.path = if clean_path.is_empty() {
@@ -1039,6 +1054,42 @@ impl YavApp {
             } else {
                 format!("/{raw_prefix}/{clean_path}")
             };
+            if let Some(ref auth_cfg) = group_auth {
+                let auth_cfg = Arc::clone(auth_cfg);
+                let user_limiter = group_limiter.clone();
+                let inner_handler = r.handler;
+                r.handler = BoxedHandler(Arc::new(move |mut req: Request| {
+                    let auth_cfg = Arc::clone(&auth_cfg);
+                    let user_limiter = user_limiter.clone();
+                    let inner_handler = inner_handler.clone();
+                    Box::pin(async move {
+                        let path = req.uri().path().to_string();
+                        if !auth_cfg.is_public_path(&path) {
+                            let session_opt =
+                                req.extensions().get::<crate::session::Session>().cloned();
+                            match auth_cfg.extract_user(req.headers(), session_opt.as_ref()) {
+                                Some(user) => {
+                                    if let Some(ref limiter) = user_limiter {
+                                        if !limiter.check_and_record(&user.id) {
+                                            return axum::http::StatusCode::TOO_MANY_REQUESTS
+                                                .into_response();
+                                        }
+                                    }
+                                    req.extensions_mut().insert(user);
+                                }
+                                None => {
+                                    return if let Some(ref login_url) = auth_cfg.login_redirect {
+                                        axum::response::Redirect::to(login_url).into_response()
+                                    } else {
+                                        axum::http::StatusCode::UNAUTHORIZED.into_response()
+                                    };
+                                }
+                            }
+                        }
+                        inner_handler.call(req).await
+                    })
+                }));
+            }
             self.routes.push(r);
         }
         for (pat, provider) in configured.static_paths {
@@ -1297,9 +1348,11 @@ impl YavApp {
     ) -> Self {
         let inner = handler.into_boxed_handler();
         let cache = self.ssr_cache.clone();
+        let revalidate_sem = Arc::new(tokio::sync::Semaphore::new(32));
         let cached_handler = BoxedHandler(Arc::new(move |req: Request| {
             let inner = inner.clone();
             let cache = cache.clone();
+            let revalidate_sem = Arc::clone(&revalidate_sem);
             let tags = tags.clone();
             let ttl = policy.ttl;
             let stale_while_revalidate = policy.stale_while_revalidate;
@@ -1317,11 +1370,22 @@ impl YavApp {
                 }
 
                 let session_ref = req.extensions().get::<crate::session::Session>().cloned();
+                // Normalize Accept-Language to primary subtag (bounded) to avoid cache-key DoS.
                 let lang = req
                     .headers()
                     .get(axum::http::header::ACCEPT_LANGUAGE)
                     .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
+                    .and_then(|raw| raw.split(',').next())
+                    .and_then(|tok| tok.split(';').next())
+                    .map(|s| {
+                        s.trim()
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                            .take(16)
+                            .collect::<String>()
+                            .to_ascii_lowercase()
+                    })
+                    .unwrap_or_default();
                 let is_hx = req.headers().get("HX-Request").is_some();
                 let path_and_query = match req.uri().query() {
                     Some(q) if !q.is_empty() => format!("{}?{}", req.uri().path(), q),
@@ -1339,55 +1403,61 @@ impl YavApp {
                         return entry.into_response_with_status("HIT", ttl);
                     }
                     if stale_while_revalidate && cache.try_begin_revalidation(&cache_key) {
-                        struct RevalidationGuard {
-                            cache: crate::cache::SsrCache,
-                            key: String,
-                            committed: bool,
-                        }
-                        impl Drop for RevalidationGuard {
-                            fn drop(&mut self) {
-                                if !self.committed {
-                                    self.cache.cancel_revalidation(&self.key);
+                        if let Ok(permit) = Arc::clone(&revalidate_sem).try_acquire_owned() {
+                            struct RevalidationGuard {
+                                cache: crate::cache::SsrCache,
+                                key: String,
+                                committed: bool,
+                            }
+                            impl Drop for RevalidationGuard {
+                                fn drop(&mut self) {
+                                    if !self.committed {
+                                        self.cache.cancel_revalidation(&self.key);
+                                    }
                                 }
                             }
-                        }
 
-                        let bg_cache = cache.clone();
-                        let bg_inner = inner.clone();
-                        let bg_key = cache_key.clone();
-                        let bg_tags = bg_tags.clone();
-                        let mut bg_req = Request::builder()
-                            .method(Method::GET)
-                            .uri(req.uri().clone())
-                            .body(axum::body::Body::empty())
-                            .unwrap_or_else(|_| Request::new(axum::body::Body::empty()));
-                        *bg_req.headers_mut() = req.headers().clone();
-                        let mut bg_ext = req.extensions().clone();
-                        bg_ext.remove::<crate::session::Session>();
-                        *bg_req.extensions_mut() = bg_ext;
-                        tokio::spawn(async move {
-                            let mut guard = RevalidationGuard {
-                                cache: bg_cache.clone(),
-                                key: bg_key.clone(),
-                                committed: false,
-                            };
-                            let resp = bg_inner.call(bg_req).await;
-                            let status = resp.status();
-                            if status.is_success()
-                                && !resp.headers().contains_key(axum::http::header::SET_COOKIE)
-                            {
-                                let headers = resp.headers().clone();
-                                if let Ok(bytes) =
-                                    axum::body::to_bytes(resp.into_body(), 16 * 1024 * 1024).await
+                            let bg_cache = cache.clone();
+                            let bg_inner = inner.clone();
+                            let bg_key = cache_key.clone();
+                            let bg_tags = bg_tags.clone();
+                            let mut bg_req = Request::builder()
+                                .method(Method::GET)
+                                .uri(req.uri().clone())
+                                .body(axum::body::Body::empty())
+                                .unwrap_or_else(|_| Request::new(axum::body::Body::empty()));
+                            *bg_req.headers_mut() = req.headers().clone();
+                            let mut bg_ext = req.extensions().clone();
+                            bg_ext.remove::<crate::session::Session>();
+                            *bg_req.extensions_mut() = bg_ext;
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let mut guard = RevalidationGuard {
+                                    cache: bg_cache.clone(),
+                                    key: bg_key.clone(),
+                                    committed: false,
+                                };
+                                let resp = bg_inner.call(bg_req).await;
+                                let status = resp.status();
+                                if status.is_success()
+                                    && !resp.headers().contains_key(axum::http::header::SET_COOKIE)
                                 {
-                                    let entry = crate::cache::CacheEntry::from_response(
-                                        status, &headers, bytes,
-                                    );
-                                    bg_cache.insert_with_tags(bg_key, entry, bg_tags);
-                                    guard.committed = true;
+                                    let headers = resp.headers().clone();
+                                    if let Ok(bytes) =
+                                        axum::body::to_bytes(resp.into_body(), 16 * 1024 * 1024)
+                                            .await
+                                    {
+                                        let entry = crate::cache::CacheEntry::from_response(
+                                            status, &headers, bytes,
+                                        );
+                                        bg_cache.insert_with_tags(bg_key, entry, bg_tags);
+                                        guard.committed = true;
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        } else {
+                            cache.cancel_revalidation(&cache_key);
+                        }
                         return entry.into_response_with_status("STALE", ttl);
                     }
                 }
@@ -1633,7 +1703,7 @@ impl YavApp {
                             req.extensions_mut()
                                 .insert(crate::action::RouteParams(params_map));
 
-                            let (mut effective_method, mut req) =
+                            let (effective_method, mut req) =
                                 resolve_post_method_override(req).await;
                             if effective_method != Method::POST {
                                 *req.method_mut() = effective_method.clone();
@@ -1646,8 +1716,6 @@ impl YavApp {
                             }
 
                             // Method not allowed on this route
-                            effective_method = Method::POST;
-                            let _ = effective_method;
                             let allow_list = all_handlers
                                 .iter()
                                 .map(|(m, _)| m.as_str())
@@ -1685,7 +1753,10 @@ impl YavApp {
                 if let Some(ref dir) = static_dir {
                     let path = req.uri().path();
                     if let Ok(file_path) = crate::static_files::resolve_static_path(dir, path) {
-                        if file_path.is_file() {
+                        if tokio::fs::metadata(&file_path)
+                            .await
+                            .is_ok_and(|m| m.is_file())
+                        {
                             if req.method() != axum::http::Method::GET
                                 && req.method() != axum::http::Method::HEAD
                             {
@@ -1727,36 +1798,23 @@ impl YavApp {
 
         // Layer ordering in Axum wraps bottom-to-top (last added runs outermost).
         // Order from innermost (closest to handlers) -> outermost:
-        //   csrf -> session -> etag -> security_headers -> body_limit
+        //   csrf -> auth -> plugins -> session -> etag -> security_headers -> body_limit
         //   -> compression -> rate_limit -> request_logger -> cors
         //   -> custom extensions -> global state extensions -> otel.
         let secret = self
             .session_secret
-            .or_else(|| {
-                std::env::var("SESSION_SECRET")
-                    .or_else(|_| std::env::var("YAV_SECRET"))
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| crate::session::SessionSecret::new(s.into_bytes()))
-            })
+            .filter(|s| !s.as_bytes().is_empty())
             .unwrap_or_else(|| {
-                let mut bytes = [0u8; 32];
-                if getrandom::getrandom(&mut bytes).is_ok() {
-                    tracing::warn!(
-                        "SESSION_SECRET is not set: using an ephemeral random secret. \
-                         Sessions will be invalidated on every restart. Set SESSION_SECRET \
-                         (at least 32 bytes) for persistent sessions."
-                    );
-                    crate::session::SessionSecret::new(bytes.to_vec())
-                } else if crate::session::is_production_mode() {
-                    panic!(
-                        "FATAL: SESSION_SECRET must be set when the system CSPRNG is unavailable \
-                         in production mode."
-                    );
-                } else {
-                    crate::session::SessionSecret::new(crate::session::DEFAULT_DEV_SESSION_SECRET)
-                }
+                crate::session::SessionSecret::new(crate::session::fallback_secret_bytes())
             });
+
+        if self.csrf.enabled {
+            router = router
+                .layer(axum::middleware::from_fn(
+                    crate::middleware::csrf_middleware,
+                ))
+                .layer(axum::Extension(self.csrf.clone()));
+        }
 
         if let Some(auth_cfg) = self.auth_config {
             let auth_cfg = Arc::new(auth_cfg);
@@ -1787,7 +1845,7 @@ impl YavApp {
                             }
                             None => {
                                 if let Some(ref login_url) = auth_cfg.login_redirect {
-                                    axum::response::Redirect::temporary(login_url).into_response()
+                                    axum::response::Redirect::to(login_url).into_response()
                                 } else {
                                     axum::http::StatusCode::UNAUTHORIZED.into_response()
                                 }
@@ -1822,13 +1880,6 @@ impl YavApp {
             ));
         }
 
-        if self.csrf.enabled {
-            router = router
-                .layer(axum::middleware::from_fn(
-                    crate::middleware::csrf_middleware,
-                ))
-                .layer(axum::Extension(self.csrf.clone()));
-        }
         router = router
             .layer(axum::middleware::from_fn(
                 crate::session::session_middleware,
@@ -1842,10 +1893,17 @@ impl YavApp {
 
         router = router
             .layer(axum::middleware::from_fn(security_headers_middleware))
-            .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024));
+            .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024));
 
         if self.compression {
-            router = router.layer(tower_http::compression::CompressionLayer::new());
+            use tower_http::compression::predicate::{
+                DefaultPredicate, NotForContentType, Predicate,
+            };
+            // Skip compressing text/html responses to mitigate BREACH side-channel
+            // leaks when HTML pages embed per-session CSRF tokens.
+            let predicate = DefaultPredicate::new().and(NotForContentType::const_new("text/html"));
+            router = router
+                .layer(tower_http::compression::CompressionLayer::new().compress_when(predicate));
         }
 
         if let Some(ref limiter) = self.rate_limiter {
@@ -1859,6 +1917,13 @@ impl YavApp {
         router = router.layer(axum::middleware::from_fn(request_logger_middleware));
 
         if self.cors {
+            let allowed_headers = [
+                axum::http::header::CONTENT_TYPE,
+                axum::http::header::AUTHORIZATION,
+                axum::http::header::ACCEPT,
+                axum::http::header::HeaderName::from_static("x-csrf-token"),
+                axum::http::header::HeaderName::from_static("x-yav-request"),
+            ];
             if self.cors_origins.is_empty() {
                 if crate::session::is_production_mode() {
                     tracing::warn!(
@@ -1874,11 +1939,7 @@ impl YavApp {
                                 Method::PATCH,
                                 Method::OPTIONS,
                             ])
-                            .allow_headers([
-                                axum::http::header::CONTENT_TYPE,
-                                axum::http::header::AUTHORIZATION,
-                                axum::http::header::ACCEPT,
-                            ]),
+                            .allow_headers(allowed_headers),
                     );
                 } else {
                     router = router.layer(tower_http::cors::CorsLayer::permissive());
@@ -1899,11 +1960,7 @@ impl YavApp {
                         Method::PATCH,
                         Method::OPTIONS,
                     ])
-                    .allow_headers([
-                        axum::http::header::CONTENT_TYPE,
-                        axum::http::header::AUTHORIZATION,
-                        axum::http::header::ACCEPT,
-                    ]);
+                    .allow_headers(allowed_headers);
                 router = router.layer(cors_layer);
             }
         }
@@ -2505,7 +2562,10 @@ async fn resolve_post_method_override(req: Request) -> (Method, Request) {
         .headers()
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .map(|ct| ct.starts_with("application/x-www-form-urlencoded"))
+        .map(|ct| {
+            ct.to_ascii_lowercase()
+                .starts_with("application/x-www-form-urlencoded")
+        })
         .unwrap_or(false);
 
     if is_form {

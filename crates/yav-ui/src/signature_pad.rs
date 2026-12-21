@@ -84,8 +84,10 @@ impl SignaturePad {
     }
 }
 
-impl Component for SignaturePad {
-    fn render(&self) -> Node {
+impl SignaturePad {
+    /// Render the signature pad with an optional CSP nonce on its inline `<script>`.
+    #[must_use]
+    pub fn render_with_nonce(&self, nonce: Option<&str>) -> Node {
         let root_class = merge_classes(&[
             "yav-signature-pad flex flex-col gap-2 p-3 bg-slate-900 border border-slate-800 rounded-xl shadow-lg max-w-lg w-full",
             &self.class,
@@ -115,9 +117,23 @@ impl Component for SignaturePad {
                 "class",
                 "yav-sig-clear px-2 py-0.5 text-xs text-slate-400 hover:text-slate-200 transition-colors",
             )
-            .child("Effacer");
-        header = header.child(clear_btn);
+            .child("Clear");
+        let undo_btn = Element::new("button")
+            .attr("type", "button")
+            .attr(
+                "class",
+                "yav-sig-undo px-2 py-0.5 text-xs text-slate-400 hover:text-slate-200 transition-colors",
+            )
+            .child("Undo");
+        header = header.child(
+            Element::new("div")
+                .attr("class", "flex items-center gap-1")
+                .child(undo_btn)
+                .child(clear_btn),
+        );
 
+        let safe_bg =
+            yav_core::escape_style(&format!("background-color: {};", self.background_color));
         let canvas = Element::new("canvas")
             .attr("id", format!("{}_canvas", self.id))
             .attr(
@@ -126,10 +142,7 @@ impl Component for SignaturePad {
             )
             .attr("width", self.width.to_string())
             .attr("height", self.height.to_string())
-            .attr(
-                "style",
-                format!("background-color: {};", self.background_color),
-            );
+            .attr("style", safe_bg);
 
         let hidden_input = Element::new("input")
             .attr("type", "hidden")
@@ -137,6 +150,8 @@ impl Component for SignaturePad {
             .attr("id", format!("{}_data", self.id))
             .attr("class", "yav-sig-data");
 
+        let safe_id_js = yav_core::escape_js_str(&self.id);
+        let safe_pen_js = yav_core::escape_js_str(&self.pen_color);
         let script = format!(
             r##"(function(){{
 const root = document.getElementById('{id}');
@@ -144,12 +159,14 @@ if (!root) return;
 
 const canvas = root.querySelector('.yav-sig-canvas');
 const clearBtn = root.querySelector('.yav-sig-clear');
+const undoBtn = root.querySelector('.yav-sig-undo');
 const dataInput = root.querySelector('.yav-sig-data');
 if (!canvas) return;
 
 const ctx = canvas.getContext('2d');
 let isDrawing = false;
 let hasSigned = false;
+const history = [];
 
 ctx.strokeStyle = '{pen_color}';
 ctx.lineWidth = {pen_width};
@@ -158,15 +175,18 @@ ctx.lineJoin = 'round';
 
 function getPos(e) {{
   const rect = canvas.getBoundingClientRect();
-  const clientX = e.touches ? e.touches[0].clientX : e.clientX;
-  const clientY = e.touches ? e.touches[0].clientY : e.clientY;
-  return [clientX - rect.left, clientY - rect.top];
+  const scaleX = canvas.width / (rect.width || 1);
+  const scaleY = canvas.height / (rect.height || 1);
+  return [(e.clientX - rect.left) * scaleX, (e.clientY - rect.top) * scaleY];
 }}
 
 function start(e) {{
   e.preventDefault();
+  if (history.length > 30) history.shift();
+  history.push(canvas.toDataURL('image/png'));
   isDrawing = true;
   hasSigned = true;
+  if (canvas.setPointerCapture) canvas.setPointerCapture(e.pointerId);
   const [x, y] = getPos(e);
   ctx.beginPath();
   ctx.moveTo(x, y);
@@ -188,24 +208,46 @@ function stop() {{
   }}
 }}
 
-canvas.addEventListener('mousedown', start);
-canvas.addEventListener('mousemove', move);
-window.addEventListener('mouseup', stop);
+canvas.addEventListener('pointerdown', start);
+canvas.addEventListener('pointermove', move);
+canvas.addEventListener('pointerup', stop);
+canvas.addEventListener('pointercancel', stop);
 
-canvas.addEventListener('touchstart', start, {{ passive: false }});
-canvas.addEventListener('touchmove', move, {{ passive: false }});
-window.addEventListener('touchend', stop);
+if (undoBtn) {{
+  undoBtn.addEventListener('click', () => {{
+    const prev = history.pop();
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (!prev) {{
+      hasSigned = false;
+      if (dataInput) dataInput.value = '';
+      return;
+    }}
+    const img = new Image();
+    img.onload = () => {{
+      ctx.drawImage(img, 0, 0);
+      if (dataInput) dataInput.value = history.length ? canvas.toDataURL('image/png') : '';
+      hasSigned = history.length > 0;
+    }};
+    img.src = prev;
+  }});
+}}
 
 clearBtn.addEventListener('click', () => {{
+  history.length = 0;
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   hasSigned = false;
   if (dataInput) dataInput.value = '';
 }});
 }})();"##,
-            id = escape_html(&self.id),
-            pen_color = escape_html(&self.pen_color),
+            id = safe_id_js,
+            pen_color = safe_pen_js,
             pen_width = self.pen_width,
         );
+
+        let mut script_el = Element::new("script").child(Node::raw(script));
+        if let Some(n) = nonce.filter(|s| !s.is_empty()) {
+            script_el = script_el.attr("nonce", n);
+        }
 
         let container = Element::new("div")
             .attr("id", &self.id)
@@ -213,9 +255,15 @@ clearBtn.addEventListener('click', () => {{
             .child(header)
             .child(canvas)
             .child(hidden_input)
-            .child(Element::new("script").child(script));
+            .child(script_el);
 
         Node::Element(container)
+    }
+}
+
+impl Component for SignaturePad {
+    fn render(&self) -> Node {
+        self.render_with_nonce(None)
     }
 }
 

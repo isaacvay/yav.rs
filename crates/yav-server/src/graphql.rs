@@ -238,12 +238,31 @@ impl GraphQlSchema {
         } else {
             op_trimmed
         };
-        let expanded_body = expand_fragments(body_str, &fragments);
+        let expanded_body = match expand_fragments_checked(body_str, &fragments) {
+            Ok(s) => s,
+            Err(msg) => {
+                return GraphQlResponse {
+                    data: None,
+                    errors: Some(vec![GraphQlError { message: msg }]),
+                };
+            }
+        };
 
         let mut data_map = serde_json::Map::new();
         let mut errors = Vec::new();
+        const MAX_TOP_LEVEL_FIELDS: usize = 64;
 
-        for line in split_top_level_fields(&expanded_body) {
+        let top_fields = split_top_level_fields(&expanded_body);
+        if top_fields.len() > MAX_TOP_LEVEL_FIELDS {
+            return GraphQlResponse {
+                data: None,
+                errors: Some(vec![GraphQlError {
+                    message: format!("Query exceeds maximum field count ({MAX_TOP_LEVEL_FIELDS})"),
+                }]),
+            };
+        }
+
+        for line in top_fields {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -273,7 +292,7 @@ impl GraphQlSchema {
                     match resolver(args) {
                         Ok(val) => {
                             let projected = if let Some(nb) = nested_body {
-                                project_selection_set(val, nb, variables, &fragments)
+                                project_selection_set(val, nb, variables, &fragments, 0)
                             } else {
                                 val
                             };
@@ -452,7 +471,31 @@ fn split_top_level_args(args_str: &str) -> Vec<&str> {
     parts
 }
 
-fn expand_fragments(body: &str, fragments: &HashMap<String, String>) -> String {
+const MAX_FRAGMENT_DEPTH: usize = 16;
+const MAX_FRAGMENT_EXPANSIONS: usize = 64;
+const MAX_SELECTION_DEPTH: usize = 12;
+
+fn expand_fragments_checked(
+    body: &str,
+    fragments: &HashMap<String, String>,
+) -> Result<String, String> {
+    let mut visited = std::collections::HashSet::new();
+    let mut expansions = 0usize;
+    expand_fragments_inner(body, fragments, &mut visited, 0, &mut expansions)
+}
+
+fn expand_fragments_inner(
+    body: &str,
+    fragments: &HashMap<String, String>,
+    stack: &mut std::collections::HashSet<String>,
+    depth: usize,
+    expansions: &mut usize,
+) -> Result<String, String> {
+    if depth > MAX_FRAGMENT_DEPTH {
+        return Err(format!(
+            "Fragment nesting exceeds maximum depth ({MAX_FRAGMENT_DEPTH})"
+        ));
+    }
     let mut out = String::with_capacity(body.len());
     let mut i = 0;
     let bytes = body.as_bytes();
@@ -468,7 +511,26 @@ fn expand_fragments(body: &str, fragments: &HashMap<String, String>) -> String {
                 if name_len > 0 {
                     let frag_name = &trimmed[..name_len];
                     if let Some(frag_body) = fragments.get(frag_name) {
-                        out.push_str(frag_body);
+                        *expansions += 1;
+                        if *expansions > MAX_FRAGMENT_EXPANSIONS {
+                            return Err(format!(
+                                "Fragment expansion limit exceeded ({MAX_FRAGMENT_EXPANSIONS})"
+                            ));
+                        }
+                        if !stack.insert(frag_name.to_string()) {
+                            return Err(format!(
+                                "Circular fragment spread detected: '{frag_name}'"
+                            ));
+                        }
+                        let expanded = expand_fragments_inner(
+                            frag_body,
+                            fragments,
+                            stack,
+                            depth + 1,
+                            expansions,
+                        )?;
+                        stack.remove(frag_name);
+                        out.push_str(&expanded);
                         let consumed = (after.len() - trimmed.len()) + name_len;
                         i += 3 + consumed;
                         continue;
@@ -480,7 +542,11 @@ fn expand_fragments(body: &str, fragments: &HashMap<String, String>) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    Ok(out)
+}
+
+fn expand_fragments(body: &str, fragments: &HashMap<String, String>) -> String {
+    expand_fragments_checked(body, fragments).unwrap_or_default()
 }
 
 fn project_selection_set(
@@ -488,12 +554,18 @@ fn project_selection_set(
     selection_body: &str,
     variables: Option<&HashMap<String, Value>>,
     fragments: &HashMap<String, String>,
+    depth: usize,
 ) -> Value {
+    if depth >= MAX_SELECTION_DEPTH {
+        return Value::Null;
+    }
     match val {
         Value::Array(items) => Value::Array(
             items
                 .into_iter()
-                .map(|item| project_selection_set(item, selection_body, variables, fragments))
+                .map(|item| {
+                    project_selection_set(item, selection_body, variables, fragments, depth + 1)
+                })
                 .collect(),
         ),
         Value::Object(obj) => {
@@ -510,7 +582,7 @@ fn project_selection_set(
                 let (out_key, target_field, _, nested_body) = parse_field_full(sub);
                 if let Some(child_val) = obj.get(&target_field).cloned() {
                     let final_val = if let Some(nb) = nested_body {
-                        project_selection_set(child_val, nb, variables, fragments)
+                        project_selection_set(child_val, nb, variables, fragments, depth + 1)
                     } else {
                         child_val
                     };
@@ -683,11 +755,18 @@ pub fn graphiql_html(endpoint: &str) -> String {
       var out = document.getElementById('output');
       out.textContent = 'Executing...';
       try {{
+        var hdrs = {{ 'Content-Type': 'application/json' }};
+        var csrfMeta = document.querySelector('meta[name="csrf-token"]');
+        if (csrfMeta && csrfMeta.content) hdrs['X-CSRF-Token'] = csrfMeta.content;
         var res = await fetch({endpoint_js}, {{
           method: 'POST',
-          headers: {{ 'Content-Type': 'application/json' }},
+          headers: hdrs,
           body: JSON.stringify({{ query: q }})
         }});
+        if (!res.ok) {{
+          out.textContent = 'HTTP Error ' + res.status;
+          return;
+        }}
         var json = await res.json();
         out.textContent = JSON.stringify(json, null, 2);
       }} catch(err) {{
@@ -725,6 +804,7 @@ pub async fn graphql_handler_at(
         Err(_) => {
             return Response::builder()
                 .status(StatusCode::BAD_REQUEST)
+                .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     r#"{"errors":[{"message":"Invalid request body"}]}"#,
                 ))
@@ -737,6 +817,7 @@ pub async fn graphql_handler_at(
         Err(_) => {
             return Response::builder()
                 .status(StatusCode::BAD_REQUEST)
+                .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     r#"{"errors":[{"message":"Malformed JSON GraphQL payload"}]}"#,
                 ))
@@ -752,9 +833,16 @@ pub async fn graphql_handler_at(
                 tokio::spawn(async move {
                     let mut rx = sub.receiver;
                     let mut seq = 0u64;
-                    while let Some(val) = rx.recv().await {
+                    loop {
+                        let val = tokio::select! {
+                            _ = tx.closed() => break,
+                            maybe = rx.recv() => match maybe {
+                                Some(v) => v,
+                                None => break,
+                            }
+                        };
                         let projected = if let Some(ref nb) = sub.selection_body {
-                            project_selection_set(val, nb, vars.as_ref(), &sub.fragments)
+                            project_selection_set(val, nb, vars.as_ref(), &sub.fragments, 0)
                         } else {
                             val
                         };
@@ -941,7 +1029,8 @@ impl GraphQlSchema {
         } else {
             op_trimmed
         };
-        let expanded_body = expand_fragments(body_str, &fragments);
+        let expanded_body = expand_fragments_checked(body_str, &fragments)
+            .map_err(|msg| vec![GraphQlError { message: msg }])?;
 
         let fields = split_top_level_fields(&expanded_body);
         let first_field = fields

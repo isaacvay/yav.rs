@@ -121,12 +121,30 @@ pub fn generate_service_worker(config: &PwaConfig, precache_assets: &[&str]) -> 
         }
     }
     let precache_json = serde_json::to_string(&all_assets).unwrap_or_else(|_| "[]".to_string());
+    let cache_name_js =
+        serde_json::to_string(&config.cache_version).unwrap_or_else(|_| "\"yav-v1\"".to_string());
+    let offline_url_js =
+        serde_json::to_string(&config.offline_url).unwrap_or_else(|_| "\"/offline\"".to_string());
+    let comment_version: String = config
+        .cache_version
+        .chars()
+        .filter(|&c| c != '\r' && c != '\n')
+        .collect();
 
     format!(
-        r#"// Yav.rs Auto-Generated Service Worker ({cache_name})
-const CACHE_NAME = '{cache_name}';
-const OFFLINE_URL = '{offline_url}';
+        r#"// Yav.rs Auto-Generated Service Worker ({comment_version})
+const CACHE_NAME = {cache_name_js};
+const OFFLINE_URL = {offline_url_js};
 const PRECACHE_ASSETS = {precache_json};
+
+function isCacheablePublicResponse(req, res) {{
+  if (!res || !res.ok || res.type === 'opaque') return false;
+  const cc = (res.headers.get('Cache-Control') || '').toLowerCase();
+  if (cc.includes('no-store') || cc.includes('private') || cc.includes('no-cache')) return false;
+  if (res.headers.get('Set-Cookie')) return false;
+  if (req.headers.get('Authorization')) return false;
+  return true;
+}}
 
 self.addEventListener('install', (event) => {{
   event.waitUntil(
@@ -134,8 +152,8 @@ self.addEventListener('install', (event) => {{
       return Promise.allSettled(
         PRECACHE_ASSETS.map((url) =>
           fetch(url).then((res) => {{
-            if (res.ok) return cache.put(url, res);
-            return Promise.reject(new Error(`Failed to precache ${{url}}: status ${{res.status}}`));
+            if (isCacheablePublicResponse(new Request(url), res)) return cache.put(url, res);
+            return Promise.resolve();
           }})
         )
       );
@@ -153,26 +171,28 @@ self.addEventListener('activate', (event) => {{
 
 self.addEventListener('fetch', (event) => {{
   if (event.request.method !== 'GET') return;
+  const url = new URL(event.request.url);
+  if (url.origin !== self.location.origin) return;
 
-  // 1. Navigation requests (HTML pages): Network-First with Offline fallback
+  // 1. Navigation requests (HTML pages): Network-First, never caching private/authenticated HTML.
   if (event.request.mode === 'navigate') {{
     event.respondWith(
       fetch(event.request).then((response) => {{
-        if (response && response.status === 200) {{
+        if (response.status === 200 && isCacheablePublicResponse(event.request, response)) {{
           const clone = response.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
         }}
         return response;
-      }}).catch(() => caches.match(event.request).then((cached) => cached || caches.match(OFFLINE_URL)))
+      }}).catch(() => caches.match(OFFLINE_URL))
     );
     return;
   }}
 
-  // 2. Static Assets: Stale-While-Revalidate with CORS asset support
+  // 2. Public static assets only: Stale-While-Revalidate.
   event.respondWith(
     caches.match(event.request).then((cached) => {{
       const networkFetch = fetch(event.request).then((response) => {{
-        if (response && response.ok) {{
+        if (isCacheablePublicResponse(event.request, response)) {{
           const clone = response.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
         }}
@@ -182,10 +202,7 @@ self.addEventListener('fetch', (event) => {{
     }})
   );
 }});
-"#,
-        cache_name = config.cache_version,
-        offline_url = config.offline_url,
-        precache_json = precache_json
+"#
     )
 }
 
@@ -211,7 +228,7 @@ mod tests {
         assert!(manifest.contains("icon-512x512.png"));
 
         let sw = generate_service_worker(&cfg, &["/assets/app.a1b2c3d4.css", "/assets/logo.svg"]);
-        assert!(sw.contains("const CACHE_NAME = 'yav-v2';"));
+        assert!(sw.contains(r#"const CACHE_NAME = "yav-v2";"#));
         assert!(sw.contains("/assets/app.a1b2c3d4.css"));
         assert!(sw.contains("/offline.html"));
         assert!(sw.contains("self.skipWaiting()"));

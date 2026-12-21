@@ -175,6 +175,10 @@ pub fn file_path_to_route_pattern(rel_path: impl AsRef<Path>) -> String {
                 // Dynamic: [id] -> :id
                 segments.push(format!(":{}", inner));
             }
+        } else if clean.starts_with("___") && clean.ends_with("___") && clean.len() > 6 {
+            // Catch-all: ___slug___ -> *slug (Rust-safe triple-underscore syntax)
+            let inner = &clean[3..clean.len() - 3];
+            segments.push(format!("*{}", inner));
         } else if clean.starts_with("__") && clean.ends_with("__") && clean.len() > 4 {
             // Catch-all: __slug__ -> *slug (Rust-safe syntax)
             let inner = &clean[2..clean.len() - 2];

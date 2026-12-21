@@ -204,27 +204,31 @@ impl Image {
             }
         }
         if let Some(ref custom_blur) = self.blur_data_url {
-            let is_safe_data_url = (custom_blur.starts_with("data:image/png;base64,")
-                || custom_blur.starts_with("data:image/jpeg;base64,")
-                || custom_blur.starts_with("data:image/webp;base64,")
-                || custom_blur.starts_with("data:image/avif;base64,")
-                || custom_blur.starts_with("data:image/svg+xml;"))
-                && !custom_blur.contains(['"', '\'', '\\', '\n', '\r'])
-                && !custom_blur.chars().any(|c| c.is_control());
+            let raster_prefix = [
+                "data:image/png;base64,",
+                "data:image/jpeg;base64,",
+                "data:image/webp;base64,",
+                "data:image/avif;base64,",
+            ]
+            .into_iter()
+            .find(|p| custom_blur.starts_with(p));
+            let is_safe_data_url = raster_prefix.is_some_and(|prefix| {
+                let b64 = &custom_blur[prefix.len()..];
+                !b64.is_empty()
+                    && b64
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+            });
             if is_safe_data_url {
                 style_parts.push(format!(
                     "background-image: url(\"{custom_blur}\"); background-size: cover;"
                 ));
             }
         } else if self.blur_placeholder {
-            let w = self.width.unwrap_or(640).max(16);
-            let h = self.height.unwrap_or(360).max(16);
-            let default_blur = format!(
-                "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 {w} {h}'><rect width='100%' height='100%' fill='%231e293b'/></svg>"
+            style_parts.push(
+                "background-color: #1e293b; background-image: linear-gradient(135deg, #1e293b 0%, #334155 100%); background-size: cover;"
+                    .to_string(),
             );
-            style_parts.push(format!(
-                "background-image: url(\"{default_blur}\"); background-size: cover;"
-            ));
         }
 
         if !style_parts.is_empty() {
@@ -384,6 +388,17 @@ mod tests {
             .render();
         let html = render_to_string(&img);
         assert!(html.contains(r#"src="/_yav/image?url=/hero.webp&amp;w=1200&amp;q=85""#));
-        assert!(html.contains("data:image/svg+xml;utf8,"));
+        assert!(html.contains("background-color: #1e293b;"));
+        assert!(html.contains("linear-gradient(135deg, #1e293b 0%, #334155 100%)"));
+
+        // Safe base64 raster LQIP is preserved, SVG data URIs are rejected.
+        let raster = Image::new("/hero.webp", "Hero")
+            .blur_data_url("data:image/png;base64,iVBORw0KGgo=")
+            .render();
+        assert!(render_to_string(&raster).contains("data:image/png;base64,iVBORw0KGgo="));
+        let svg_xss = Image::new("/hero.webp", "Hero")
+            .blur_data_url("data:image/svg+xml,<svg onload=alert(1)>")
+            .render();
+        assert!(!render_to_string(&svg_xss).contains("svg"));
     }
 }

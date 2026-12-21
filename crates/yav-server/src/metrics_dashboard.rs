@@ -208,7 +208,7 @@ fn render_dashboard_html(
         <div class="card">
             <div class="card-title">RSS Memory</div>
             <div class="card-value">{memory_mb:.1} <span style="font-size: 1rem; font-weight: 500; color: var(--muted);">MB</span></div>
-            <div class="card-sub">Zero memory leaks (jemalloc / rust)</div>
+            <div class="card-sub">Process resident set size (0 if unavailable)</div>
         </div>
         {live_cards}
     </div>

@@ -11,15 +11,15 @@ This note answers two questions:
 1. What would make Yav credible next to modern full-stack frameworks?
 2. Which concrete Rust crates would support each addition, and at what cost?
 
-## Implementation status (2026-11-29 — v0.2.0)
+## Implementation status (2026-12-21 — v0.2.0 / updated for v0.2.6)
 
 Implemented and shipped in `v0.2.0`:
 - **Opt-in integrations**: `sqlx` SQLite/PostgreSQL adapters and executable migrations, Moka tagged cache, SQL-backed durable jobs, SMTP mail, object storage, HTTP LLM client, Garde validation, JSON Schema/TypeScript helpers, OAuth2 with PKCE and full OIDC `id_token` discovery & validation, Argon2id hashing, OTel SDK exporter, a11y linting, advanced Markdown rendering, Fluent i18n + RTL + ICU plurals, first-party test harness (`--e2e`, `--visual`, `--coverage`, `--snapshot`), and Cargo metadata workspace inspection.
-- **Full-stack v0.2.0 core**: Targeted per-crate HMR (`cargo check -p`), typed `#[server]` client JS fetchers, declarative ORM (`#[derive(Model)]` + `#[transactional]`), `yav generate admin` & AI page scaffolding, unified `AuthConfig` + per-user rate limiting, PAdES ISO 32000 ECDSA P-256 PDF signatures, GraphQL subscriptions & `DataLoader` & SDL parsing, `WsChannels` pub/sub, `YavPlugin` system, `yav build --edge` / `--size-opt` / `--tree-shake-icons`, `yav analyze --bundle` / `--deps` / `--sbom` (CycloneDX 1.5), `yav doctor --fix` with `cargo audit`, `yav bench`, `yav docs --serve`, `yav workspace`, `yav migrate`, and multi-target `yav deploy` (Docker, Compose, Lambda SAM, Tauri v2, Mobile WebView, TUI).
+- **Full-stack v0.2.0 core**: Targeted per-crate HMR (`cargo check -p`), typed `#[server]` client JS fetchers, declarative ORM (`#[derive(Model)]` + `#[transactional]`), `yav generate admin` & AI page scaffolding, unified `AuthConfig` + per-user rate limiting, detached RFC 5652 CMS/PKCS#7 PAdES-B PDF signatures (`/SubFilter /ETSI.CAdES.detached`, embedded X.509 v3 certificate), GraphQL subscriptions & `DataLoader` & SDL parsing, `WsChannels` pub/sub, `YavPlugin` system, `yav build --edge` / `--size-opt` / `--tree-shake-icons`, `yav analyze --bundle` / `--deps` / `--sbom` (CycloneDX 1.5), `yav doctor --fix` with `cargo audit`, `yav bench`, `yav docs --serve`, `yav workspace`, `yav migrate`, and multi-target `yav deploy` (Docker, Compose, Lambda SAM, Tauri v2, Mobile WebView, TUI).
 
 Dependency deviations from the initial recommendation: no `fred`, `apalis`, `ammonia`, `rig`, `qdrant-client`, `lancedb`, `openidconnect` or `tracing-opentelemetry` was kept in the final graph. Redis caching is left to the existing adapter trait, durable jobs are implemented directly on SQL, LLM access uses the existing `reqwest` dependency, and the OTel SDK bridge exposes a provider and propagator rather than a subscriber layer the framework cannot own. This keeps the default dependency surface and MSRV stable.
 
-All shipped features are forwarded through the `yav` facade crate, so an application only needs `yav = { version = "0.2.5", features = ["sqlite"] }`. The feature list, entry points and remaining boundaries are documented in [`docs/opt-in-integrations.md`](opt-in-integrations.md).
+All shipped features are forwarded through the `yav` facade crate, so an application only needs `yav = { version = "0.2.6", features = ["sqlite"] }`. The feature list, entry points and remaining boundaries are documented in [`docs/opt-in-integrations.md`](opt-in-integrations.md).
 
 ## 1. Baseline
 

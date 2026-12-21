@@ -263,11 +263,17 @@ pub fn auto_routes_impl(input: AutoRoutesInput) -> syn::Result<TokenStream> {
                         }
                         fm_non_action_items.push(item);
                     }
+                } else if !transpiled_fm.trim().is_empty() {
+                    return Err(syn::Error::new(
+                        proc_macro2::Span::call_site(),
+                        format!(
+                            "Failed to parse frontmatter in route file '{}'",
+                            file_path.display()
+                        ),
+                    ));
                 }
                 let fm_tokens: TokenStream = if fm_uses_parsed_items {
                     quote! { #( #fm_non_action_items )* }
-                } else if !transpiled_fm.is_empty() {
-                    transpiled_fm.parse().unwrap_or_default()
                 } else {
                     TokenStream::new()
                 };
@@ -278,47 +284,58 @@ pub fn auto_routes_impl(input: AutoRoutesInput) -> syn::Result<TokenStream> {
                 let loading_mod = find_loading_module(&routes_dir, &rel_path_str);
                 let pattern = url_pattern.as_str();
 
-                if let Ok(tpl_tokens) = template.parse::<TokenStream>() {
-                    if let Ok(rsx_node) = crate::parser::parse_rsx(tpl_tokens) {
-                        let generated = crate::codegen::generate(rsx_node);
+                let tpl_tokens = template.parse::<TokenStream>().map_err(|e| {
+                    syn::Error::new(
+                        proc_macro2::Span::call_site(),
+                        format!("Lex error in route template '{}': {e}", file_path.display()),
+                    )
+                })?;
+                let rsx_node = crate::parser::parse_rsx(tpl_tokens).map_err(|e| {
+                    syn::Error::new(
+                        proc_macro2::Span::call_site(),
+                        format!(
+                            "RSX parse error in route template '{}': {e}",
+                            file_path.display()
+                        ),
+                    )
+                })?;
+                let generated = crate::codegen::generate(rsx_node);
 
-                        let mut wrapped_node = quote! { #generated };
-                        for layout_mod in &layouts {
-                            wrapped_node = quote! {
-                                routes::#( #layout_mod )::* ::layout(#wrapped_node)
-                            };
-                        }
-
-                        let base_handler = quote! {
-                            ::yav::server::BoxedHandler::new(|_req: ::axum::extract::Request| async move {
-                                const _: &[u8] = include_bytes!(#abs_str);
-                                #fm_tokens
-                                let __node = #wrapped_node;
-                                ::yav::server::HtmlPage::new(__node)
-                            })
-                        };
-                        let mut wrapped_handler = base_handler;
-                        if let Some(ref lmod) = loading_mod {
-                            wrapped_handler = quote! {
-                                #wrapped_handler.with_streaming_loading(routes::#( #lmod )::* ::loading)
-                            };
-                        }
-                        for mw_mod in &middlewares {
-                            wrapped_handler = quote! {
-                                #wrapped_handler.with_middleware(routes::#( #mw_mod )::* ::middleware)
-                            };
-                        }
-                        for err_mod in &error_boundaries {
-                            wrapped_handler = quote! {
-                                #wrapped_handler.with_error_boundary(routes::#( #err_mod )::* ::error)
-                            };
-                        }
-
-                        registrations.push(quote! {
-                            .route(#pattern, ::axum::http::Method::GET, #wrapped_handler)
-                        });
-                    }
+                let mut wrapped_node = quote! { #generated };
+                for layout_mod in &layouts {
+                    wrapped_node = quote! {
+                        routes::#( #layout_mod )::* ::layout(#wrapped_node)
+                    };
                 }
+
+                let base_handler = quote! {
+                    ::yav::server::BoxedHandler::new(|_req: ::axum::extract::Request| async move {
+                        const _: &[u8] = include_bytes!(#abs_str);
+                        #fm_tokens
+                        let __node = #wrapped_node;
+                        ::yav::server::HtmlPage::new(__node)
+                    })
+                };
+                let mut wrapped_handler = base_handler;
+                if let Some(ref lmod) = loading_mod {
+                    wrapped_handler = quote! {
+                        #wrapped_handler.with_streaming_loading(routes::#( #lmod )::* ::loading)
+                    };
+                }
+                for mw_mod in &middlewares {
+                    wrapped_handler = quote! {
+                        #wrapped_handler.with_middleware(routes::#( #mw_mod )::* ::middleware)
+                    };
+                }
+                for err_mod in &error_boundaries {
+                    wrapped_handler = quote! {
+                        #wrapped_handler.with_error_boundary(routes::#( #err_mod )::* ::error)
+                    };
+                }
+
+                registrations.push(quote! {
+                    .route(#pattern, ::axum::http::Method::GET, #wrapped_handler)
+                });
 
                 for action_fn in yav_action_fns {
                     let fn_ident = &action_fn.sig.ident;
@@ -707,13 +724,23 @@ fn collect_routes_recursive(base_dir: &Path, current_dir: &Path, acc: &mut Vec<(
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
+                let dir_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let is_dynamic_underscore =
+                    dir_name.starts_with('_') && dir_name.ends_with('_') && dir_name.len() > 2;
+                if dir_name.starts_with('_') && !is_dynamic_underscore {
+                    continue;
+                }
                 collect_routes_recursive(base_dir, &path, acc);
             } else if path
                 .extension()
                 .is_some_and(|ext| ext == "rs" || ext == "yav" || ext == "rsx")
             {
                 let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if (file_name.starts_with('_') && !file_name.ends_with("_.rs"))
+                let is_dynamic_file = file_name.starts_with('_')
+                    && (file_name.ends_with("_.rs")
+                        || file_name.ends_with("_.yav")
+                        || file_name.ends_with("_.rsx"));
+                if (file_name.starts_with('_') && !is_dynamic_file)
                     || file_name == "layout.rs"
                     || file_name == "layout.yav"
                     || file_name == "layout.rsx"
@@ -731,6 +758,8 @@ fn collect_routes_recursive(base_dir: &Path, current_dir: &Path, acc: &mut Vec<(
                     || file_name == "sitemap.yav"
                     || file_name == "sitemap.rsx"
                     || file_name == "robots.rs"
+                    || file_name == "robots.yav"
+                    || file_name == "robots.rsx"
                     || file_name == "mod.rs"
                 {
                     continue;

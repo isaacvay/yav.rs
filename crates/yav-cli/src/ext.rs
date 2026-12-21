@@ -7,7 +7,7 @@ use clap::Subcommand;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-const EXTENSION_DIR_NAME: &str = "yav-framework.yav-vscode-0.1.8";
+const EXTENSION_DIR_NAME: &str = "yav-framework.yav-vscode-0.2.6";
 
 // Embedded extension files from editors/vscode
 const PKG_JSON: &str = include_str!("../editors/vscode/package.json");
@@ -25,6 +25,7 @@ const ICON_LIGHT_SVG: &[u8] = include_bytes!("../editors/vscode/icons/icon-light
 const ICON_PNG: &[u8] = include_bytes!("../editors/vscode/icons/icon.png");
 const YAVML_SVG: &[u8] = include_bytes!("../editors/vscode/icons/yavml.svg");
 const YAVML_PNG: &[u8] = include_bytes!("../editors/vscode/icons/yavml.png");
+const YAV_MONOGRAM_SVG: &[u8] = include_bytes!("../editors/vscode/icons/yav-monogram-flat.svg");
 
 /// Subcommands for `yav ext`.
 #[derive(Subcommand, Debug)]
@@ -166,6 +167,7 @@ fn write_extension_bundle(dest: &Path) -> std::io::Result<()> {
     std::fs::write(dest.join("icons/icon.png"), ICON_PNG)?;
     std::fs::write(dest.join("icons/yavml.svg"), YAVML_SVG)?;
     std::fs::write(dest.join("icons/yavml.png"), YAVML_PNG)?;
+    std::fs::write(dest.join("icons/yav-monogram-flat.svg"), YAV_MONOGRAM_SVG)?;
 
     Ok(())
 }

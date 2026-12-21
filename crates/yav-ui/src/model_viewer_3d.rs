@@ -372,8 +372,10 @@ impl ModelViewer3D {
     }
 }
 
-impl Component for ModelViewer3D {
-    fn render(&self) -> Node {
+impl ModelViewer3D {
+    /// Render the 3D model viewer with an optional CSP nonce on its inline `<script>`.
+    #[must_use]
+    pub fn render_with_nonce(&self, nonce: Option<&str>) -> Node {
         let root_class = merge_classes(&[
             "yav-model-viewer-3d bg-slate-950 border border-slate-800 rounded-xl overflow-hidden shadow-xl flex flex-col relative select-none",
             &self.class,
@@ -431,11 +433,14 @@ impl Component for ModelViewer3D {
         }
 
         if let Some(fill) = &self.face_fill_color {
+            let safe_fill = yav_core::escape_attribute(fill);
+            let safe_stroke = yav_core::escape_attribute(&self.wireframe_color);
             let mut face_depths: Vec<(usize, f64)> = self
                 .mesh
                 .faces
                 .iter()
                 .enumerate()
+                .filter(|(_, f)| !f.is_empty() && f.iter().all(|&idx| idx < projected.len()))
                 .map(|(i, f)| {
                     let avg_z: f64 =
                         f.iter().map(|&idx| projected[idx].2).sum::<f64>() / (f.len() as f64);
@@ -455,11 +460,12 @@ impl Component for ModelViewer3D {
 
                 svg_content.push_str(&format!(
                     r##"<polygon points="{}" fill="{}" stroke="{}" stroke-width="1" stroke-linejoin="round"/>"##,
-                    points_str, fill, self.wireframe_color
+                    points_str, safe_fill, safe_stroke
                 ));
             }
         }
 
+        let safe_stroke_wire = yav_core::escape_attribute(&self.wireframe_color);
         for &(a, b) in &self.mesh.edges {
             if a < projected.len() && b < projected.len() {
                 svg_content.push_str(&format!(
@@ -468,7 +474,7 @@ impl Component for ModelViewer3D {
                     projected[a].1,
                     projected[b].0,
                     projected[b].1,
-                    self.wireframe_color
+                    safe_stroke_wire
                 ));
             }
         }
@@ -489,7 +495,11 @@ impl Component for ModelViewer3D {
                     .child(
                         Element::new("span")
                             .attr("class", "text-slate-500")
-                            .child(format!("{} sommets, {} arêtes", self.mesh.vertices.len(), self.mesh.edges.len()))
+                            .child(format!(
+                        "{} vertices, {} edges",
+                        self.mesh.vertices.len(),
+                        self.mesh.edges.len()
+                    ))
                     )
             )
             .child(
@@ -514,16 +524,8 @@ impl Component for ModelViewer3D {
         let script = if self.interactive_orbit {
             let vertices_json: String = serde_json_like_vertices(&self.mesh.vertices);
             let edges_json: String = serde_json_like_edges(&self.mesh.edges);
-            let safe_id = self
-                .id
-                .replace('\\', "\\\\")
-                .replace('\'', "\\'")
-                .replace(['\n', '\r'], " ");
-            let safe_color = self
-                .wireframe_color
-                .replace('\\', "\\\\")
-                .replace('\'', "\\'")
-                .replace(['\n', '\r'], " ");
+            let safe_id = yav_core::escape_js_str(&self.id);
+            let safe_color = yav_core::escape_js_str(&self.wireframe_color);
 
             format!(
                 r##"(function(){{
@@ -541,6 +543,7 @@ const camDist = {camera_distance};
 const w = {w};
 const h = {h};
 const color = '{safe_color}';
+const svgNs = 'http://www.w3.org/2000/svg';
 
 let isDragging = false;
 let startX = 0;
@@ -562,39 +565,55 @@ function project(vx, vy, vz) {{
 
 function render3D() {{
   const proj = verts.map(v => project(v[0], v[1], v[2]));
-  let html = '';
+  const frag = document.createDocumentFragment();
   edges.forEach(e => {{
     const p1 = proj[e[0]], p2 = proj[e[1]];
     if (p1 && p2) {{
-      html += `<line x1="${{p1[0].toFixed(1)}}" y1="${{p1[1].toFixed(1)}}" x2="${{p2[0].toFixed(1)}}" y2="${{p2[1].toFixed(1)}}" stroke="${{color}}" stroke-width="1.8" stroke-linecap="round"/>`;
+      const ln = document.createElementNS(svgNs, 'line');
+      ln.setAttribute('x1', p1[0].toFixed(1));
+      ln.setAttribute('y1', p1[1].toFixed(1));
+      ln.setAttribute('x2', p2[0].toFixed(1));
+      ln.setAttribute('y2', p2[1].toFixed(1));
+      ln.setAttribute('stroke', color);
+      ln.setAttribute('stroke-width', '1.8');
+      ln.setAttribute('stroke-linecap', 'round');
+      frag.appendChild(ln);
     }}
   }});
   proj.forEach(p => {{
-    html += `<circle cx="${{p[0].toFixed(1)}}" cy="${{p[1].toFixed(1)}}" r="3" fill="#a5b4fc"/>`;
+    const c = document.createElementNS(svgNs, 'circle');
+    c.setAttribute('cx', p[0].toFixed(1));
+    c.setAttribute('cy', p[1].toFixed(1));
+    c.setAttribute('r', '3');
+    c.setAttribute('fill', '#a5b4fc');
+    frag.appendChild(c);
   }});
-  svg.innerHTML = html;
+  svg.replaceChildren(frag);
 }}
 
-root.addEventListener('mousedown', (e) => {{
+function onDown(clientX, clientY) {{
   isDragging = true;
-  startX = e.clientX;
-  startY = e.clientY;
-}});
-
-window.addEventListener('mousemove', (e) => {{
+  startX = clientX;
+  startY = clientY;
+}}
+function onMove(clientX, clientY) {{
   if (!isDragging) return;
-  const dx = e.clientX - startX;
-  const dy = e.clientY - startY;
-  startX = e.clientX;
-  startY = e.clientY;
+  const dx = clientX - startX;
+  const dy = clientY - startY;
+  startX = clientX;
+  startY = clientY;
   yaw += dx * 0.01;
   pitch -= dy * 0.01;
   render3D();
-}});
+}}
 
-window.addEventListener('mouseup', () => {{
-  isDragging = false;
+root.addEventListener('pointerdown', (e) => {{
+  onDown(e.clientX, e.clientY);
+  if (root.setPointerCapture) root.setPointerCapture(e.pointerId);
 }});
+root.addEventListener('pointermove', (e) => onMove(e.clientX, e.clientY));
+root.addEventListener('pointerup', () => {{ isDragging = false; }});
+root.addEventListener('pointercancel', () => {{ isDragging = false; }});
 }})();"##,
                 safe_id = safe_id,
                 vertices_json = vertices_json,
@@ -618,10 +637,20 @@ window.addEventListener('mouseup', () => {{
             .child(svg_wrapper);
 
         if !script.is_empty() {
-            container = container.child(Element::new("script").child(script));
+            let mut script_el = Element::new("script").child(Node::raw(script));
+            if let Some(n) = nonce.filter(|s| !s.is_empty()) {
+                script_el = script_el.attr("nonce", n);
+            }
+            container = container.child(script_el);
         }
 
         Node::Element(container)
+    }
+}
+
+impl Component for ModelViewer3D {
+    fn render(&self) -> Node {
+        self.render_with_nonce(None)
     }
 }
 
@@ -710,7 +739,7 @@ mod tests {
         assert!(html.contains("yav-model-viewer-3d"));
         assert!(html.contains("cube_mesh"));
         assert!(html.contains("3D MESH"));
-        assert!(html.contains("8 sommets, 12 arêtes"));
+        assert!(html.contains("8 vertices, 12 edges"));
         assert!(html.contains("polygon"));
         assert!(html.contains("line"));
         assert!(html.contains("circle"));

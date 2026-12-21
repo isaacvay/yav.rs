@@ -3,7 +3,7 @@
 //! Audio recording component with live animated waveform visualizer,
 //! recording controls, timer indicator, playback preview, and upload integration.
 
-use yav_core::{escape_html, Component, Element, Node};
+use yav_core::{Component, Element, Node};
 
 use crate::utils::merge_classes;
 
@@ -111,8 +111,10 @@ impl MediaRecorder {
     }
 }
 
-impl Component for MediaRecorder {
-    fn render(&self) -> Node {
+impl MediaRecorder {
+    /// Render the media recorder with an optional CSP nonce on its inline `<script>`.
+    #[must_use]
+    pub fn render_with_nonce(&self, nonce: Option<&str>) -> Node {
         let root_class = merge_classes(&[
             "yav-media-recorder bg-slate-900 border border-slate-800 rounded-xl p-4 flex flex-col gap-3 shadow-lg max-w-md w-full",
             &self.class,
@@ -137,7 +139,7 @@ impl Component for MediaRecorder {
             header = header.child(
                 Element::new("span")
                     .attr("class", "font-medium text-slate-200")
-                    .child("Enregistreur Vocal"),
+                    .child("Voice Recorder"),
             );
         }
 
@@ -210,7 +212,7 @@ impl Component for MediaRecorder {
             .child(
                 Element::new("span")
                     .attr("class", "yav-rec-btn-text")
-                    .child("Enregistrer"),
+                    .child("Record"),
             );
 
         // Reset / Delete button
@@ -220,7 +222,7 @@ impl Component for MediaRecorder {
                 "class",
                 "yav-rec-reset hidden px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 transition-colors",
             )
-            .child("Réinitialiser");
+            .child("Reset");
 
         let left_controls = Element::new("div")
             .attr("class", "flex items-center gap-2")
@@ -238,7 +240,7 @@ impl Component for MediaRecorder {
                     "yav-rec-upload hidden px-3 py-1.5 text-xs font-semibold rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white transition-colors shadow",
                 )
                 .attr("data-upload-url", upload_url)
-                .child("Envoyer l'audio");
+                .child("Upload audio");
             controls = controls.child(send_btn);
         }
 
@@ -268,6 +270,10 @@ const bars = root.querySelectorAll('.yav-freq-bar');
 let mediaRecorder = null;
 let audioChunks = [];
 let recordInterval = null;
+let rafId = null;
+let audioCtx = null;
+let activeStream = null;
+let objectUrl = null;
 let secondsElapsed = 0;
 const maxSeconds = {max_seconds};
 const mimeType = '{mime_type}';
@@ -281,15 +287,20 @@ function formatTime(s) {{
 function startRecording() {{
   navigator.mediaDevices.getUserMedia({{ audio: true }})
     .then(stream => {{
+      activeStream = stream;
       audioChunks = [];
-      mediaRecorder = new window.MediaRecorder(stream);
+      const opts = (window.MediaRecorder && window.MediaRecorder.isTypeSupported && window.MediaRecorder.isTypeSupported(mimeType))
+        ? {{ mimeType: mimeType }}
+        : undefined;
+      mediaRecorder = opts ? new window.MediaRecorder(stream, opts) : new window.MediaRecorder(stream);
       mediaRecorder.ondataavailable = e => {{
         if (e.data.size > 0) audioChunks.push(e.data);
       }};
       mediaRecorder.onstop = () => {{
         const blob = new Blob(audioChunks, {{ type: mimeType }});
-        const audioUrl = URL.createObjectURL(blob);
-        previewAudio.src = audioUrl;
+        if (objectUrl) {{ URL.revokeObjectURL(objectUrl); objectUrl = null; }}
+        objectUrl = URL.createObjectURL(blob);
+        previewAudio.src = objectUrl;
         previewAudio.classList.remove('hidden');
         resetBtn.classList.remove('hidden');
         if (uploadBtn) uploadBtn.classList.remove('hidden');
@@ -301,6 +312,7 @@ function startRecording() {{
         reader.readAsDataURL(blob);
 
         stream.getTracks().forEach(t => t.stop());
+        activeStream = null;
       }};
 
       mediaRecorder.start();
@@ -309,16 +321,33 @@ function startRecording() {{
       dotEl.classList.add('bg-rose-500', 'animate-pulse');
       recBtn.classList.remove('bg-rose-600', 'hover:bg-rose-500');
       recBtn.classList.add('bg-slate-800', 'hover:bg-slate-700', 'border', 'border-rose-500/50');
-      recBtnText.textContent = 'Arrêter';
+      recBtnText.textContent = 'Stop';
+
+      // Live frequency visualization using Web Audio AnalyserNode when available.
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (AudioCtx && bars.length > 0) {{
+        audioCtx = new AudioCtx();
+        const src = audioCtx.createMediaStreamSource(stream);
+        const analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 64;
+        src.connect(analyser);
+        const freq = new Uint8Array(analyser.frequencyBinCount);
+        const draw = () => {{
+          analyser.getByteFrequencyData(freq);
+          bars.forEach((b, idx) => {{
+            const v = freq[idx % freq.length] || 0;
+            const h = Math.max(4, Math.round((v / 255) * 32));
+            b.setAttribute('height', h);
+            b.setAttribute('y', 20 - (h / 2));
+          }});
+          rafId = requestAnimationFrame(draw);
+        }};
+        draw();
+      }}
 
       recordInterval = setInterval(() => {{
         secondsElapsed++;
         timerEl.textContent = formatTime(secondsElapsed);
-        bars.forEach(b => {{
-          const h = Math.max(4, Math.floor(Math.random() * 32));
-          b.setAttribute('height', h);
-          b.setAttribute('y', 20 - (h / 2));
-        }});
         if (secondsElapsed >= maxSeconds) stopRecording();
       }}, 1000);
     }})
@@ -328,13 +357,18 @@ function startRecording() {{
 }}
 
 function stopRecording() {{
+  if (rafId) {{ cancelAnimationFrame(rafId); rafId = null; }}
+  if (audioCtx) {{ audioCtx.close().catch(() => {{}}); audioCtx = null; }}
   if (mediaRecorder && mediaRecorder.state !== 'inactive') {{
     mediaRecorder.stop();
+  }} else if (activeStream) {{
+    activeStream.getTracks().forEach(t => t.stop());
+    activeStream = null;
   }}
   clearInterval(recordInterval);
   dotEl.classList.remove('bg-rose-500', 'animate-pulse');
   dotEl.classList.add('bg-emerald-500');
-  recBtnText.textContent = 'Enregistrer à nouveau';
+  recBtnText.textContent = 'Record again';
   recBtn.classList.remove('bg-slate-800', 'hover:bg-slate-700', 'border', 'border-rose-500/50');
   recBtn.classList.add('bg-rose-600', 'hover:bg-rose-500');
   bars.forEach(b => {{
@@ -347,6 +381,7 @@ function resetAll() {{
   stopRecording();
   audioChunks = [];
   dataInput.value = '';
+  if (objectUrl) {{ URL.revokeObjectURL(objectUrl); objectUrl = null; }}
   previewAudio.src = '';
   previewAudio.classList.add('hidden');
   resetBtn.classList.add('hidden');
@@ -354,7 +389,7 @@ function resetAll() {{
   timerEl.textContent = '00:00';
   dotEl.classList.remove('bg-emerald-500', 'bg-rose-500', 'animate-pulse');
   dotEl.classList.add('bg-slate-600');
-  recBtnText.textContent = 'Enregistrer';
+  recBtnText.textContent = 'Record';
 }}
 
 recBtn.addEventListener('click', () => {{
@@ -372,29 +407,44 @@ if (uploadBtn) {{
     const url = uploadBtn.getAttribute('data-upload-url');
     if (!url || !dataInput.value) return;
     uploadBtn.disabled = true;
-    uploadBtn.textContent = 'Envoi en cours...';
+    uploadBtn.textContent = 'Uploading...';
+    const headers = {{ 'Content-Type': 'application/json' }};
+    const csrfMeta = document.querySelector('meta[name="csrf-token"]');
+    const csrfInput = document.querySelector('input[name="_csrf"]');
+    const csrfToken = csrfMeta ? csrfMeta.getAttribute('content') : (csrfInput ? csrfInput.value : '');
+    if (csrfToken) {{
+      try {{
+        const target = new URL(url, window.location.href);
+        if (target.origin === window.location.origin) headers['X-CSRF-Token'] = csrfToken;
+      }} catch (_) {{}}
+    }}
     fetch(url, {{
       method: 'POST',
-      headers: {{ 'Content-Type': 'application/json' }},
+      headers,
       body: JSON.stringify({{ audio: dataInput.value, format: '{format_ext}' }})
     }}).then(res => {{
-      uploadBtn.textContent = res.ok ? '✓ Envoyé' : 'Échec';
+      uploadBtn.textContent = res.ok ? '✓ Uploaded' : 'Failed';
     }}).catch(() => {{
-      uploadBtn.textContent = 'Erreur réseau';
+      uploadBtn.textContent = 'Network error';
     }}).finally(() => {{
       setTimeout(() => {{
         uploadBtn.disabled = false;
-        uploadBtn.textContent = 'Envoyer l\'audio';
+        uploadBtn.textContent = 'Upload audio';
       }}, 3000);
     }});
   }});
 }}
 }})();"##,
-            id = escape_html(&self.id),
+            id = yav_core::escape_js_str(&self.id),
             max_seconds = self.max_duration_secs,
             mime_type = self.format.mime_type(),
             format_ext = self.format.extension(),
         );
+
+        let mut script_el = Element::new("script").child(Node::raw(script));
+        if let Some(n) = nonce.filter(|s| !s.is_empty()) {
+            script_el = script_el.attr("nonce", n);
+        }
 
         let container = Element::new("div")
             .attr("id", &self.id)
@@ -404,9 +454,15 @@ if (uploadBtn) {{
             .child(audio_preview)
             .child(controls)
             .child(hidden_input)
-            .child(Element::new("script").child(script));
+            .child(script_el);
 
         Node::Element(container)
+    }
+}
+
+impl Component for MediaRecorder {
+    fn render(&self) -> Node {
+        self.render_with_nonce(None)
     }
 }
 

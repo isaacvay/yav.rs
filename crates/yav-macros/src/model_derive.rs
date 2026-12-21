@@ -49,6 +49,7 @@ struct ModelConfig {
 /// Parsed config from field-level `#[model(...)]` attributes.
 struct FieldConfig {
     column_name: String,
+    primary_key: bool,
     skip: bool,
     has_default: bool,
     unique: bool,
@@ -89,6 +90,14 @@ fn rust_type_to_sql(ty: &Type) -> &'static str {
     if let Type::Path(tp) = ty {
         if let Some(seg) = tp.path.segments.last() {
             let ident = seg.ident.to_string();
+            if ident == "Option" {
+                if let syn::PathArguments::AngleBracketed(args) = &seg.arguments {
+                    if let Some(syn::GenericArgument::Type(inner)) = args.args.first() {
+                        return rust_type_to_sql(inner);
+                    }
+                }
+                return "TEXT";
+            }
             return match ident.as_str() {
                 "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" => {
                     "INTEGER"
@@ -102,7 +111,23 @@ fn rust_type_to_sql(ty: &Type) -> &'static str {
     "TEXT"
 }
 
-fn parse_struct_attrs(input: &DeriveInput) -> ModelConfig {
+fn validate_sql_ident_compile(ident: &str, span: proc_macro2::Span) -> Result<()> {
+    let valid = !ident.is_empty()
+        && ident
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()));
+    if valid {
+        Ok(())
+    } else {
+        Err(syn::Error::new(
+            span,
+            format!("Invalid SQL identifier '{ident}': expected [A-Za-z_][A-Za-z0-9_]*"),
+        ))
+    }
+}
+
+fn parse_struct_attrs(input: &DeriveInput) -> Result<ModelConfig> {
     let default_table = naive_pluralize(&snake_case(&input.ident.to_string()));
     let mut table_name = default_table;
     let mut primary_key = "id".to_string();
@@ -111,27 +136,34 @@ fn parse_struct_attrs(input: &DeriveInput) -> ModelConfig {
         if !attr.path().is_ident("model") {
             continue;
         }
-        let _ = attr.parse_nested_meta(|meta| {
+        attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("table") {
                 let _eq: syn::Token![=] = meta.input.parse()?;
                 let lit: LitStr = meta.input.parse()?;
-                table_name = lit.value();
+                let v = lit.value();
+                validate_sql_ident_compile(&v, lit.span())?;
+                table_name = v;
+                Ok(())
             } else if meta.path.is_ident("primary_key") {
                 let _eq: syn::Token![=] = meta.input.parse()?;
                 let lit: LitStr = meta.input.parse()?;
-                primary_key = lit.value();
+                let v = lit.value();
+                validate_sql_ident_compile(&v, lit.span())?;
+                primary_key = v;
+                Ok(())
+            } else {
+                Err(meta.error("Unknown #[model(...)] struct attribute"))
             }
-            Ok(())
-        });
+        })?;
     }
 
-    ModelConfig {
+    Ok(ModelConfig {
         table_name,
         primary_key,
-    }
+    })
 }
 
-fn parse_field_attrs(field: &syn::Field) -> FieldConfig {
+fn parse_field_attrs(field: &syn::Field) -> Result<FieldConfig> {
     let default_col = field
         .ident
         .as_ref()
@@ -140,6 +172,7 @@ fn parse_field_attrs(field: &syn::Field) -> FieldConfig {
 
     let mut config = FieldConfig {
         column_name: default_col,
+        primary_key: false,
         skip: false,
         has_default: false,
         unique: false,
@@ -152,43 +185,61 @@ fn parse_field_attrs(field: &syn::Field) -> FieldConfig {
         if !attr.path().is_ident("model") {
             continue;
         }
-        let _ = attr.parse_nested_meta(|meta| {
+        attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("column") {
                 let _eq: syn::Token![=] = meta.input.parse()?;
                 let lit: LitStr = meta.input.parse()?;
-                config.column_name = lit.value();
+                let v = lit.value();
+                validate_sql_ident_compile(&v, lit.span())?;
+                config.column_name = v;
+                Ok(())
+            } else if meta.path.is_ident("primary_key") {
+                config.primary_key = true;
+                Ok(())
             } else if meta.path.is_ident("skip") {
                 config.skip = true;
+                Ok(())
             } else if meta.path.is_ident("default") {
                 config.has_default = true;
+                Ok(())
             } else if meta.path.is_ident("unique") {
                 config.unique = true;
+                Ok(())
             } else if meta.path.is_ident("has_many") {
                 let _eq: syn::Token![=] = meta.input.parse()?;
                 let lit: LitStr = meta.input.parse()?;
                 config.has_many = Some(lit.value());
                 config.skip = true;
+                Ok(())
             } else if meta.path.is_ident("belongs_to") {
                 let _eq: syn::Token![=] = meta.input.parse()?;
                 let lit: LitStr = meta.input.parse()?;
                 config.belongs_to = Some(lit.value());
+                Ok(())
             } else if meta.path.is_ident("many_to_many") {
                 let _eq: syn::Token![=] = meta.input.parse()?;
                 let lit: LitStr = meta.input.parse()?;
                 config.many_to_many = Some((lit.value(), String::new()));
                 config.skip = true;
+                Ok(())
             } else if meta.path.is_ident("through") {
                 let _eq: syn::Token![=] = meta.input.parse()?;
                 let lit: LitStr = meta.input.parse()?;
+                let v = lit.value();
+                validate_sql_ident_compile(&v, lit.span())?;
                 if let Some((_, ref mut through)) = config.many_to_many {
-                    *through = lit.value();
+                    *through = v;
+                    Ok(())
+                } else {
+                    Err(meta.error("`through` requires `many_to_many` before it"))
                 }
+            } else {
+                Err(meta.error("Unknown #[model(...)] field attribute"))
             }
-            Ok(())
-        });
+        })?;
     }
 
-    config
+    Ok(config)
 }
 
 pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
@@ -212,20 +263,35 @@ pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
         }
     };
 
-    let model_config = parse_struct_attrs(&input);
+    let mut model_config = parse_struct_attrs(&input)?;
     let table_name = &model_config.table_name;
-    let pk = &model_config.primary_key;
 
     let mut model_fields: Vec<ModelField> = Vec::new();
+    let mut field_pk: Option<String> = None;
     for field in fields {
-        let ident = field.ident.clone().unwrap();
-        let config = parse_field_attrs(field);
+        let ident = field.ident.clone().ok_or_else(|| {
+            syn::Error::new_spanned(field, "Model derive requires named struct fields")
+        })?;
+        let config = parse_field_attrs(field)?;
+        if config.primary_key {
+            if field_pk.is_some() {
+                return Err(syn::Error::new_spanned(
+                    field,
+                    "Only one field may be marked with #[model(primary_key)]",
+                ));
+            }
+            field_pk = Some(config.column_name.clone());
+        }
         model_fields.push(ModelField {
             ident,
             _ty: field.ty.clone(),
             config,
         });
     }
+    if let Some(pk_col) = field_pk {
+        model_config.primary_key = pk_col;
+    }
+    let pk = &model_config.primary_key;
 
     // --- Collect SQL columns (non-skipped) ---
     let sql_fields: Vec<&ModelField> = model_fields.iter().filter(|f| !f.config.skip).collect();
@@ -263,11 +329,12 @@ pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
     let update_field_idents: Vec<&Ident> = update_fields.iter().map(|f| &f.ident).collect();
     let update_pk_placeholder = format!("${}", update_fields.len() + 1);
 
-    // Find PK field ident
+    // Find PK field ident early so relation methods use the declared primary key.
     let pk_field = sql_fields
         .iter()
         .find(|f| f.config.column_name == *pk)
         .map(|f| &f.ident);
+    let pk_ident = pk_field.cloned().unwrap_or_else(|| format_ident!("id"));
 
     let qb_ident = format_ident!("{}QueryBuilder", struct_name);
 
@@ -285,15 +352,15 @@ pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
             relation_methods.push(quote! {
                 /// Returns the SQL query for loading the has_many relation.
                 pub fn #method_name(&self) -> (&'static str, ::std::string::String) {
-                    (#query_str, self.id.to_string())
+                    (#query_str, self.#pk_ident.to_string())
                 }
                 /// Executes the has_many relation query against a [`DatabaseAdapter`](::yav::server::adapters::DatabaseAdapter).
                 pub fn #load_method_name(&self, db: &dyn ::yav::server::adapters::DatabaseAdapter) -> ::std::result::Result<::std::vec::Vec<::std::collections::HashMap<::std::string::String, ::std::string::String>>, ::std::string::String> {
                     let (sql, id_param) = self.#method_name();
                     db.query_rows(sql, &[id_param])
                 }
-                /// Eager-loads this `has_many` relation for a slice of parent records in a single
-                /// batch `WHERE fk IN (...)` query (avoiding N+1 round-trips), grouped by parent FK.
+                /// Eager-loads this `has_many` relation for a slice of parent records in batched
+                /// `WHERE fk IN (...)` queries (chunked at 500 to stay below SQLite's parameter limit).
                 pub fn #eager_method_name(
                     parents: &[Self],
                     db: &dyn ::yav::server::adapters::DatabaseAdapter,
@@ -311,19 +378,21 @@ pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
                     if parents.is_empty() {
                         return Ok(grouped);
                     }
-                    let placeholders: ::std::vec::Vec<::std::string::String> =
-                        (1..=parents.len()).map(|i| format!("${i}")).collect();
-                    let params: ::std::vec::Vec<::std::string::String> =
-                        parents.iter().map(|p| p.id.to_string()).collect();
-                    let sql = format!(
-                        "SELECT * FROM {} WHERE {} IN ({})",
-                        #target_table,
-                        #fk_col,
-                        placeholders.join(", ")
-                    );
-                    for row in db.query_rows(&sql, &params)? {
-                        if let Some(fk_val) = row.get(#fk_col).cloned() {
-                            grouped.entry(fk_val).or_default().push(row);
+                    for chunk in parents.chunks(500) {
+                        let placeholders: ::std::vec::Vec<::std::string::String> =
+                            (1..=chunk.len()).map(|i| format!("${i}")).collect();
+                        let params: ::std::vec::Vec<::std::string::String> =
+                            chunk.iter().map(|p| p.#pk_ident.to_string()).collect();
+                        let sql = format!(
+                            "SELECT * FROM {} WHERE {} IN ({})",
+                            #target_table,
+                            #fk_col,
+                            placeholders.join(", ")
+                        );
+                        for row in db.query_rows(&sql, &params)? {
+                            if let Some(fk_val) = row.get(#fk_col).cloned() {
+                                grouped.entry(fk_val).or_default().push(row);
+                            }
                         }
                     }
                     Ok(grouped)
@@ -637,9 +706,11 @@ pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
                 Ok(n)
             }
 
-            /// Returns a SELECT query to find a row by primary key.
+            /// Returns a `SELECT` query to find a row by primary key (escapes SQL string literals).
+            #[deprecated(note = "Use parameterized `find_by_id` instead of string-interpolated SQL")]
             pub fn find_by_id_query<T: ::std::fmt::Display>(id: T) -> ::std::string::String {
-                format!("SELECT * FROM {} WHERE {} = '{}'", #table_name, #pk, id)
+                let escaped = id.to_string().replace('\0', "").replace('\'', "''");
+                format!("SELECT * FROM {} WHERE {} = '{}'", #table_name, #pk, escaped)
             }
 
             /// Returns a SELECT ALL query with optional LIMIT.
@@ -676,12 +747,15 @@ pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
                 (#update_query_str, values)
             }
 
-            /// Returns a DELETE query for the given primary key value.
+            /// Returns a `DELETE` query for the given primary key value (escapes SQL string literals).
+            #[deprecated(note = "Use parameterized `delete_by_id` instead of string-interpolated SQL")]
             pub fn delete_query<T: ::std::fmt::Display>(id: T) -> ::std::string::String {
-                format!("DELETE FROM {} WHERE {} = '{}'", #table_name, #pk, id)
+                let escaped = id.to_string().replace('\0', "").replace('\'', "''");
+                format!("DELETE FROM {} WHERE {} = '{}'", #table_name, #pk, escaped)
             }
 
             /// Returns a DELETE query for this instance.
+            #[allow(deprecated)]
             pub fn delete_self_query(&self) -> ::std::string::String {
                 Self::delete_query(&self.#pk_ident)
             }
@@ -691,9 +765,16 @@ pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
                 #qb_ident::new(#table_name)
             }
 
-            /// Returns a WHERE query for the given column.
+            /// Returns a WHERE query for the given column (validates identifier and escapes SQL literal).
+            #[deprecated(note = "Use `Self::select().where_param(column, value)` for parameterized queries")]
             pub fn find_where(column: &str, value: &str) -> ::std::string::String {
-                format!("SELECT * FROM {} WHERE {} = '{}'", #table_name, column, value)
+                let safe_col = if #qb_ident::is_safe_ident(column) {
+                    column
+                } else {
+                    #pk
+                };
+                let escaped = value.replace('\0', "").replace('\'', "''");
+                format!("SELECT * FROM {} WHERE {} = '{}'", #table_name, safe_col, escaped)
             }
 
             #( #relation_methods )*
@@ -714,6 +795,17 @@ pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
         }
 
         impl #qb_ident {
+            /// Validate a bare SQL identifier (`[A-Za-z_][A-Za-z0-9_]*`) or dotted `table.col`.
+            fn is_safe_ident(ident: &str) -> bool {
+                !ident.is_empty()
+                    && ident.split('.').all(|part| {
+                        !part.is_empty()
+                            && part.bytes().enumerate().all(|(i, b)| {
+                                b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())
+                            })
+                    })
+            }
+
             /// Create a new query builder for the given table.
             pub fn new(table: &'static str) -> Self {
                 Self {
@@ -729,35 +821,87 @@ pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
                 }
             }
 
-            /// Add columns to SELECT (defaults to `*` if empty).
+            /// Add columns to SELECT (defaults to `*` if empty). Invalid identifiers are ignored.
             pub fn columns(mut self, cols: &[&str]) -> Self {
-                self.selects.extend(cols.iter().map(|c| c.to_string()));
+                self.selects.extend(
+                    cols.iter()
+                        .filter(|c| **c == "*" || Self::is_safe_ident(c))
+                        .map(|c| c.to_string()),
+                );
                 self
             }
 
-            /// Add a raw WHERE clause (AND-joined).
+            /// Add a static trusted WHERE clause (AND-joined). Rejects `;`, `--`, `/*`, `*/`, and NUL.
             pub fn filter(mut self, condition: &str) -> Self {
-                self.wheres.push(condition.to_string());
+                if !condition.contains(';')
+                    && !condition.contains("--")
+                    && !condition.contains("/*")
+                    && !condition.contains("*/")
+                    && !condition.contains('\0')
+                {
+                    self.wheres.push(condition.to_string());
+                }
                 self
             }
 
             /// Add a parameterized `WHERE column = $N` clause (SQL-injection safe).
+            /// Rejects invalid column identifiers via assertion to fail closed.
             pub fn where_param(mut self, column: &str, value: impl ::std::fmt::Display) -> Self {
+                assert!(
+                    Self::is_safe_ident(column),
+                    "Invalid SQL column identifier in where_param: {column:?}"
+                );
                 self.params.push(value.to_string());
                 let idx = self.params.len();
                 self.wheres.push(format!("{column} = ${idx}"));
                 self
             }
 
-            /// Add a WHERE column = 'value' clause (use [`where_param`](Self::where_param) for untrusted inputs).
+            /// Fallible variant of [`where_param`](Self::where_param) validating `column` against
+            /// the model's declared columns.
+            pub fn try_where_param(
+                mut self,
+                column: &str,
+                value: impl ::std::fmt::Display,
+            ) -> ::std::result::Result<Self, ::std::string::String> {
+                if !#struct_name::columns().contains(&column) {
+                    return Err(format!("Unknown column '{column}' on table '{}'", self.table));
+                }
+                self.params.push(value.to_string());
+                let idx = self.params.len();
+                self.wheres.push(format!("{column} = ${idx}"));
+                Ok(self)
+            }
+
+            /// Add a WHERE column = 'value' clause (prefer [`where_param`](Self::where_param) for untrusted inputs).
+            #[deprecated(note = "Use `where_param` for parameterized SQL queries")]
             pub fn where_eq(mut self, column: &str, value: &str) -> Self {
-                self.wheres.push(format!("{column} = '{}'", value.replace('\'', "''")));
+                assert!(
+                    Self::is_safe_ident(column),
+                    "Invalid SQL column identifier in where_eq: {column:?}"
+                );
+                let escaped = value.replace('\0', "").replace('\'', "''");
+                self.wheres.push(format!("{column} = '{escaped}'"));
                 self
             }
 
-            /// Add an ORDER BY clause.
+            /// Add an ORDER BY clause (validated to prevent SQL injection).
             pub fn order(mut self, clause: &str) -> Self {
-                self.order_by = Some(clause.to_string());
+                let valid = clause.split(',').all(|item| {
+                    let mut parts = item.split_whitespace();
+                    match (parts.next(), parts.next(), parts.next()) {
+                        (Some(col), None, None) => Self::is_safe_ident(col),
+                        (Some(col), Some(dir), None) => {
+                            Self::is_safe_ident(col)
+                                && (dir.eq_ignore_ascii_case("ASC")
+                                    || dir.eq_ignore_ascii_case("DESC"))
+                        }
+                        _ => false,
+                    }
+                });
+                if valid {
+                    self.order_by = Some(clause.to_string());
+                }
                 self
             }
 
@@ -783,15 +927,24 @@ pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
                 self.skip(n)
             }
 
-            /// Add a JOIN clause.
+            /// Add a JOIN clause (rejects `;`, `--`, `/*`, `*/`, and NUL).
             pub fn join(mut self, clause: &str) -> Self {
-                self.joins.push(clause.to_string());
+                if !clause.contains(';')
+                    && !clause.contains("--")
+                    && !clause.contains("/*")
+                    && !clause.contains("*/")
+                    && !clause.contains('\0')
+                {
+                    self.joins.push(clause.to_string());
+                }
                 self
             }
 
-            /// Add a GROUP BY clause.
+            /// Add a GROUP BY clause (accepts comma-separated validated column identifiers).
             pub fn group(mut self, clause: &str) -> Self {
-                self.group_by = Some(clause.to_string());
+                if clause.split(',').all(|c| Self::is_safe_ident(c.trim())) {
+                    self.group_by = Some(clause.to_string());
+                }
                 self
             }
 

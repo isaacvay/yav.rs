@@ -59,7 +59,7 @@ impl FormErrors {
         self
     }
 
-    /// Validate that a field meets a minimum length.
+    /// Validate that a field meets a minimum length (in Unicode scalar values).
     pub fn min_length(
         &mut self,
         field: &str,
@@ -67,7 +67,7 @@ impl FormErrors {
         min: usize,
         message: impl Into<String>,
     ) -> &mut Self {
-        if value.trim().len() < min {
+        if value.trim().chars().count() < min {
             self.add(field, message);
         }
         self
@@ -76,7 +76,22 @@ impl FormErrors {
     /// Validate that a field matches a basic valid email format.
     pub fn email(&mut self, field: &str, value: &str, message: impl Into<String>) -> &mut Self {
         let trimmed = value.trim();
-        if !trimmed.contains('@') || !trimmed.contains('.') || trimmed.len() < 5 {
+        let valid = match trimmed.split_once('@') {
+            Some((local, domain)) => {
+                !local.is_empty()
+                    && !domain.is_empty()
+                    && !domain.contains('@')
+                    && !trimmed.chars().any(char::is_whitespace)
+                    && !trimmed.chars().any(char::is_control)
+                    && domain.contains('.')
+                    && !domain.starts_with('.')
+                    && !domain.ends_with('.')
+                    && !domain.contains("..")
+                    && domain.rsplit('.').next().is_some_and(|tld| tld.len() >= 2)
+            }
+            None => false,
+        };
+        if !valid {
             self.add(field, message);
         }
         self
@@ -376,12 +391,6 @@ fn parse_multipart_part(part: &[u8], form: &mut MultipartForm) -> Result<(), &'s
     }
 
     let name = name.ok_or("Multipart part is missing its field name")?;
-    // Keep the historical text view: even binary parts are visible (lossily)
-    // through FormData so existing callers keep working.
-    form.fields
-        .0
-        .insert(name.clone(), String::from_utf8_lossy(body).into_owned());
-
     if filename.is_some() {
         form.files.push(UploadedFile::new(
             name,
@@ -389,6 +398,10 @@ fn parse_multipart_part(part: &[u8], form: &mut MultipartForm) -> Result<(), &'s
             content_type,
             body.to_vec(),
         ));
+    } else {
+        form.fields
+            .0
+            .insert(name, String::from_utf8_lossy(body).into_owned());
     }
     Ok(())
 }
@@ -458,8 +471,6 @@ pub const CSRF_FIELD_NAME: &str = "_csrf";
 
 /// Canonical HTTP header name for anti-CSRF token in AJAX/HTMX submissions.
 pub const CSRF_HEADER_NAME: &str = "x-csrf-token";
-
-static CSRF_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Extracted URL-encoded form fields (`application/x-www-form-urlencoded`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -669,6 +680,22 @@ where
     }
 }
 
+fn extract_multipart_boundary(content_type: &str) -> Option<String> {
+    content_type.split(';').find_map(|part| {
+        let trimmed = part.trim();
+        let (k, v) = trimmed.split_once('=')?;
+        if !k.trim().eq_ignore_ascii_case("boundary") {
+            return None;
+        }
+        let raw = v.trim().trim_matches('"').trim();
+        if raw.is_empty() {
+            None
+        } else {
+            Some(raw.to_string())
+        }
+    })
+}
+
 impl<S> axum::extract::FromRequest<S> for FormData
 where
     S: Send + Sync,
@@ -696,17 +723,9 @@ where
         }
 
         if ct_lower.starts_with("multipart/form-data") {
-            if let Some(b_idx) = content_type.find("boundary=") {
-                let boundary = content_type[b_idx + 9..]
-                    .split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .trim_matches('"');
-                if !boundary.is_empty() {
-                    return Self::from_multipart_bytes(&bytes, boundary)
-                        .map_err(|msg| (StatusCode::BAD_REQUEST, msg));
-                }
+            if let Some(boundary) = extract_multipart_boundary(&content_type) {
+                return Self::from_multipart_bytes(&bytes, &boundary)
+                    .map_err(|msg| (StatusCode::BAD_REQUEST, msg));
             }
         }
 
@@ -746,21 +765,7 @@ where
             ));
         }
 
-        let boundary = content_type
-            .find("boundary=")
-            .and_then(|b_idx| {
-                let raw = content_type[b_idx + 9..]
-                    .split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .trim_matches('"');
-                if raw.is_empty() {
-                    None
-                } else {
-                    Some(raw.to_string())
-                }
-            })
+        let boundary = extract_multipart_boundary(&content_type)
             .ok_or((StatusCode::BAD_REQUEST, "Missing multipart boundary"))?;
 
         let bytes = axum::body::to_bytes(req.into_body(), MAX_MULTIPART_BODY_BYTES)
@@ -871,14 +876,7 @@ impl CsrfToken {
             }
             hex
         } else {
-            tracing::error!("OS CSPRNG getrandom failed while generating CSRF seed");
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let seq = CSRF_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let pid = std::process::id();
-            format!("yav-csrf-{nanos}-{seq}-{pid}")
+            panic!("FATAL: OS CSPRNG getrandom failed while generating CSRF token seed");
         }
     }
 

@@ -439,7 +439,7 @@ fn escape_json_ld_inline(ld: &str) -> String {
 }
 
 /// Metadata for a page component, used by the router, SEO engine, and document shell.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PageMeta {
     /// Page title for the `<title>` tag.
     pub title: Option<String>,

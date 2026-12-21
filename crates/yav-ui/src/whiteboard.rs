@@ -260,6 +260,39 @@ impl Component for Whiteboard {
                         escape_html(&elem.stroke_color)
                     ));
                 }
+                WhiteboardTool::Line => {
+                    if elem.points.len() >= 2 {
+                        let (p0, p1) = (elem.points[0], elem.points[1]);
+                        svg_elements.push_str(&format!(
+                            "<line id=\"{}\" x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"{}\" stroke-width=\"{:.1}\" stroke-linecap=\"round\" />\n",
+                            escape_html(&elem.id),
+                            p0.0, p0.1, p1.0, p1.1,
+                            escape_html(&elem.stroke_color),
+                            elem.stroke_width
+                        ));
+                    }
+                }
+                WhiteboardTool::Arrow => {
+                    if elem.points.len() >= 2 {
+                        let (p0, p1) = (elem.points[0], elem.points[1]);
+                        let angle = (p1.1 - p0.1).atan2(p1.0 - p0.0);
+                        let head = 10.0;
+                        let ax1 = p1.0 - head * (angle - 0.5).cos();
+                        let ay1 = p1.1 - head * (angle - 0.5).sin();
+                        let ax2 = p1.0 - head * (angle + 0.5).cos();
+                        let ay2 = p1.1 - head * (angle + 0.5).sin();
+                        svg_elements.push_str(&format!(
+                            "<g id=\"{}\"><line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"{}\" stroke-width=\"{:.1}\" stroke-linecap=\"round\" /><polyline points=\"{:.1},{:.1} {:.1},{:.1} {:.1},{:.1}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{:.1}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" /></g>\n",
+                            escape_html(&elem.id),
+                            p0.0, p0.1, p1.0, p1.1,
+                            escape_html(&elem.stroke_color),
+                            elem.stroke_width,
+                            ax1, ay1, p1.0, p1.1, ax2, ay2,
+                            escape_html(&elem.stroke_color),
+                            elem.stroke_width
+                        ));
+                    }
+                }
                 WhiteboardTool::Rectangle => {
                     if elem.points.len() >= 2 {
                         let (p0, p1) = (elem.points[0], elem.points[1]);
@@ -342,7 +375,15 @@ impl Component for Whiteboard {
             String::new()
         };
 
-        // Grid background pattern
+        // Grid background pattern (escape self.id to prevent SVG/HTML attribute injection)
+        let safe_id = escape_html(&self.id);
+        let active_tool_attr = self.active_tool.as_str();
+        let safe_active_color = escape_html(&self.active_color);
+        let ws_attr = self
+            .ws_sync_url
+            .as_deref()
+            .and_then(yav_core::escape_url)
+            .unwrap_or_default();
         let svg = format!(
             "<svg id=\"{id}-svg\" class=\"w-full h-full cursor-crosshair\" viewBox=\"0 0 {w} {h}\">\
                 <defs>\
@@ -355,23 +396,27 @@ impl Component for Whiteboard {
                     {elements}\
                 </g>\
             </svg>",
-            id = self.id,
+            id = safe_id,
             w = self.width,
             h = self.height,
             elements = svg_elements
         );
 
-        Node::Element(
-            Element::new("div")
-                .attr("id", &self.id)
-                .attr("class", &container_class)
-                .attr(
-                    "style",
-                    format!("height: {}px; max-width: {}px;", self.height, self.width),
-                )
-                .child(Node::Raw(svg))
-                .child(Node::Raw(toolbar)),
-        )
+        let mut root = Element::new("div")
+            .attr("id", &self.id)
+            .attr("class", &container_class)
+            .attr("data-active-tool", active_tool_attr)
+            .attr("data-active-color", safe_active_color)
+            .attr(
+                "style",
+                format!("height: {}px; max-width: {}px;", self.height, self.width),
+            )
+            .child(Node::Raw(svg))
+            .child(Node::Raw(toolbar));
+        if !ws_attr.is_empty() {
+            root = root.attr("data-ws-sync", ws_attr);
+        }
+        Node::Element(root)
     }
 }
 

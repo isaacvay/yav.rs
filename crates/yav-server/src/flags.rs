@@ -156,30 +156,56 @@ impl TenantContext {
     }
 
     /// Resolve a tenant identifier from an HTTP `Host` header subdomain (`acme.example.com` -> `Some("acme")`),
-    /// an explicit `X-Tenant-Id` header, or a `/t/<tenant>/...` path prefix.
+    /// an explicit `X-Tenant-Id` header (only when stripped/set by a trusted reverse proxy), or a `/t/<tenant>/...` path prefix.
+    ///
+    /// Security note: prefer [`Self::resolve_with_trust`] with `trust_tenant_header = false`
+    /// unless your edge proxy unconditionally overwrites `X-Tenant-Id`.
     pub fn resolve(
         host_header: Option<&str>,
         tenant_header: Option<&str>,
         path: &str,
         root_domain: &str,
     ) -> Option<String> {
-        if let Some(th) = tenant_header {
-            let trimmed = th.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+        Self::resolve_with_trust(host_header, tenant_header, path, root_domain, true)
+    }
+
+    /// Resolve a tenant identifier with explicit control over whether `X-Tenant-Id` is trusted.
+    pub fn resolve_with_trust(
+        host_header: Option<&str>,
+        tenant_header: Option<&str>,
+        path: &str,
+        root_domain: &str,
+        trust_tenant_header: bool,
+    ) -> Option<String> {
+        fn sanitize_tenant(raw: &str) -> Option<String> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 64
+                || !trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return None;
+            }
+            Some(trimmed.to_string())
+        }
+        if trust_tenant_header {
+            if let Some(th) = tenant_header.and_then(sanitize_tenant) {
+                return Some(th);
             }
         }
         if let Some(rest) = path.strip_prefix("/t/") {
-            let seg = rest.split('/').next().unwrap_or("");
-            if !seg.is_empty() {
-                return Some(seg.to_string());
+            if let Some(seg) = rest.split('/').next().and_then(sanitize_tenant) {
+                return Some(seg);
             }
         }
         if let Some(host) = host_header {
             let clean_host = host.split(':').next().unwrap_or(host);
             if let Some(sub) = clean_host.strip_suffix(&format!(".{root_domain}")) {
-                if !sub.is_empty() && sub != "www" {
-                    return Some(sub.to_string());
+                if sub != "www" {
+                    if let Some(sanitized) = sanitize_tenant(sub) {
+                        return Some(sanitized);
+                    }
                 }
             }
         }
@@ -372,17 +398,22 @@ fn compute_audit_hash(
     metadata: &BTreeMap<String, String>,
     prev_hash: &str,
 ) -> String {
+    fn feed_lp(hasher: &mut Sha256, s: &str) {
+        hasher.update((s.len() as u64).to_le_bytes());
+        hasher.update(s.as_bytes());
+    }
     let mut hasher = Sha256::new();
     hasher.update(seq.to_le_bytes());
-    hasher.update(actor.as_bytes());
-    hasher.update(tenant.as_bytes());
-    hasher.update(action.as_bytes());
-    hasher.update(resource.as_bytes());
+    feed_lp(&mut hasher, actor);
+    feed_lp(&mut hasher, tenant);
+    feed_lp(&mut hasher, action);
+    feed_lp(&mut hasher, resource);
+    hasher.update((metadata.len() as u64).to_le_bytes());
     for (k, v) in metadata {
-        hasher.update(k.as_bytes());
-        hasher.update(v.as_bytes());
+        feed_lp(&mut hasher, k);
+        feed_lp(&mut hasher, v);
     }
-    hasher.update(prev_hash.as_bytes());
+    feed_lp(&mut hasher, prev_hash);
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(64);
     for b in digest {

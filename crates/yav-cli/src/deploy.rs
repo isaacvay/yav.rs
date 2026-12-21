@@ -98,27 +98,30 @@ pub fn run(target: &DeployTarget) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn detect_app_name() -> String {
-    if let Ok(content) = fs::read_to_string("package.yavml") {
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("name =") {
-                if let Some(val) = trimmed.split('=').nth(1) {
-                    return val.trim().trim_matches('"').trim_matches('\'').to_string();
-                }
-            }
-        }
-    }
-    if let Ok(content) = fs::read_to_string("Cargo.toml") {
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("name =") {
-                if let Some(val) = trimmed.split('=').nth(1) {
-                    return val.trim().trim_matches('"').trim_matches('\'').to_string();
-                }
-            }
-        }
-    }
-    "yav-app".to_string()
+    let raw = if let Ok(content) = fs::read_to_string("package.yavml") {
+        content
+            .lines()
+            .find_map(|line| {
+                let trimmed = line.trim();
+                trimmed
+                    .strip_prefix("name =")
+                    .map(|val| val.trim().trim_matches('"').trim_matches('\'').to_string())
+            })
+            .unwrap_or_default()
+    } else if let Ok(content) = fs::read_to_string("Cargo.toml") {
+        content
+            .lines()
+            .find_map(|line| {
+                let trimmed = line.trim();
+                trimmed
+                    .strip_prefix("name =")
+                    .map(|val| val.trim().trim_matches('"').trim_matches('\'').to_string())
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    crate::docker::sanitize_app_name(&raw)
 }
 
 fn scaffold_fly(force: bool) -> Result<(), Box<dyn std::error::Error>> {
@@ -348,74 +351,17 @@ fn scaffold_caddy(force: bool) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Generate an optimized Docker multi-stage Dockerfile for Yav applications.
+/// Generate an optimized Docker multi-stage Dockerfile for Yav applications
+/// (delegates to [`crate::docker::generate_dockerfile_with_tw`] for a single verified template).
 pub fn generate_dockerfile(app_name: &str) -> String {
     let manifest = yav_build::PackageYav::discover().ok();
     let tw_version = manifest
         .as_ref()
         .map(|m| m.tailwind.version.as_str())
         .unwrap_or("3.4.17");
-    format!(
-        r#"# ─── Stage 1: Build ───────────────────────────────────────────────────
-FROM rust:1.94-slim-bookworm AS builder
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    pkg-config libssl-dev curl ca-certificates && rm -rf /var/lib/apt/lists/*
-
-WORKDIR /build
-
-# Cache dependencies — copy manifests first
-COPY Cargo.toml Cargo.lock* package.yavml* ./
-RUN mkdir -p src && echo 'fn main() {{}}' > src/main.rs
-RUN cargo build --release 2>/dev/null || true
-RUN rm -rf src
-
-# Copy real source, build binary, and compile Tailwind CSS if present
-COPY . .
-RUN mkdir -p /build/public && \
-    touch src/main.rs && cargo build --release --locked && \
-    TW_IN=""; \
-    if [ -f "src/styles/app.css" ]; then TW_IN="src/styles/app.css"; \
-    elif [ -f "public/input.css" ]; then TW_IN="public/input.css"; fi; \
-    if [ -n "$TW_IN" ]; then \
-      ARCH=$(uname -m); \
-      if [ "$ARCH" = "aarch64" ]; then TW_ARCH="linux-arm64"; else TW_ARCH="linux-x64"; fi; \
-      curl -sSL "https://github.com/tailwindlabs/tailwindcss/releases/download/v{tw_version}/tailwindcss-${{TW_ARCH}}" -o /tmp/tailwindcss && \
-      chmod +x /tmp/tailwindcss && \
-      /tmp/tailwindcss -i "$TW_IN" -o public/styles.css --content "./src/**/*.{{rs,yavml,yav,rsx,html}},./public/**/*.html" --minify; \
-    fi
-
-# ─── Stage 2: Runtime ────────────────────────────────────────────────
-FROM debian:bookworm-slim AS runtime
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl && rm -rf /var/lib/apt/lists/*
-
-RUN groupadd --gid 1001 yav && \
-    useradd --uid 1001 --gid yav --shell /bin/false yav
-
-WORKDIR /app
-
-COPY --from=builder /build/target/release/{app_name} /app/{app_name}
-COPY --from=builder /build/public /app/public
-
-RUN mkdir -p /app/data && chown -R yav:yav /app
-
-USER yav
-
-ENV YAV_ENV=production
-ENV HOST=0.0.0.0
-ENV PORT=3000
-ENV RUST_LOG=info
-
-EXPOSE 3000
-
-HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:3000/healthz || exit 1
-
-ENTRYPOINT ["/app/{app_name}"]
-"#
-    )
+    let has_crates = Path::new("crates").exists();
+    let has_public = Path::new("public").exists();
+    crate::docker::generate_dockerfile_with_tw(app_name, has_crates, has_public, tw_version)
 }
 
 fn scaffold_docker(force: bool) -> Result<(), Box<dyn std::error::Error>> {
@@ -432,14 +378,16 @@ fn scaffold_docker(force: bool) -> Result<(), Box<dyn std::error::Error>> {
     if !ignore_path.exists() || force {
         fs::write(
             ignore_path,
-            "target/\n.git/\n.env\nnode_modules/\n*.md\n!README.md\n.vscode/\n.idea/\n",
+            "target/\n.git/\n.gitignore\n.env*\nnode_modules/\n*.md\n!README.md\n.vscode/\n.idea/\ndist/\n",
         )?;
         println!("\x1b[32m✔ Created .dockerignore\x1b[0m");
     }
 
-    println!("\x1b[32m✔ Created Dockerfile (multi-stage, cached deps, non-root user)\x1b[0m");
+    println!("\x1b[32m✔ Created Dockerfile (multi-stage, verified Tailwind SHA-256, non-root user)\x1b[0m");
     println!("  Build:  docker build -t {app_name} .");
-    println!("  Run:    docker run -p 3000:3000 --env SESSION_SECRET=changeme {app_name}");
+    println!(
+        "  Run:    docker run -p 3000:3000 --env SESSION_SECRET=\"$(openssl rand -hex 32)\" {app_name}"
+    );
     Ok(())
 }
 
@@ -706,14 +654,14 @@ mod tests {
         assert!(caddy.contains("encode zstd gzip"));
 
         let dockerfile = generate_dockerfile("my-saas");
-        assert!(dockerfile.contains("FROM rust:1.94-slim-bookworm AS builder"));
-        assert!(dockerfile.contains("FROM debian:bookworm-slim AS runtime"));
-        assert!(dockerfile.contains("/app/my-saas"));
+        assert!(dockerfile.contains("FROM rust:1.94-alpine3.21 AS builder"));
+        assert!(dockerfile.contains("FROM alpine:3.21 AS runtime"));
+        assert!(dockerfile.contains("/app/target/release/my-saas /app/server"));
         assert!(dockerfile.contains("HEALTHCHECK"));
-        assert!(dockerfile.contains("curl -fsS http://127.0.0.1:3000/healthz"));
+        assert!(dockerfile.contains("http://127.0.0.1:3000/healthz"));
         assert!(!dockerfile.contains("/dev/tcp"));
         assert!(dockerfile.contains("mkdir -p /app/data"));
-        assert!(dockerfile.contains("USER yav"));
+        assert!(dockerfile.contains("USER appuser"));
 
         let compose = generate_compose_yml("my-saas");
         assert!(compose.contains("my-saas:"));

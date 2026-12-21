@@ -17,5 +17,5 @@ updates:
     schedule:
       interval: weekly
     ignore:
-      # Keep the MSRV CI job pinned to Cargo.toml's rust-version = "1.88"
+      # Keep the MSRV CI job pinned to Cargo.toml's rust-version = "1.94"
       - dependency-name: "dtolnay/rust-toolchain"

@@ -72,12 +72,16 @@ impl PowShield {
         let now_secs = (now_nanos / 1_000_000_000) as u64;
         let expires_at = now_secs + self.ttl_seconds;
 
-        // Generate 16 bytes of unique random salt
-        let mut hasher = Sha256::new();
-        hasher.update(now_nanos.to_le_bytes());
-        hasher.update(count.to_le_bytes());
-        hasher.update(&self.secret);
-        let salt = hex_encode(&hasher.finalize()[..16]);
+        // Generate 16 bytes of cryptographically secure random salt (fallback mixes time + counter + secret)
+        let mut salt_bytes = [0u8; 16];
+        if getrandom::getrandom(&mut salt_bytes).is_err() {
+            let mut hasher = Sha256::new();
+            hasher.update(now_nanos.to_le_bytes());
+            hasher.update(count.to_le_bytes());
+            hasher.update(&self.secret);
+            salt_bytes.copy_from_slice(&hasher.finalize()[..16]);
+        }
+        let salt = hex_encode(&salt_bytes);
 
         let signature = self.sign_payload(&salt, self.difficulty, expires_at);
 
@@ -90,6 +94,8 @@ impl PowShield {
     }
 
     /// Verify that the client's nonce satisfies the puzzle difficulty and signature is authentic.
+    ///
+    /// Note: For stateless replay protection across calls, pair with [`verify_once`](Self::verify_once).
     pub fn verify(&self, challenge: &PowChallenge, nonce: &str) -> Result<(), &'static str> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -119,6 +125,39 @@ impl PowShield {
 
         Ok(())
     }
+
+    /// Verify a PoW challenge and record its salt in a bounded replay cache so each
+    /// solved challenge can be accepted only once until expiry.
+    pub fn verify_once(&self, challenge: &PowChallenge, nonce: &str) -> Result<(), &'static str> {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+
+        static USED_SALTS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+        self.verify(challenge, nonce)?;
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let cache = USED_SALTS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, exp| *exp >= now);
+        if map.contains_key(&challenge.salt) {
+            return Err("Challenge has already been used");
+        }
+        const MAX_USED_POW_SALTS: usize = 50_000;
+        if map.len() >= MAX_USED_POW_SALTS {
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(challenge.salt.clone(), challenge.expires_at);
+        Ok(())
+    }
 }
 
 /// Helper generating client-side JavaScript solving the PoW in the background.
@@ -128,14 +167,19 @@ async function solvePow(salt, diff){
   var prefix = '0'.repeat(diff);
   var nonce = 0;
   var enc = new TextEncoder();
-  while(true){
+  var maxAttempts = 2000000;
+  while(nonce < maxAttempts){
     var str = salt + nonce;
     var buf = await crypto.subtle.digest('SHA-256', enc.encode(str));
     var arr = Array.from(new Uint8Array(buf));
     var hex = arr.map(b => b.toString(16).padStart(2, '0')).join('');
     if(hex.startsWith(prefix)) return nonce.toString();
     nonce++;
+    if((nonce & 63) === 0){
+      await new Promise(function(r){ setTimeout(r, 0); });
+    }
   }
+  return '';
 }
 window.addEventListener('DOMContentLoaded', async function(){
   var f = document.querySelector('form[data-yav-pow]');
@@ -165,7 +209,8 @@ impl Honeypot {
 
     /// Render hidden form input element designed to trap dumb bot parsers.
     pub fn render_input(field_name: Option<&str>) -> String {
-        let name = field_name.unwrap_or(Self::DEFAULT_FIELD);
+        let raw_name = field_name.unwrap_or(Self::DEFAULT_FIELD);
+        let name = yav_core::escape_attribute(raw_name);
         format!(
             r#"<div style="position:absolute;left:-9999px;opacity:0;pointer-events:none;height:0;overflow:hidden;" aria-hidden="true" tabindex="-1">
   <label for="{name}">Do not fill this field</label>

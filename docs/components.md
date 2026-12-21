@@ -1302,7 +1302,7 @@ use yav::ui::terminal::{Terminal, AnsiSpan};
 let terminal = Terminal::new("main-shell")
     .title("zsh — production-cluster-01")
     .prompt("root@yav-node-01:~$ ")
-    .line("Initializing Yav kernel v0.2.5...")
+    .line("Initializing Yav kernel v0.2.6...")
     .line("\x1b[32m[OK]\x1b[0m Axum HTTP runtime bound to 0.0.0.0:3000")
     .line("\x1b[33m[WARN]\x1b[0m Storage cache sync pending")
     .height("450px");
@@ -1608,7 +1608,7 @@ let chart = gantt_chart()
     .days(30)
     .task(GanttTask::new("t1", "Frontend UI Architecture", 0, 8).progress(0.85))
     .task(GanttTask::new("t2", "Backend Distributed Cache", 6, 10).progress(0.60).depends_on("t1"))
-    .task(GanttTask::milestone("m1", "Production Release v0.2.5", 24));
+    .task(GanttTask::milestone("m1", "Production Release v0.2.6", 24));
 
 rsx! {
     <div class="overflow-x-auto p-4">

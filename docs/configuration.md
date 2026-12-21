@@ -11,7 +11,7 @@ It allows you to declare project identity, HTTP server settings, Tailwind CSS co
 ```toml
 [package]
 name = "my-awesome-app"
-version = "0.1.0"
+version = "0.2.6"
 description = "A blazing-fast web application built with Yav"
 authors = ["Jane Doe <jane@example.com>"]
 license = "MIT"

@@ -205,20 +205,33 @@ function scanLinks() {
   document.querySelectorAll('a[data-prefetch="true"]').forEach(el => observer.observe(el));
 }
 
+function isSafeExternalUrl(href) {
+  try {
+    const parsed = new URL(href, window.location.href);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 async function navigate(url, push = true) {
   if (!isInternalUrl(url)) {
-    window.location.href = url;
+    if (isSafeExternalUrl(url)) window.location.href = url;
     return;
   }
   let html = cache.get(url);
   if (!html) {
     try {
       const res = await fetch(url);
-      if (!res.ok) { window.location.href = url; return; }
+      if (!res.ok || res.redirected) {
+        cache.clear();
+        if (isSafeExternalUrl(res.url || url)) window.location.href = res.url || url;
+        return;
+      }
       html = await res.text();
       setCache(url, html);
     } catch {
-      window.location.href = url;
+      if (isSafeExternalUrl(url)) window.location.href = url;
       return;
     }
   }
@@ -226,11 +239,29 @@ async function navigate(url, push = true) {
   const parser = new DOMParser();
   const doc = parser.parseFromString(html, 'text/html');
 
+  // If stylesheets changed across routes, fall back to a full navigation so styles stay in sync.
+  const curCss = Array.from(document.head.querySelectorAll('link[rel="stylesheet"]')).map(l => l.getAttribute('href') || '').sort().join('|');
+  const newCss = Array.from(doc.head.querySelectorAll('link[rel="stylesheet"]')).map(l => l.getAttribute('href') || '').sort().join('|');
+  if (curCss !== newCss) {
+    window.location.href = url;
+    return;
+  }
+
   const currentMain = document.querySelector('main');
   const newMain = doc.querySelector('main');
 
   const applyUpdate = () => {
     if (doc.title) document.title = doc.title;
+    const newDesc = doc.head.querySelector('meta[name="description"]');
+    if (newDesc) {
+      let curDesc = document.head.querySelector('meta[name="description"]');
+      if (!curDesc) {
+        curDesc = document.createElement('meta');
+        curDesc.setAttribute('name', 'description');
+        document.head.appendChild(curDesc);
+      }
+      curDesc.setAttribute('content', newDesc.getAttribute('content') || '');
+    }
     if (currentMain && newMain) {
       currentMain.replaceWith(newMain);
     } else {

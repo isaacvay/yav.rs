@@ -239,10 +239,19 @@ pub fn apply_fixes(root: &Path) -> Result<Vec<String>, Box<dyn std::error::Error
     let yavml = root.join("package.yavml");
     let cargo_toml = root.join("Cargo.toml");
     if !yavml.exists() && cargo_toml.exists() && !root.join("crates").is_dir() {
-        let name = root
+        let raw_name = root
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("yav-app");
+        let name: String = raw_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let name = if name.is_empty() {
+            "yav-app".to_string()
+        } else {
+            name
+        };
         let default_yavml = format!(
             "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[server]\nhost = \"127.0.0.1\"\nport = 3000\n"
         );

@@ -137,6 +137,9 @@ impl DesignTokens {
         for (name, val) in &self.transitions {
             css.push_str(&format!("  --transition-{name}: {val};\n"));
         }
+        for (name, val) in &self.breakpoints {
+            css.push_str(&format!("  --breakpoint-{name}: {val};\n"));
+        }
         for (category, tokens) in &self.custom {
             for (name, val) in tokens {
                 css.push_str(&format!("  --{category}-{name}: {val};\n"));
@@ -164,44 +167,32 @@ impl DesignTokens {
         css
     }
 
-    /// Generate a Tailwind CSS v3+ config extend block (JSON).
+    /// Generate a Tailwind CSS v3+ config extend block (strict valid JSON, no trailing commas).
     pub fn to_tailwind_extend(&self) -> String {
-        let mut tw = String::from("{\n");
-
-        if !self.colors.is_empty() {
-            tw.push_str("  \"colors\": {\n");
-            for name in self.colors.keys() {
-                tw.push_str(&format!("    \"{name}\": \"var(--color-{name})\",\n"));
+        let mut root = serde_json::Map::new();
+        let insert_section = |root: &mut serde_json::Map<String, serde_json::Value>,
+                              key: &str,
+                              prefix: &str,
+                              map: &BTreeMap<String, String>| {
+            if !map.is_empty() {
+                let mut sec = serde_json::Map::new();
+                for name in map.keys() {
+                    sec.insert(
+                        name.clone(),
+                        serde_json::Value::String(format!("var(--{prefix}-{name})")),
+                    );
+                }
+                root.insert(key.to_string(), serde_json::Value::Object(sec));
             }
-            tw.push_str("  },\n");
-        }
-
-        if !self.spacing.is_empty() {
-            tw.push_str("  \"spacing\": {\n");
-            for name in self.spacing.keys() {
-                tw.push_str(&format!("    \"{name}\": \"var(--spacing-{name})\",\n"));
-            }
-            tw.push_str("  },\n");
-        }
-
-        if !self.fonts.is_empty() {
-            tw.push_str("  \"fontFamily\": {\n");
-            for name in self.fonts.keys() {
-                tw.push_str(&format!("    \"{name}\": \"var(--font-{name})\",\n"));
-            }
-            tw.push_str("  },\n");
-        }
-
-        if !self.radii.is_empty() {
-            tw.push_str("  \"borderRadius\": {\n");
-            for name in self.radii.keys() {
-                tw.push_str(&format!("    \"{name}\": \"var(--radius-{name})\",\n"));
-            }
-            tw.push_str("  },\n");
-        }
-
-        tw.push_str("}\n");
-        tw
+        };
+        insert_section(&mut root, "colors", "color", &self.colors);
+        insert_section(&mut root, "spacing", "spacing", &self.spacing);
+        insert_section(&mut root, "fontFamily", "font", &self.fonts);
+        insert_section(&mut root, "borderRadius", "radius", &self.radii);
+        insert_section(&mut root, "boxShadow", "shadow", &self.shadows);
+        insert_section(&mut root, "screens", "breakpoint", &self.breakpoints);
+        serde_json::to_string_pretty(&serde_json::Value::Object(root))
+            .unwrap_or_else(|_| "{}".to_string())
     }
 
     /// Return the total number of defined tokens.
@@ -335,14 +326,18 @@ impl ComponentVariants {
 pub const THEME_TOGGLE_SCRIPT: &str = r#"
 <script>
 (function() {
-    var theme = localStorage.getItem('yav-theme') ||
-        (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+    var stored = null;
+    try { stored = localStorage.getItem('yav-theme'); } catch (_) {}
+    var theme = stored ||
+        (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
     document.documentElement.setAttribute('data-theme', theme);
+    document.documentElement.classList.toggle('dark', theme === 'dark');
     window.__yavToggleTheme = function() {
         var current = document.documentElement.getAttribute('data-theme');
         var next = current === 'dark' ? 'light' : 'dark';
         document.documentElement.setAttribute('data-theme', next);
-        localStorage.setItem('yav-theme', next);
+        document.documentElement.classList.toggle('dark', next === 'dark');
+        try { localStorage.setItem('yav-theme', next); } catch (_) {}
         document.dispatchEvent(new CustomEvent('yav:theme-change', { detail: next }));
     };
 })();

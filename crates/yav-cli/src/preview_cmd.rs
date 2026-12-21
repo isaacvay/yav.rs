@@ -99,13 +99,10 @@ fn header_pattern_matches(pattern: &str, path: &str) -> bool {
     if let Some(suffix) = pattern.strip_prefix("/*.") {
         return path.ends_with(&format!(".{suffix}"));
     }
+    if let Some((dir_prefix, ext_glob)) = pattern.split_once("*.") {
+        return path.starts_with(dir_prefix) && path.ends_with(&format!(".{ext_glob}"));
+    }
     if let Some(prefix) = pattern.strip_suffix('*') {
-        if let Some(dot_ext) = prefix.strip_suffix('.') {
-            return path.starts_with(dot_ext);
-        }
-        if let Some((dir_prefix, ext_glob)) = pattern.split_once("*.") {
-            return path.starts_with(dir_prefix) && path.ends_with(&format!(".{ext_glob}"));
-        }
         return path.starts_with(prefix);
     }
     false
@@ -138,8 +135,9 @@ pub fn resolve_preview_candidate(dist_dir: &Path, req_path: &str) -> Option<Path
         }
     }
 
-    // 3. Flat HTML fallback: `/about` -> `<dist>/about.html`
-    if !trimmed.is_empty() && !trimmed.ends_with('/') && !trimmed.contains('.') {
+    // 3. Flat HTML fallback: `/about` -> `<dist>/about.html` (check last segment for extension)
+    let last_seg = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    if !trimmed.is_empty() && !trimmed.ends_with('/') && !last_seg.contains('.') {
         let html_rel = format!("{trimmed}.html");
         if let Ok(flat) = resolve_static_path(dist_dir, &html_rel) {
             if flat.is_file() {
@@ -168,11 +166,14 @@ async fn serve_preview_request(
 
     let is_head = req.method() == Method::HEAD;
     let raw_path = req.uri().path().to_string();
-    let accepts_gzip = req
+    let accept_enc = req
         .headers()
         .get(header::ACCEPT_ENCODING)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.contains("gzip"));
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let accepts_br = accept_enc.contains("br");
+    let accepts_gzip = accept_enc.contains("gzip");
 
     let mut effective_path = raw_path.clone();
     for rule in &redirects {
@@ -203,14 +204,39 @@ async fn serve_preview_request(
     };
 
     let mime = mime_type_for_path(&file_path);
+    let br_path = PathBuf::from(format!("{}.br", file_path.display()));
     let gz_path = PathBuf::from(format!("{}.gz", file_path.display()));
-    let (bytes, used_gzip) = if accepts_gzip && gz_path.is_file() {
+    let (bytes, content_encoding): (Vec<u8>, Option<&'static str>) = if accepts_br
+        && br_path.is_file()
+    {
+        match tokio::fs::read(&br_path).await {
+            Ok(b) => (b, Some("br")),
+            Err(_) => match tokio::fs::read(&file_path).await {
+                Ok(b) => (b, None),
+                Err(_) => {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read file")
+                        .into_response()
+                }
+            },
+        }
+    } else if accepts_gzip && gz_path.is_file() {
         match tokio::fs::read(&gz_path).await {
-            Ok(b) => (b, true),
-            Err(_) => (tokio::fs::read(&file_path).await.unwrap_or_default(), false),
+            Ok(b) => (b, Some("gzip")),
+            Err(_) => match tokio::fs::read(&file_path).await {
+                Ok(b) => (b, None),
+                Err(_) => {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read file")
+                        .into_response()
+                }
+            },
         }
     } else {
-        (tokio::fs::read(&file_path).await.unwrap_or_default(), false)
+        match tokio::fs::read(&file_path).await {
+            Ok(b) => (b, None),
+            Err(_) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read file").into_response()
+            }
+        }
     };
 
     let mut resp = Response::new(if is_head {
@@ -222,9 +248,9 @@ async fn serve_preview_request(
     if let Ok(hv) = HeaderValue::from_str(mime) {
         resp.headers_mut().insert(header::CONTENT_TYPE, hv);
     }
-    if used_gzip {
+    if let Some(enc) = content_encoding {
         resp.headers_mut()
-            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static(enc));
         resp.headers_mut()
             .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
     }

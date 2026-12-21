@@ -204,14 +204,33 @@ impl RouteContext {
     }
 
     /// Translate a key with variable interpolation (`{var_name}`) for the current request's locale.
+    ///
+    /// Uses single-pass replacement so substituted values containing `{other}` are never re-expanded.
     pub fn t_with(&self, key: &str, vars: &[(&str, &str)]) -> String {
         let loc = self.locale();
         if let Some(ref i18n) = self.i18n {
             i18n.translate(&loc, key, vars)
         } else {
-            let mut out = key.to_string();
-            for (k, v) in vars {
-                out = out.replace(&format!("{{{k}}}"), v);
+            let mut out = String::with_capacity(key.len());
+            let mut i = 0;
+            while i < key.len() {
+                if let Some(rel_open) = key[i..].find('{') {
+                    out.push_str(&key[i..i + rel_open]);
+                    let after_open = i + rel_open + 1;
+                    if let Some(rel_close) = key[after_open..].find('}') {
+                        let name = &key[after_open..after_open + rel_close];
+                        if let Some((_, val)) = vars.iter().find(|(k, _)| *k == name) {
+                            out.push_str(val);
+                            i = after_open + rel_close + 1;
+                            continue;
+                        }
+                    }
+                    out.push('{');
+                    i = after_open;
+                } else {
+                    out.push_str(&key[i..]);
+                    break;
+                }
             }
             out
         }

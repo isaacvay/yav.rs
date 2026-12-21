@@ -17,22 +17,56 @@ use std::sync::{Arc, RwLock};
 use tokio::sync::broadcast;
 use yav_core::{render_to_string, Node};
 
+/// Validate an incoming WebSocket upgrade handshake against Cross-Site WebSocket Hijacking (CSWSH).
+///
+/// Checks the HTTP `Origin` header against `allowed_origins` (case-insensitive origin match)
+/// and optionally verifies a constant-time Bearer token from `Authorization` when
+/// `expected_bearer_token` is supplied.
+pub fn validate_ws_handshake(
+    headers: &axum::http::HeaderMap,
+    allowed_origins: &[&str],
+    expected_bearer_token: Option<&str>,
+) -> Result<(), &'static str> {
+    if !allowed_origins.is_empty() {
+        let origin = headers
+            .get(axum::http::header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .ok_or("Missing Origin header on WebSocket upgrade")?;
+        let allowed = allowed_origins
+            .iter()
+            .any(|cand| cand.trim().eq_ignore_ascii_case(origin));
+        if !allowed {
+            return Err("Disallowed Origin on WebSocket upgrade");
+        }
+    }
+    if let Some(expected) = expected_bearer_token {
+        let auth_hdr = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or("Missing Authorization header on WebSocket upgrade")?;
+        let token = auth_hdr
+            .strip_prefix("Bearer ")
+            .or_else(|| auth_hdr.strip_prefix("bearer "))
+            .ok_or("Invalid Authorization scheme on WebSocket upgrade")?;
+        if !crate::session::constant_time_eq(token.as_bytes(), expected.as_bytes()) {
+            return Err("Invalid bearer token on WebSocket upgrade");
+        }
+    }
+    Ok(())
+}
+
 /// Format a [`Node`] as a JSON envelope for real-time DOM fragment swapping over WebSockets or SSE.
 ///
 /// Produces `{"target":"#id","swap":"innerHTML","html":"..."}`.
 pub fn ws_swap_frame(target: &str, swap: &str, node: &Node) -> String {
     let html = render_to_string(node);
-    let escaped_html = html
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r");
-    let escaped_target = target.replace('\\', "\\\\").replace('"', "\\\"");
-    let escaped_swap = swap.replace('\\', "\\\\").replace('"', "\\\"");
-    format!(
-        r#"{{"target":"{}","swap":"{}","html":"{}"}}"#,
-        escaped_target, escaped_swap, escaped_html
-    )
+    serde_json::json!({
+        "target": target,
+        "swap": swap,
+        "html": html,
+    })
+    .to_string()
 }
 
 /// Render a [`Node`] directly into a string frame for real-time transport.
@@ -143,6 +177,9 @@ impl WsChannels {
         drop(channels);
 
         let mut channels = self.channels.write().unwrap_or_else(|e| e.into_inner());
+        if channels.len() >= 4096 && !channels.contains_key(channel) {
+            channels.retain(|_, tx| tx.receiver_count() > 0);
+        }
         let tx = channels
             .entry(channel.to_string())
             .or_insert_with(|| broadcast::channel(self.capacity).0);
@@ -156,8 +193,14 @@ impl WsChannels {
             tx.send(msg.into()).unwrap_or(0)
         } else {
             drop(channels);
-            // Lazily create channel on publish too
+            // Lazily create channel on publish only if under soft cap after pruning idle ones
             let mut channels = self.channels.write().unwrap_or_else(|e| e.into_inner());
+            if channels.len() >= 4096 && !channels.contains_key(channel) {
+                channels.retain(|_, tx| tx.receiver_count() > 0);
+                if channels.len() >= 4096 {
+                    return 0;
+                }
+            }
             let (tx, _) = broadcast::channel(self.capacity);
             let sent = tx.send(msg.into()).unwrap_or(0);
             channels.insert(channel.to_string(), tx);
@@ -247,5 +290,21 @@ mod tests {
         assert_eq!(hub.receiver_count(), 1);
         let _rx2 = hub.subscribe();
         assert_eq!(hub.receiver_count(), 2);
+    }
+
+    #[test]
+    fn test_validate_ws_handshake_origin_and_bearer() {
+        let mut hdrs = axum::http::HeaderMap::new();
+        hdrs.insert(
+            axum::http::header::ORIGIN,
+            "https://app.example.com".parse().unwrap(),
+        );
+        hdrs.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer s3cr3t".parse().unwrap(),
+        );
+        assert!(validate_ws_handshake(&hdrs, &["https://app.example.com"], Some("s3cr3t")).is_ok());
+        assert!(validate_ws_handshake(&hdrs, &["https://evil.example"], Some("s3cr3t")).is_err());
+        assert!(validate_ws_handshake(&hdrs, &["https://app.example.com"], Some("wrong")).is_err());
     }
 }

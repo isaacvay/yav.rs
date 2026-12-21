@@ -191,13 +191,17 @@ impl VectorMap {
     }
 }
 
-impl Component for VectorMap {
-    fn render(&self) -> Node {
+impl VectorMap {
+    /// Render the vector map with an optional CSP nonce on its interactive zoom `<script>`.
+    #[must_use]
+    pub fn render_with_nonce(&self, nonce: Option<&str>) -> Node {
         let container_class = merge_classes(&[
             "yav-vector-map relative overflow-hidden rounded-2xl border border-gray-200 dark:border-gray-800 bg-[#0b1329] shadow-xl select-none",
             &self.class,
         ]);
 
+        let safe_w = self.width.max(1);
+        let safe_h = self.height.max(1);
         let mut svg_content = String::new();
 
         // 1. Grid lines (parallels & meridians)
@@ -205,26 +209,40 @@ impl Component for VectorMap {
         for lon in (-180..=180).step_by(30) {
             let (x1, y1) = self.lat_lon_to_xy(-75.0, lon as f64);
             let (x2, y2) = self.lat_lon_to_xy(75.0, lon as f64);
-            svg_content.push_str(&format!(
-                "<line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" />\n",
-                x1, y1, x2, y2
-            ));
+            if x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite() {
+                svg_content.push_str(&format!(
+                    "<line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" />\n",
+                    x1, y1, x2, y2
+                ));
+            }
         }
         svg_content.push_str("</g>\n");
 
         // 2. Render Choropleth Regions
         for r in &self.regions {
-            if r.coordinates.is_empty() {
+            let valid_coords: Vec<(f64, f64)> = r
+                .coordinates
+                .iter()
+                .copied()
+                .filter(|(lat, lon)| lat.is_finite() && lon.is_finite())
+                .collect();
+            if valid_coords.is_empty() {
                 continue;
             }
             let mut path_d = String::new();
-            for (i, &(lat, lon)) in r.coordinates.iter().enumerate() {
+            for (i, &(lat, lon)) in valid_coords.iter().enumerate() {
                 let (px, py) = self.lat_lon_to_xy(lat, lon);
-                if i == 0 {
+                if !px.is_finite() || !py.is_finite() {
+                    continue;
+                }
+                if path_d.is_empty() || i == 0 {
                     path_d.push_str(&format!("M {:.1} {:.1}", px, py));
                 } else {
                     path_d.push_str(&format!(" L {:.1} {:.1}", px, py));
                 }
+            }
+            if path_d.is_empty() {
+                continue;
             }
             path_d.push_str(" Z");
 
@@ -239,7 +257,13 @@ impl Component for VectorMap {
 
         // 3. Render GPS Pins with glowing pulse
         for pin in &self.pins {
+            if !pin.lat.is_finite() || !pin.lon.is_finite() || !pin.radius.is_finite() {
+                continue;
+            }
             let (px, py) = self.lat_lon_to_xy(pin.lat, pin.lon);
+            if !px.is_finite() || !py.is_finite() {
+                continue;
+            }
             let tooltip_attr = if let Some(ref tip) = pin.tooltip {
                 format!("data-tooltip=\"{}\"", escape_html(tip))
             } else {
@@ -255,8 +279,8 @@ impl Component for VectorMap {
                 id = escape_html(&pin.id),
                 x = px,
                 y = py,
-                r = pin.radius,
-                r_pulse = pin.radius * 2.2,
+                r = pin.radius.max(1.0),
+                r_pulse = pin.radius.max(1.0) * 2.2,
                 color = escape_html(&pin.color),
                 tip = tooltip_attr,
                 label = escape_html(&pin.label)
@@ -264,34 +288,59 @@ impl Component for VectorMap {
         }
 
         let svg_markup = format!(
-            "<svg viewBox=\"0 0 {w} {h}\" class=\"w-full h-full\">\
+            "<svg data-map-svg role=\"img\" aria-label=\"Vector map\" viewBox=\"0 0 {w} {h}\" class=\"w-full h-full\">\
                 {content}\
             </svg>",
-            w = self.width,
-            h = self.height,
+            w = safe_w,
+            h = safe_h,
             content = svg_content
         );
 
-        let controls = if self.interactive {
-            "<div class=\"absolute bottom-4 right-4 z-10 flex flex-col space-y-1.5\">\
-                <button type=\"button\" class=\"h-8 w-8 rounded-lg bg-gray-900/80 backdrop-blur border border-gray-700 text-white font-bold hover:bg-gray-800 flex items-center justify-center shadow-lg\">+</button>\
-                <button type=\"button\" class=\"h-8 w-8 rounded-lg bg-gray-900/80 backdrop-blur border border-gray-700 text-white font-bold hover:bg-gray-800 flex items-center justify-center shadow-lg\">&minus;</button>\
-            </div>".to_string()
-        } else {
-            String::new()
-        };
+        let mut container = Element::new("div")
+            .attr("id", &self.id)
+            .attr("class", &container_class)
+            .attr(
+                "style",
+                format!("height: {}px; max-width: {}px;", safe_h, safe_w),
+            )
+            .child(Node::Raw(svg_markup));
 
-        Node::Element(
-            Element::new("div")
-                .attr("id", &self.id)
-                .attr("class", &container_class)
-                .attr(
-                    "style",
-                    format!("height: {}px; max-width: {}px;", self.height, self.width),
-                )
-                .child(Node::Raw(svg_markup))
-                .child(Node::Raw(controls)),
-        )
+        if self.interactive {
+            let controls = "<div class=\"absolute bottom-4 right-4 z-10 flex flex-col space-y-1.5\">\
+                <button type=\"button\" data-map-zoom-in aria-label=\"Zoom in\" class=\"h-8 w-8 rounded-lg bg-gray-900/80 backdrop-blur border border-gray-700 text-white font-bold hover:bg-gray-800 flex items-center justify-center shadow-lg\">+</button>\
+                <button type=\"button\" data-map-zoom-out aria-label=\"Zoom out\" class=\"h-8 w-8 rounded-lg bg-gray-900/80 backdrop-blur border border-gray-700 text-white font-bold hover:bg-gray-800 flex items-center justify-center shadow-lg\">&minus;</button>\
+            </div>";
+            let script = format!(
+                r#"(function(){{
+var root=document.getElementById('{id}');if(!root)return;
+var svg=root.querySelector('[data-map-svg]');if(!svg)return;
+var w={w},h={h},scale=1;
+function apply(){{var vw=w/scale,vh=h/scale,vx=(w-vw)/2,vy=(h-vh)/2;svg.setAttribute('viewBox',vx.toFixed(1)+' '+vy.toFixed(1)+' '+vw.toFixed(1)+' '+vh.toFixed(1));}}
+root.querySelector('[data-map-zoom-in]')?.addEventListener('click',function(){{scale=Math.min(8,scale*1.25);apply();}});
+root.querySelector('[data-map-zoom-out]')?.addEventListener('click',function(){{scale=Math.max(0.5,scale/1.25);apply();}});
+}})();"#,
+                id = yav_core::escape_js_str(&self.id),
+                w = safe_w,
+                h = safe_h,
+            );
+            let mut script_el = Element::new("script").child(Node::Raw(script));
+            if let Some(n) = nonce {
+                if !n.is_empty() {
+                    script_el = script_el.attr("nonce", n);
+                }
+            }
+            container = container
+                .child(Node::Raw(controls.to_string()))
+                .child(script_el);
+        }
+
+        Node::Element(container)
+    }
+}
+
+impl Component for VectorMap {
+    fn render(&self) -> Node {
+        self.render_with_nonce(None)
     }
 }
 

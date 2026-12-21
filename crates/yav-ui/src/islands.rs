@@ -188,7 +188,7 @@ pub fn Counter(props: CounterProps) -> Node {
             .attr("type", "button")
             .attr("data-action", "dec")
             .attr("class", "flex h-8 w-8 items-center justify-center rounded-md bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 font-bold transition-colors")
-            .attr("aria-label", "Diminuer")
+            .attr("aria-label", "Decrease")
             .child(Node::text("-")),
     ));
 
@@ -209,7 +209,7 @@ pub fn Counter(props: CounterProps) -> Node {
             .attr("type", "button")
             .attr("data-action", "inc")
             .attr("class", "flex h-8 w-8 items-center justify-center rounded-md bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 font-bold transition-colors")
-            .attr("aria-label", "Augmenter")
+            .attr("aria-label", "Increase")
             .child(Node::text("+")),
     ));
 

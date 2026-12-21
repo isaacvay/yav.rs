@@ -39,7 +39,7 @@ pub const DEFAULT_CONTENT_SECURITY_POLICY: &str = concat!(
     "style-src 'self' 'unsafe-inline'; ",
     "img-src 'self' data: https:; ",
     "font-src 'self' data:; ",
-    "connect-src 'self' ws: wss:; ",
+    "connect-src 'self'; ",
     "worker-src 'self' blob:; ",
     "manifest-src 'self'"
 );
@@ -61,7 +61,7 @@ pub const FALLBACK_CONTENT_SECURITY_POLICY: &str = concat!(
     "style-src 'self' 'unsafe-inline'; ",
     "img-src 'self' data: https:; ",
     "font-src 'self' data:; ",
-    "connect-src 'self' ws: wss:; ",
+    "connect-src 'self'; ",
     "worker-src 'self' blob:; ",
     "manifest-src 'self'"
 );
@@ -279,18 +279,29 @@ pub async fn security_headers_middleware(mut req: Request, next: Next) -> Respon
     let mut response = next.run(req).await;
 
     // Streaming producers (Suspense/PPR) inject the nonce into each chunk and
-    // advertise it here. Validate the value before letting it drive a CSP.
-    let streaming_nonce = response
+    // advertise it here. Only honour the header on actual unbuffered streaming
+    // responses and validate the nonce characters before letting it drive a CSP.
+    let is_declared_stream = response
         .headers()
-        .get(STREAMING_NONCE_HEADER)
+        .get("x-accel-buffering")
         .and_then(|v| v.to_str().ok())
-        .filter(|s| {
-            !s.is_empty()
-                && s.len() <= 128
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        })
-        .map(str::to_string);
+        .is_some_and(|v| v.eq_ignore_ascii_case("no"))
+        || response.headers().contains_key("x-yav-streaming");
+    let streaming_nonce = if is_declared_stream {
+        response
+            .headers()
+            .get(STREAMING_NONCE_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 128
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+            .map(str::to_string)
+    } else {
+        None
+    };
     response.headers_mut().remove(STREAMING_NONCE_HEADER);
 
     let effective_nonce = streaming_nonce.as_deref().unwrap_or(nonce.as_str());
@@ -348,7 +359,11 @@ pub async fn inject_nonce_into_html_response(response: &mut Response, nonce: &st
         .get("x-accel-buffering")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("no"))
-        || response.headers().contains_key(header::TRANSFER_ENCODING)
+        || response
+            .headers()
+            .get(header::TRANSFER_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| !v.trim().eq_ignore_ascii_case("identity"))
         || response.headers().contains_key("x-yav-streaming");
     if is_streaming {
         return false;
@@ -396,24 +411,85 @@ pub async fn inject_nonce_into_html_response(response: &mut Response, nonce: &st
 
     // A nonce is single-use: a cached HTML document would replay an old nonce
     // and could be served to a different browser. Drop any ETag computed on the
-    // pre-nonce body and never let a shared cache store this representation.
+    // pre-nonce body and never let any shared cache store this representation.
     response.headers_mut().remove(header::ETAG);
-    if let Some(cc) = response
-        .headers()
-        .get(header::CACHE_CONTROL)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-    {
-        if cc.starts_with("public") {
-            let private = cc.replacen("public", "private", 1);
-            if let Ok(hv) = HeaderValue::from_str(&format!("{private}, no-store")) {
-                response.headers_mut().insert(header::CACHE_CONTROL, hv);
-            }
-        }
-    }
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
 
     *response.body_mut() = Body::from(rewritten);
     true
+}
+
+fn find_tag_end_quote_aware(html: &str, start: usize) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn has_html_attr(attrs: &str, wanted: &str) -> bool {
+    let bytes = attrs.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'/' {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name = &attrs[name_start..i];
+        let matched = name.eq_ignore_ascii_case(wanted);
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else {
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+            }
+        }
+        if matched {
+            return true;
+        }
+    }
+    false
 }
 
 /// Extract CSP `'sha256-...'` source hashes for every executable inline `<script>` body
@@ -436,17 +512,17 @@ pub fn compute_inline_script_csp_hashes(html: &str) -> Vec<String> {
             cursor = abs + 7;
             continue;
         }
-        let Some(gt_rel) = html[abs + 7..].find('>') else {
+        let Some(gt_abs) = find_tag_end_quote_aware(html, abs + 7) else {
             break;
         };
-        let attrs = &lower[abs + 7..abs + 7 + gt_rel];
-        let body_start = abs + 7 + gt_rel + 1;
+        let attrs = &lower[abs + 7..gt_abs];
+        let body_start = gt_abs + 1;
         let Some(close_rel) = lower[body_start..].find("</script") else {
             break;
         };
         let body_end = body_start + close_rel;
 
-        let is_external = attrs.contains("src=");
+        let is_external = has_html_attr(attrs, "src");
         let is_json_data = attrs.contains("application/ld+json")
             || attrs.contains("application/json")
             || attrs.contains("importmap");
@@ -622,6 +698,7 @@ pub async fn etag_middleware(req: Request, next: Next) -> Response {
     let is_get_or_head = req.method() == Method::GET || req.method() == Method::HEAD;
     let has_req_auth = req.headers().contains_key(header::COOKIE)
         || req.headers().contains_key(header::AUTHORIZATION);
+    let has_csp_nonce = req.extensions().get::<CspNonce>().is_some();
     let if_none_match = req
         .headers()
         .get(header::IF_NONE_MATCH)
@@ -633,6 +710,20 @@ pub async fn etag_middleware(req: Request, next: Next) -> Response {
     // Only process GET/HEAD responses that succeeded with 200 OK
     if !is_get_or_head || response.status() != StatusCode::OK {
         return response;
+    }
+
+    // Nonced HTML documents have their ETag stripped by security_headers_middleware;
+    // skip buffering/hashing them here to avoid wasted memory and CPU.
+    if has_csp_nonce {
+        let is_html = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/html"));
+        if is_html {
+            return response;
+        }
     }
 
     let is_private = has_req_auth || response.headers().contains_key(header::SET_COOKIE);
@@ -880,46 +971,78 @@ fn urlencoded_field(body: &[u8], field: &str) -> Option<String> {
     None
 }
 
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
 fn multipart_field(body: &[u8], content_type: &str, field: &str) -> Option<String> {
     let boundary = content_type.split(';').find_map(|part| {
         let trimmed = part.trim();
-        let rest = trimmed
-            .strip_prefix("boundary=")
-            .or_else(|| trimmed.strip_prefix("BOUNDARY="))?;
-        Some(rest.trim_matches('"').trim())
-    })?;
-    if boundary.is_empty() {
-        return None;
-    }
-    let delim = format!("--{boundary}");
-    let text = String::from_utf8_lossy(body);
-    for section in text.split(&delim) {
-        let section = section.trim_start_matches("\r\n").trim_start_matches('\n');
-        if section.is_empty() || section.starts_with("--") {
-            continue;
+        let (k, v) = trimmed.split_once('=')?;
+        if !k.trim().eq_ignore_ascii_case("boundary") {
+            return None;
         }
-        let (headers_part, val_part) = if let Some((h, v)) = section.split_once("\r\n\r\n") {
-            (h, v)
-        } else if let Some((h, v)) = section.split_once("\n\n") {
-            (h, v)
+        let cleaned = v.trim().trim_matches('"').trim();
+        (!cleaned.is_empty()).then_some(cleaned)
+    })?;
+    let delim = format!("--{boundary}");
+    let delim_bytes = delim.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = find_bytes(&body[pos..], delim_bytes) {
+        let after_delim = pos + rel + delim_bytes.len();
+        if body.get(after_delim..after_delim + 2) == Some(b"--") {
+            break;
+        }
+        let part_start = if body.get(after_delim..after_delim + 2) == Some(b"\r\n") {
+            after_delim + 2
+        } else if body.get(after_delim) == Some(&b'\n') {
+            after_delim + 1
         } else {
+            pos = after_delim;
             continue;
         };
-        let mut is_target = false;
-        for line in headers_part.lines() {
-            let lower = line.to_ascii_lowercase();
-            if lower.starts_with("content-disposition:") {
-                let needle = format!("name=\"{}\"", field.to_ascii_lowercase());
-                if lower.contains(&needle) {
-                    is_target = true;
-                    break;
+        let next_rel = find_bytes(&body[part_start..], delim_bytes)?;
+        let mut part_end = part_start + next_rel;
+        if part_end >= part_start + 2 && body.get(part_end - 2..part_end) == Some(b"\r\n") {
+            part_end -= 2;
+        } else if part_end > part_start && body.get(part_end - 1) == Some(&b'\n') {
+            part_end -= 1;
+        }
+        let section = &body[part_start..part_end];
+        let (hdr_end, sep_len) = find_bytes(section, b"\r\n\r\n")
+            .map(|i| (i, 4))
+            .or_else(|| find_bytes(section, b"\n\n").map(|i| (i, 2)))
+            .unwrap_or((0, 0));
+        if sep_len > 0 {
+            if let Ok(headers_part) = std::str::from_utf8(&section[..hdr_end]) {
+                let mut is_target = false;
+                for line in headers_part.lines() {
+                    if let Some((hk, hv)) = line.split_once(':') {
+                        if hk.trim().eq_ignore_ascii_case("content-disposition") {
+                            let param_match = hv.split(';').skip(1).any(|seg| {
+                                let Some((pk, pv)) = seg.trim().split_once('=') else {
+                                    return false;
+                                };
+                                pk.trim().eq_ignore_ascii_case("name")
+                                    && pv.trim().trim_matches('"') == field
+                            });
+                            if param_match {
+                                is_target = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if is_target {
+                    let val_bytes = &section[hdr_end + sep_len..];
+                    return std::str::from_utf8(val_bytes).ok().map(str::to_string);
                 }
             }
         }
-        if is_target {
-            let cleaned = val_part.trim_end_matches("\r\n").trim_end_matches('\n');
-            return Some(cleaned.to_string());
-        }
+        pos = part_start + next_rel;
     }
     None
 }
@@ -994,16 +1117,28 @@ pub async fn csrf_middleware(req: Request, next: Next) -> Response {
         .map(str::to_string);
 
     // Form submissions: buffer, inspect, and rebuild the request so the
-    // handler still sees the original body.
+    // handler still sees the original body. Match MultipartForm's 10 MB cap.
+    let is_multipart = content_type
+        .as_deref()
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/form-data"));
+    let body_cap = if is_multipart {
+        10 * 1024 * 1024
+    } else {
+        2 * 1024 * 1024
+    };
     let (parts, body) = req.into_parts();
-    let bytes = match to_bytes(body, 2 * 1024 * 1024).await {
+    let bytes = match to_bytes(body, body_cap).await {
         Ok(bytes) => bytes,
-        Err(_) => return csrf_rejected_response(),
+        Err(_) => {
+            return Response::builder()
+                .status(StatusCode::PAYLOAD_TOO_LARGE)
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .body(Body::from("Request body too large for CSRF inspection"))
+                .unwrap_or_else(|_| csrf_rejected_response());
+        }
     };
     let submitted = match content_type.as_deref() {
-        Some(ct) if ct.to_ascii_lowercase().starts_with("multipart/form-data") => {
-            multipart_field(&bytes, ct, &config.field_name)
-        }
+        Some(ct) if is_multipart => multipart_field(&bytes, ct, &config.field_name),
         _ => urlencoded_field(&bytes, &config.field_name),
     };
     let valid = submitted

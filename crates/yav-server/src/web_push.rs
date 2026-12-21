@@ -116,11 +116,27 @@ impl WebPushNotification {
 /// The `private_key` must be a 32-byte P-256 ECDSA secret key, base64url-encoded
 /// without padding. The `public_key` must be the uncompressed (65-byte) SEC1
 /// encoded P-256 public key, base64url-encoded without padding.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VapidSigner {
     pub subject: String,
     pub public_key: String,
     pub private_key: String,
+}
+
+impl std::fmt::Debug for VapidSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VapidSigner")
+            .field("subject", &self.subject)
+            .field("public_key", &self.public_key)
+            .field("private_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for VapidSigner {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.private_key);
+    }
 }
 
 impl PartialEq for VapidSigner {
@@ -444,9 +460,35 @@ fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
     if (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 || (s[0] & 0xff00) == 0xff00 {
         return true;
     }
-    // IPv4-mapped (::ffff:a.b.c.d) / IPv4-compatible (::a.b.c.d): re-evaluate
-    // the embedded IPv4 address when the first 10 bytes are zero.
-    if o[..10].iter().all(|&b| b == 0) {
+    // Teredo (2001:0000::/32) and documentation (2001:db8::/32)
+    if s[0] == 0x2001 && (s[1] == 0x0000 || s[1] == 0x0db8) {
+        return true;
+    }
+    // 6to4 (2002::/16): inspect embedded IPv4 in bytes 2..6
+    if s[0] == 0x2002 {
+        let v4 = Ipv4Addr::new(o[2], o[3], o[4], o[5]);
+        if is_forbidden_ipv4(v4) {
+            return true;
+        }
+    }
+    // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+    if s[0] == 0x0064 && s[1] == 0xff9b {
+        if s[2] == 0x0001 {
+            return true;
+        }
+        let v4 = Ipv4Addr::new(o[12], o[13], o[14], o[15]);
+        if is_forbidden_ipv4(v4) {
+            return true;
+        }
+    }
+    // IPv4-mapped (::ffff:a.b.c.d), IPv4-compatible (::a.b.c.d), and IPv4-translated (::ffff:0:a.b.c.d)
+    if o[..10].iter().all(|&b| b == 0)
+        || (o[..8].iter().all(|&b| b == 0)
+            && o[8] == 0xff
+            && o[9] == 0xff
+            && o[10] == 0
+            && o[11] == 0)
+    {
         let v4 = Ipv4Addr::new(o[12], o[13], o[14], o[15]);
         if is_forbidden_ipv4(v4) {
             return true;
@@ -634,7 +676,21 @@ pub async fn send_notification(
         Ok(())
     } else {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let mut resp = resp;
+        let mut buf = Vec::new();
+        while buf.len() < 4096 {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    let take = chunk.len().min(4096 - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < chunk.len() {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        let body = String::from_utf8_lossy(&buf);
         Err(WebPushError::DeliveryFailed(format!(
             "HTTP {status}: {body}"
         )))

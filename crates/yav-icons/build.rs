@@ -122,9 +122,15 @@ fn main() {
             "pub static SYSTEM_REGULAR: &[super::IconData] = &[];\npub static SYSTEM_BOLD: &[super::IconData] = &[];\npub static SYSTEM_SOLID: &[super::IconData] = &[];\npub static SYSTEM_DUOTONE: &[super::IconData] = &[];\npub static SYSTEM_LIGHT: &[super::IconData] = &[];\npub static SYSTEM_THIN: &[super::IconData] = &[];\n".to_string()
         };
 
-        let _ = fs::write(out_path.join("pruned_classic.rs"), classic_code);
-        let _ = fs::write(out_path.join("pruned_minimal.rs"), minimal_code);
-        let _ = fs::write(out_path.join("pruned_system.rs"), system_code);
+        if let Err(err) = fs::write(out_path.join("pruned_classic.rs"), classic_code) {
+            panic!("failed to write pruned_classic.rs: {err}");
+        }
+        if let Err(err) = fs::write(out_path.join("pruned_minimal.rs"), minimal_code) {
+            panic!("failed to write pruned_minimal.rs: {err}");
+        }
+        if let Err(err) = fs::write(out_path.join("pruned_system.rs"), system_code) {
+            panic!("failed to write pruned_system.rs: {err}");
+        }
         println!("cargo:rustc-cfg=yav_icon_pruned");
     }
 }

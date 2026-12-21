@@ -73,7 +73,7 @@ impl TestClient {
                     if let Some((k, v)) = first_part.split_once('=') {
                         let key = k.trim().to_string();
                         let value = v.trim().to_string();
-                        if value.is_empty() || raw.contains("Max-Age=0") {
+                        if value.is_empty() || raw.to_ascii_lowercase().contains("max-age=0") {
                             jar.remove(&key);
                         } else {
                             jar.insert(key, value);
@@ -146,7 +146,7 @@ impl TestClient {
 
         let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024 * 1024)
             .await
-            .unwrap_or_default();
+            .expect("TestClient response body exceeded 16 MiB limit or failed to stream");
         let body_text = String::from_utf8_lossy(&bytes).into_owned();
 
         TestResponse {

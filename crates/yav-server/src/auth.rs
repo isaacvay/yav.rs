@@ -154,8 +154,8 @@ pub fn generate_crypto_salt_16() -> [u8; 16] {
     salt
 }
 
-/// Default PBKDF2 iteration count (100,000 iterations for high security).
-pub const DEFAULT_PBKDF2_ITERATIONS: u32 = 100_000;
+/// Default PBKDF2 iteration count (OWASP 2023+ recommendation: 600,000 for HMAC-SHA256).
+pub const DEFAULT_PBKDF2_ITERATIONS: u32 = 600_000;
 
 /// Salted PBKDF2-HMAC-SHA256 password hasher and verifier.
 ///
@@ -174,7 +174,7 @@ impl Default for PasswordHasher {
 }
 
 impl PasswordHasher {
-    /// Create a password hasher with default iteration count (`100,000`).
+    /// Create a password hasher with default iteration count (`600,000`).
     pub fn new() -> Self {
         Self::default()
     }
@@ -234,7 +234,7 @@ impl PasswordHasher {
     /// the CPU-intensive PBKDF2 derivation to a blocking thread.
     ///
     /// Use this from Tokio handlers instead of calling `hash_password` directly,
-    /// which would stall the async runtime for ~100 000 HMAC iterations.
+    /// which would stall the async runtime for ~600 000 HMAC iterations.
     pub async fn hash_password_async(&self, password: String) -> String {
         let hasher = self.clone();
         tokio::task::spawn_blocking(move || hasher.hash_password(&password))
@@ -422,9 +422,23 @@ impl JwtValidation {
 }
 
 /// Stateless HMAC-SHA256 (`HS256`) JSON Web Token manager.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct JwtManager {
     secret: Vec<u8>,
+}
+
+impl std::fmt::Debug for JwtManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JwtManager")
+            .field("secret", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for JwtManager {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.secret);
+    }
 }
 
 impl JwtManager {
@@ -591,13 +605,31 @@ impl OAuthProvider {
 }
 
 /// OAuth2 client configuration with PKCE (`S256`) support.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OAuthConfig {
     pub provider: OAuthProvider,
     pub client_id: String,
     pub client_secret: String,
     pub redirect_uri: String,
     pub scopes: Vec<String>,
+}
+
+impl std::fmt::Debug for OAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthConfig")
+            .field("provider", &self.provider)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"[REDACTED]")
+            .field("redirect_uri", &self.redirect_uri)
+            .field("scopes", &self.scopes)
+            .finish()
+    }
+}
+
+impl Drop for OAuthConfig {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.client_secret);
+    }
 }
 
 impl OAuthConfig {
@@ -705,11 +737,27 @@ fn url_encode(input: &str) -> String {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Time-based One-Time Password (TOTP RFC 6238) generator and verifier.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Totp {
     secret: Vec<u8>,
     digits: u32,
     period: u64,
+}
+
+impl std::fmt::Debug for Totp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Totp")
+            .field("secret", &"[REDACTED]")
+            .field("digits", &self.digits)
+            .field("period", &self.period)
+            .finish()
+    }
+}
+
+impl Drop for Totp {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.secret);
+    }
 }
 
 const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -772,16 +820,37 @@ impl Totp {
         format!("{:0width$}", code, width = self.digits as usize)
     }
 
-    /// Verify a TOTP code at `unix_seconds`, allowing a `+-1` time-step drift window.
-    pub fn verify_at(&self, code: &str, unix_seconds: u64) -> bool {
+    /// Verify a TOTP code at `unix_seconds` and return the matched time-step counter
+    /// so callers can persist it and reject replays within the same window.
+    pub fn verify_at_with_step(&self, code: &str, unix_seconds: u64) -> Option<u64> {
         for step in [-1i64, 0, 1] {
             let ts = (unix_seconds as i64 + step * (self.period as i64)).max(0) as u64;
             let expected = self.generate_at(ts);
             if constant_time_eq(code.as_bytes(), expected.as_bytes()) {
-                return true;
+                return Some(ts / self.period);
             }
         }
-        false
+        None
+    }
+
+    /// Verify a TOTP code at `unix_seconds`, allowing a `+-1` time-step drift window,
+    /// rejecting any step `<= last_used_step` to prevent OTP replay attacks.
+    pub fn verify_at_no_replay(
+        &self,
+        code: &str,
+        unix_seconds: u64,
+        last_used_step: Option<u64>,
+    ) -> Option<u64> {
+        let matched = self.verify_at_with_step(code, unix_seconds)?;
+        if last_used_step.is_some_and(|prev| matched <= prev) {
+            return None;
+        }
+        Some(matched)
+    }
+
+    /// Verify a TOTP code at `unix_seconds`, allowing a `+-1` time-step drift window.
+    pub fn verify_at(&self, code: &str, unix_seconds: u64) -> bool {
+        self.verify_at_with_step(code, unix_seconds).is_some()
     }
 
     /// Format an `otpauth://totp/...` URI for QR code authenticator enrollment.
@@ -987,10 +1056,39 @@ impl AuthConfig {
     }
 
     /// Check if a request path should bypass authentication.
+    ///
+    /// Matches either the exact path or a strict segment boundary (`prefix/...`)
+    /// so `"/login"` never exposes `"/login-admin"` and `"/_yav"` never exposes
+    /// `"/_yav_admin"`.
     pub fn is_public_path(&self, path: &str) -> bool {
-        self.public_paths
-            .iter()
-            .any(|prefix| path.starts_with(prefix))
+        let decoded = percent_decode_path(path);
+        let mut normalized = String::with_capacity(decoded.len());
+        let mut prev_slash = false;
+        for ch in decoded.chars() {
+            let c = if ch == '\\' { '/' } else { ch };
+            if c == '/' {
+                if !prev_slash {
+                    normalized.push('/');
+                }
+                prev_slash = true;
+            } else {
+                normalized.push(c);
+                prev_slash = false;
+            }
+        }
+        if normalized.is_empty() {
+            normalized.push('/');
+        }
+        self.public_paths.iter().any(|prefix| {
+            let clean = prefix.trim_end_matches('/');
+            if clean.is_empty() {
+                return normalized == "/";
+            }
+            normalized == clean
+                || normalized
+                    .strip_prefix(clean)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
     }
 
     /// Extract the [`AuthUser`] from a request based on the configured strategy.
@@ -1042,11 +1140,35 @@ impl AuthConfig {
     }
 }
 
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                let decoded = ((h << 4) | l) as u8;
+                if decoded != 0 {
+                    out.push(decoded);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Per-user sliding-window rate limiter for authenticated endpoints.
 #[derive(Debug)]
 pub struct UserRateLimiter {
     max_per_minute: u32,
-    windows: std::sync::Mutex<std::collections::HashMap<String, Vec<u64>>>,
+    windows: std::sync::Mutex<std::collections::HashMap<String, Vec<std::time::Instant>>>,
 }
 
 impl UserRateLimiter {
@@ -1060,14 +1182,23 @@ impl UserRateLimiter {
 
     /// Check if the user is within the rate limit. Returns `true` if allowed.
     pub fn check_and_record(&self, user_id: &str) -> bool {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let cutoff = now.saturating_sub(60);
+        const MAX_TRACKED_USERS: usize = 100_000;
+        let now = std::time::Instant::now();
+        let window = std::time::Duration::from_secs(60);
         let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        if windows.len() >= MAX_TRACKED_USERS && !windows.contains_key(user_id) {
+            windows.retain(|_, v| {
+                v.retain(|&ts| now.saturating_duration_since(ts) < window);
+                !v.is_empty()
+            });
+            if windows.len() >= MAX_TRACKED_USERS {
+                if let Some(evict) = windows.keys().next().cloned() {
+                    windows.remove(&evict);
+                }
+            }
+        }
         let entry = windows.entry(user_id.to_string()).or_default();
-        entry.retain(|&ts| ts > cutoff);
+        entry.retain(|&ts| now.saturating_duration_since(ts) < window);
         if entry.len() as u32 >= self.max_per_minute {
             return false;
         }
@@ -1094,11 +1225,36 @@ pub struct OidcDiscovery {
 }
 
 impl OidcDiscovery {
-    /// Fetch and parse `<issuer>/.well-known/openid-configuration`.
+    /// Fetch and parse `<issuer>/.well-known/openid-configuration` with SSRF guards,
+    /// strict timeouts, and a 1 MB response body cap.
     pub async fn fetch(issuer: &str) -> Result<Self, String> {
         let base = issuer.trim_end_matches('/');
         let url = format!("{base}/.well-known/openid-configuration");
-        let resp = reqwest::get(&url)
+        let parsed =
+            reqwest::Url::parse(&url).map_err(|e| format!("Invalid OIDC issuer URL: {e}"))?;
+        if parsed.scheme() != "https" {
+            return Err("OIDC discovery requires an https:// issuer URL".to_string());
+        }
+        let host = parsed.host_str().ok_or("OIDC issuer URL missing host")?;
+        if host.eq_ignore_ascii_case("localhost")
+            || host == "::1"
+            || host.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
+                std::net::IpAddr::V4(v4) => {
+                    v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+                }
+                std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
+            })
+        {
+            return Err("OIDC discovery host is forbidden".to_string());
+        }
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| format!("Failed to build OIDC HTTP client: {e}"))?;
+        let resp = client
+            .get(parsed)
+            .send()
             .await
             .map_err(|e| format!("OIDC discovery request failed: {e}"))?;
         if !resp.status().is_success() {
@@ -1107,8 +1263,14 @@ impl OidcDiscovery {
                 resp.status().as_u16()
             ));
         }
-        resp.json::<Self>()
+        let bytes = resp
+            .bytes()
             .await
+            .map_err(|e| format!("Failed to read OIDC discovery body: {e}"))?;
+        if bytes.len() > 1024 * 1024 {
+            return Err("OIDC discovery response exceeds 1 MB limit".to_string());
+        }
+        serde_json::from_slice::<Self>(&bytes)
             .map_err(|e| format!("Invalid OIDC discovery JSON: {e}"))
     }
 }
@@ -1144,6 +1306,10 @@ pub struct OidcIdTokenClaims {
     pub exp: u64,
     #[serde(default)]
     pub iat: Option<u64>,
+    #[serde(default)]
+    pub nbf: Option<u64>,
+    #[serde(default)]
+    pub azp: Option<String>,
     #[serde(default)]
     pub nonce: Option<String>,
     #[serde(default)]
@@ -1203,6 +1369,12 @@ pub fn validate_oidc_id_token(
 
     match header.alg.as_str() {
         "HS256" => {
+            if opts.jwks.is_some() && opts.hs256_client_secret.is_none() {
+                return Err(
+                    "Algorithm switching rejected: JWKS configured but token uses HS256"
+                        .to_string(),
+                );
+            }
             let secret = opts
                 .hs256_client_secret
                 .ok_or("HS256 id_token requires client_secret")?;
@@ -1225,6 +1397,7 @@ pub fn validate_oidc_id_token(
                 .find(|k| {
                     k.kty == "EC"
                         && k.crv.as_deref() == Some("P-256")
+                        && k.alg.as_deref().is_none_or(|a| a == "ES256")
                         && (header.kid.is_none() || k.kid == header.kid)
                 })
                 .ok_or("Matching P-256 JWK not found")?;
@@ -1259,6 +1432,11 @@ pub fn validate_oidc_id_token(
     if !audience_matches(&claims.aud, opts.expected_audience) {
         return Err("OIDC audience mismatch".to_string());
     }
+    if let serde_json::Value::Array(ref arr) = claims.aud {
+        if arr.len() > 1 && claims.azp.as_deref() != Some(opts.expected_audience) {
+            return Err("OIDC azp mismatch for multi-audience token".to_string());
+        }
+    }
     if let Some(expected_nonce) = opts.expected_nonce {
         if claims.nonce.as_deref() != Some(expected_nonce) {
             return Err("OIDC nonce mismatch".to_string());
@@ -1270,8 +1448,19 @@ pub fn validate_oidc_id_token(
             .map(|d| d.as_secs())
             .unwrap_or(0)
     });
-    if claims.exp <= now {
+    const OIDC_LEEWAY_SECS: u64 = 60;
+    if claims.exp.saturating_add(OIDC_LEEWAY_SECS) <= now {
         return Err("OIDC id_token expired".to_string());
+    }
+    if let Some(nbf) = claims.nbf {
+        if nbf > now.saturating_add(OIDC_LEEWAY_SECS) {
+            return Err("OIDC id_token not yet valid (nbf)".to_string());
+        }
+    }
+    if let Some(iat) = claims.iat {
+        if iat > now.saturating_add(OIDC_LEEWAY_SECS) {
+            return Err("OIDC id_token issued in the future (iat)".to_string());
+        }
     }
 
     Ok(claims)

@@ -69,10 +69,15 @@ impl HttpLlmAdapter {
         if base_url.is_empty() {
             return Err("YAV LLM base URL must not be empty".to_string());
         }
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .map_err(|e| format!("failed to build LLM HTTP client: {e}"))?;
         Ok(Self {
             api_key,
             base_url,
-            client: reqwest::Client::new(),
+            client,
         })
     }
 
@@ -113,13 +118,20 @@ impl HttpLlmAdapter {
             .json(&body)
             .send()
             .await
-            .map_err(|e| format!("LLM request to '{url}' failed: {e}"))?;
+            .map_err(|e| format!("LLM request failed (request {request_id}): {e}"))?;
 
         let status = response.status();
-        let text = response
-            .text()
+        let bytes = response
+            .bytes()
             .await
             .map_err(|e| format!("failed to read LLM response body: {e}"))?;
+        const MAX_LLM_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+        if bytes.len() > MAX_LLM_RESPONSE_BYTES {
+            return Err(format!(
+                "LLM response exceeds 8 MB limit (request {request_id})"
+            ));
+        }
+        let text = String::from_utf8_lossy(&bytes);
         if !status.is_success() {
             return Err(format!(
                 "LLM API returned HTTP {status} (request {request_id}): {}",

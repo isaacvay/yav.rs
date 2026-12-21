@@ -312,7 +312,7 @@ pub fn get_icon(query: &str) -> Option<&'static IconData> {
             } else if let Some(sty) = IconStyle::parse_str(parts[0]) {
                 get_icon_by(parts[1], None, Some(sty))
             } else {
-                get_icon_by(parts[1], None, None)
+                None
             }
         }
         _ => get_icon_by(q, None, None),

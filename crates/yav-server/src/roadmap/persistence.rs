@@ -332,6 +332,12 @@ impl Migrator {
 
             let epoch = now_epoch();
             if sync_db_table {
+                if migration.version.contains('\0') || migration.checksum.contains('\0') {
+                    return Err(format!(
+                        "Migration '{}' contains invalid NUL byte in metadata",
+                        migration.version
+                    ));
+                }
                 let safe_ver = migration.version.replace('\'', "''");
                 let safe_sum = migration.checksum.replace('\'', "''");
                 adapter.execute(
@@ -402,6 +408,12 @@ impl Migrator {
         }
 
         if sync_db_table {
+            if last.version.contains('\0') {
+                return Err(format!(
+                    "Migration '{}' contains invalid NUL byte in metadata",
+                    last.version
+                ));
+            }
             let safe_ver = last.version.replace('\'', "''");
             adapter.execute(
                 &format!("DELETE FROM _yav_migrations WHERE version = '{safe_ver}'"),
@@ -417,6 +429,89 @@ impl Migrator {
 // SQLx database adapters
 // ─────────────────────────────────────────────────────────────────────────────
 
+fn redact_db_url(url: &str) -> String {
+    if let Some((scheme, rest)) = url.split_once("://") {
+        if let Some((_, host)) = rest.rsplit_once('@') {
+            return format!("{scheme}://***@{host}");
+        }
+    }
+    url.split('?').next().unwrap_or(url).to_string()
+}
+
+#[cfg(feature = "sqlite")]
+fn format_sqlite_cell(row: &sqlx::sqlite::SqliteRow, name: &str) -> String {
+    use sqlx::Row;
+    if let Ok(v) = row.try_get::<Option<String>, _>(name) {
+        return v.unwrap_or_default();
+    }
+    if let Ok(v) = row.try_get::<Option<i64>, _>(name) {
+        return v.map(|n| n.to_string()).unwrap_or_default();
+    }
+    if let Ok(v) = row.try_get::<Option<i32>, _>(name) {
+        return v.map(|n| n.to_string()).unwrap_or_default();
+    }
+    if let Ok(v) = row.try_get::<Option<f64>, _>(name) {
+        return v.map(|n| n.to_string()).unwrap_or_default();
+    }
+    if let Ok(v) = row.try_get::<Option<bool>, _>(name) {
+        return v.map(|b| b.to_string()).unwrap_or_default();
+    }
+    if let Ok(v) = row.try_get::<Option<Vec<u8>>, _>(name) {
+        return v
+            .map(|bytes| {
+                let mut hex = String::with_capacity(bytes.len() * 2 + 2);
+                hex.push_str("0x");
+                for b in bytes {
+                    use std::fmt::Write;
+                    let _ = write!(&mut hex, "{b:02x}");
+                }
+                hex
+            })
+            .unwrap_or_default();
+    }
+    String::new()
+}
+
+#[cfg(feature = "postgres")]
+fn format_pg_cell(row: &sqlx::postgres::PgRow, name: &str) -> String {
+    use sqlx::Row;
+    if let Ok(v) = row.try_get::<Option<String>, _>(name) {
+        return v.unwrap_or_default();
+    }
+    if let Ok(v) = row.try_get::<Option<i64>, _>(name) {
+        return v.map(|n| n.to_string()).unwrap_or_default();
+    }
+    if let Ok(v) = row.try_get::<Option<i32>, _>(name) {
+        return v.map(|n| n.to_string()).unwrap_or_default();
+    }
+    if let Ok(v) = row.try_get::<Option<i16>, _>(name) {
+        return v.map(|n| n.to_string()).unwrap_or_default();
+    }
+    if let Ok(v) = row.try_get::<Option<f64>, _>(name) {
+        return v.map(|n| n.to_string()).unwrap_or_default();
+    }
+    if let Ok(v) = row.try_get::<Option<f32>, _>(name) {
+        return v.map(|n| n.to_string()).unwrap_or_default();
+    }
+    if let Ok(v) = row.try_get::<Option<bool>, _>(name) {
+        return v.map(|b| b.to_string()).unwrap_or_default();
+    }
+    if let Ok(v) = row.try_get::<Option<Vec<u8>>, _>(name) {
+        return v
+            .map(|bytes| {
+                let mut hex = String::with_capacity(bytes.len() * 2 + 2);
+                hex.push_str("0x");
+                for b in bytes {
+                    use std::fmt::Write;
+                    let _ = write!(&mut hex, "{b:02x}");
+                }
+                hex
+            })
+            .unwrap_or_default();
+    }
+    String::new()
+}
+
 /// Real SQLite driver backed by a `sqlx` connection pool.
 #[cfg(feature = "sqlite")]
 pub struct SqliteDatabaseAdapter {
@@ -430,7 +525,7 @@ impl SqliteDatabaseAdapter {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .connect(url)
             .await
-            .map_err(|e| format!("failed to connect to SQLite at '{url}': {e}"))?;
+            .map_err(|e| format!("failed to connect to SQLite ({}): {e}", redact_db_url(url)))?;
         Ok(Self { pool })
     }
 
@@ -473,18 +568,7 @@ impl SqliteDatabaseAdapter {
             let mut record = HashMap::new();
             for column in row.columns() {
                 let name = column.name();
-                let val_str = if let Ok(v) = row.try_get::<Option<String>, _>(name) {
-                    v.unwrap_or_default()
-                } else if let Ok(v) = row.try_get::<Option<i64>, _>(name) {
-                    v.map(|n| n.to_string()).unwrap_or_default()
-                } else if let Ok(v) = row.try_get::<Option<f64>, _>(name) {
-                    v.map(|n| n.to_string()).unwrap_or_default()
-                } else if let Ok(v) = row.try_get::<Option<bool>, _>(name) {
-                    v.map(|b| b.to_string()).unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                record.insert(name.to_string(), val_str);
+                record.insert(name.to_string(), format_sqlite_cell(&row, name));
             }
             collected.push(record);
         }
@@ -570,18 +654,7 @@ impl DatabaseAdapter for SqliteTxSession {
                 let mut record = HashMap::new();
                 for column in row.columns() {
                     let name = column.name();
-                    let val_str = if let Ok(v) = row.try_get::<Option<String>, _>(name) {
-                        v.unwrap_or_default()
-                    } else if let Ok(v) = row.try_get::<Option<i64>, _>(name) {
-                        v.map(|n| n.to_string()).unwrap_or_default()
-                    } else if let Ok(v) = row.try_get::<Option<f64>, _>(name) {
-                        v.map(|n| n.to_string()).unwrap_or_default()
-                    } else if let Ok(v) = row.try_get::<Option<bool>, _>(name) {
-                        v.map(|b| b.to_string()).unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
-                    record.insert(name.to_string(), val_str);
+                    record.insert(name.to_string(), format_sqlite_cell(&row, name));
                 }
                 collected.push(record);
             }
@@ -736,18 +809,7 @@ impl PostgresDatabaseAdapter {
             let mut record = HashMap::new();
             for column in row.columns() {
                 let name = column.name();
-                let val_str = if let Ok(v) = row.try_get::<Option<String>, _>(name) {
-                    v.unwrap_or_default()
-                } else if let Ok(v) = row.try_get::<Option<i64>, _>(name) {
-                    v.map(|n| n.to_string()).unwrap_or_default()
-                } else if let Ok(v) = row.try_get::<Option<f64>, _>(name) {
-                    v.map(|n| n.to_string()).unwrap_or_default()
-                } else if let Ok(v) = row.try_get::<Option<bool>, _>(name) {
-                    v.map(|b| b.to_string()).unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                record.insert(name.to_string(), val_str);
+                record.insert(name.to_string(), format_pg_cell(&row, name));
             }
             collected.push(record);
         }
@@ -833,18 +895,7 @@ impl DatabaseAdapter for PostgresTxSession {
                 let mut record = HashMap::new();
                 for column in row.columns() {
                     let name = column.name();
-                    let val_str = if let Ok(v) = row.try_get::<Option<String>, _>(name) {
-                        v.unwrap_or_default()
-                    } else if let Ok(v) = row.try_get::<Option<i64>, _>(name) {
-                        v.map(|n| n.to_string()).unwrap_or_default()
-                    } else if let Ok(v) = row.try_get::<Option<f64>, _>(name) {
-                        v.map(|n| n.to_string()).unwrap_or_default()
-                    } else if let Ok(v) = row.try_get::<Option<bool>, _>(name) {
-                        v.map(|b| b.to_string()).unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
-                    record.insert(name.to_string(), val_str);
+                    record.insert(name.to_string(), format_pg_cell(&row, name));
                 }
                 collected.push(record);
             }

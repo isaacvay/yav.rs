@@ -100,7 +100,7 @@ impl EventStore {
         event_type: impl Into<String>,
         payload: serde_json::Value,
     ) -> Result<DomainEvent, EventStoreError> {
-        let mut streams = self.streams.write().expect("Lock poisoned");
+        let mut streams = self.streams.write().unwrap_or_else(|e| e.into_inner());
         let stream = streams.entry(aggregate_id.to_string()).or_default();
 
         let current_version = stream.len() as u64;
@@ -118,7 +118,7 @@ impl EventStore {
 
         stream.push(event.clone());
 
-        let mut global = self.global_log.write().expect("Lock poisoned");
+        let mut global = self.global_log.write().unwrap_or_else(|e| e.into_inner());
         global.push(event.clone());
 
         Ok(event)
@@ -127,7 +127,7 @@ impl EventStore {
     /// Retrieve all events for a given aggregate in chronological sequence.
     #[must_use]
     pub fn get_stream(&self, aggregate_id: &str) -> Vec<DomainEvent> {
-        let streams = self.streams.read().expect("Lock poisoned");
+        let streams = self.streams.read().unwrap_or_else(|e| e.into_inner());
         streams.get(aggregate_id).cloned().unwrap_or_default()
     }
 
@@ -143,14 +143,14 @@ impl EventStore {
     /// Get current version of an aggregate stream.
     #[must_use]
     pub fn get_version(&self, aggregate_id: &str) -> u64 {
-        let streams = self.streams.read().expect("Lock poisoned");
+        let streams = self.streams.read().unwrap_or_else(|e| e.into_inner());
         streams.get(aggregate_id).map_or(0, |s| s.len() as u64)
     }
 
     /// Get total number of events recorded across all streams.
     #[must_use]
     pub fn total_events(&self) -> usize {
-        let global = self.global_log.read().expect("Lock poisoned");
+        let global = self.global_log.read().unwrap_or_else(|e| e.into_inner());
         global.len()
     }
 }

@@ -206,13 +206,10 @@ impl PartialEq for Route {
     fn eq(&self, other: &Self) -> bool {
         self.method == other.method
             && self.pattern == other.pattern
+            && self.path == other.path
             && self.handler == other.handler
             && self.segments == other.segments
-            && self.metadata.title == other.metadata.title
-            && self.metadata.description == other.metadata.description
-            && self.metadata.css == other.metadata.css
-            && self.metadata.scripts == other.metadata.scripts
-            && self.metadata.status == other.metadata.status
+            && self.metadata == other.metadata
     }
 }
 

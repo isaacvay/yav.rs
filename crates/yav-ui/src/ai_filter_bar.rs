@@ -151,8 +151,10 @@ impl AiFilterBar {
     }
 }
 
-impl Component for AiFilterBar {
-    fn render(&self) -> Node {
+impl AiFilterBar {
+    /// Render the AI filter bar with an optional CSP nonce on its inline `<script>`.
+    #[must_use]
+    pub fn render_with_nonce(&self, nonce: Option<&str>) -> Node {
         let container_class = merge_classes(&[
             "yav-ai-filter-bar flex flex-col space-y-2.5 w-full rounded-2xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 p-3 shadow-md transition-all duration-200",
             &self.class,
@@ -177,11 +179,11 @@ impl Component for AiFilterBar {
             tokens_markup.push_str("<span class=\"text-[11px] font-semibold text-gray-400 uppercase tracking-wider mr-1\">Active filters:</span>");
             for token in &self.active_filters {
                 tokens_markup.push_str(&format!(
-                    "<span class=\"inline-flex items-center space-x-1 rounded-full bg-indigo-50 dark:bg-indigo-950/70 border border-indigo-200 dark:border-indigo-800/80 px-2.5 py-0.5 text-xs font-medium text-indigo-700 dark:text-indigo-300 shadow-sm\">\
+                    "<span data-filter-token class=\"inline-flex items-center space-x-1 rounded-full bg-indigo-50 dark:bg-indigo-950/70 border border-indigo-200 dark:border-indigo-800/80 px-2.5 py-0.5 text-xs font-medium text-indigo-700 dark:text-indigo-300 shadow-sm\">\
                         <span class=\"font-bold text-indigo-900 dark:text-indigo-100\">{}</span>\
                         <span class=\"text-indigo-400\">{}</span>\
                         <span>\"{}\"</span>\
-                        <button type=\"button\" class=\"ml-1 text-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-200 focus:outline-none\" aria-label=\"Remove filter\">&times;</button>\
+                        <button type=\"button\" data-remove-filter class=\"ml-1 text-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-200 focus:outline-none\" aria-label=\"Remove filter\">&times;</button>\
                     </span>",
                     escape_html(&token.field),
                     escape_html(&token.operator),
@@ -198,28 +200,57 @@ impl Component for AiFilterBar {
             suggestions_markup
                 .push_str("<span class=\"text-[10px] text-gray-400 font-medium\">Try:</span>");
             for sugg in &self.suggestions {
+                let esc = escape_html(sugg);
                 suggestions_markup.push_str(&format!(
-                    "<button type=\"button\" class=\"rounded-md bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 px-2 py-0.5 text-[11px] transition-colors focus:outline-none\">{}</button>",
-                    escape_html(sugg)
+                    "<button type=\"button\" data-ai-suggestion=\"{esc}\" class=\"rounded-md bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 px-2 py-0.5 text-[11px] transition-colors focus:outline-none\">{esc}</button>"
                 ));
             }
             suggestions_markup.push_str("</div>");
         }
 
+        let loading_attr = if self.loading {
+            " disabled aria-busy=\"true\""
+        } else {
+            ""
+        };
+        let btn_label = if self.loading {
+            "Filtering..."
+        } else {
+            "Extract & Filter"
+        };
+        let safe_target_attr = self
+            .target_grid_id
+            .as_deref()
+            .map(|id| format!("yav:target=\"#{}\"", escape_html(id)))
+            .unwrap_or_default();
+
         let input_form = format!(
-            "<form action=\"{endpoint}\" method=\"POST\" hx-post=\"{endpoint}\" {hx_target} hx-swap=\"outerHTML\" class=\"flex items-center space-x-2.5 w-full\">\
+            "<form action=\"{endpoint}\" method=\"POST\" yav:post=\"{endpoint}\" {safe_target_attr} {hx_target} yav:swap=\"outerHTML\" class=\"flex items-center space-x-2.5 w-full\">\
                 {sparkles}\
                 <input type=\"text\" name=\"nl_query\" value=\"{val}\" placeholder=\"{placeholder}\" class=\"w-full bg-transparent text-sm text-gray-900 dark:text-gray-100 placeholder-gray-400 dark:placeholder-gray-500 focus:outline-none\" />\
-                <button type=\"submit\" class=\"shrink-0 inline-flex items-center justify-center rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow hover:bg-indigo-700 transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-500/50\">\
-                    Extract & Filter\
+                <button type=\"submit\"{loading_attr} class=\"shrink-0 inline-flex items-center justify-center rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow hover:bg-indigo-700 transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-500/50 disabled:opacity-60\">\
+                    {btn_label}\
                 </button>\
             </form>",
             endpoint = yav_core::escape_url(&self.endpoint).unwrap_or_else(|| "/".to_string()),
+            safe_target_attr = safe_target_attr,
             hx_target = hx_target,
             sparkles = sparkles_svg,
             val = escape_html(&self.prompt_value),
-            placeholder = escape_html(&self.placeholder)
+            placeholder = escape_html(&self.placeholder),
+            loading_attr = loading_attr,
+            btn_label = btn_label
         );
+
+        let safe_id_js = yav_core::escape_js_str(&self.id);
+        let script = format!(
+            r#"(function(){{var r=document.getElementById('{safe_id_js}');if(!r)return;var inp=r.querySelector('input[name="nl_query"]');r.addEventListener('click',function(e){{var sg=e.target.closest('[data-ai-suggestion]');if(sg&&inp){{inp.value=sg.getAttribute('data-ai-suggestion')||'';inp.focus();return;}}var rm=e.target.closest('[data-remove-filter]');if(rm){{var chip=rm.closest('[data-filter-token]')||rm.parentElement;if(chip)chip.remove();}}}})}})();"#
+        );
+
+        let mut script_el = Element::new("script").child(Node::raw(script));
+        if let Some(n) = nonce.filter(|s| !s.is_empty()) {
+            script_el = script_el.attr("nonce", n);
+        }
 
         Node::Element(
             Element::new("div")
@@ -227,8 +258,15 @@ impl Component for AiFilterBar {
                 .attr("class", &container_class)
                 .child(Node::Raw(input_form))
                 .child(Node::Raw(tokens_markup))
-                .child(Node::Raw(suggestions_markup)),
+                .child(Node::Raw(suggestions_markup))
+                .child(script_el),
         )
+    }
+}
+
+impl Component for AiFilterBar {
+    fn render(&self) -> Node {
+        self.render_with_nonce(None)
     }
 }
 

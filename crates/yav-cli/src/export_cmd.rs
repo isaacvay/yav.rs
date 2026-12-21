@@ -529,12 +529,49 @@ pub async fn run_with_options(opts: &ExportCliOptions) -> Result<(), Box<dyn std
 }
 
 fn clean_export_dir_safely(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let normalized = dir.to_string_lossy().replace('\\', "/");
-    let trimmed = normalized.trim_end_matches('/');
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed == "/" {
-        return Err(format!("Refusing to --clean unsafe export path '{}'", dir.display()).into());
+    let cwd = std::env::current_dir()?.canonicalize()?;
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "Refusing to --clean symlink export path '{}'",
+            dir.display()
+        )
+        .into());
     }
-    fs::remove_dir_all(dir)?;
+    let canon = dir.canonicalize()?;
+    // Never delete filesystem roots, drive roots, or cwd itself (or ancestors of cwd).
+    if canon.parent().is_none() || canon == cwd || cwd.starts_with(&canon) {
+        return Err(format!(
+            "Refusing to --clean unsafe export path '{}' (resolved: '{}')",
+            dir.display(),
+            canon.display()
+        )
+        .into());
+    }
+    // Never delete well-known project source directories.
+    let blocked_names = [
+        "src", "crates", "editors", "docs", ".git", "target", "public",
+    ];
+    if canon.parent() == Some(cwd.as_path()) {
+        if let Some(name) = canon.file_name().and_then(|n| n.to_str()) {
+            if blocked_names.contains(&name) {
+                return Err(format!(
+                    "Refusing to --clean protected directory '{}'",
+                    dir.display()
+                )
+                .into());
+            }
+        }
+    }
+    // Ensure a relative export path never escapes cwd via `foo/../../bar`.
+    if dir.is_relative() && !canon.starts_with(&cwd) {
+        return Err(format!(
+            "Refusing to --clean relative path '{}' escaping working directory",
+            dir.display()
+        )
+        .into());
+    }
+    fs::remove_dir_all(&canon)?;
     Ok(())
 }
 

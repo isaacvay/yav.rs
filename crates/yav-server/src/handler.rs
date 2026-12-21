@@ -114,15 +114,27 @@ pub fn html_response(status: StatusCode, body: impl Into<String>) -> Response {
 pub fn json_response<T: Serialize>(status: StatusCode, data: &T) -> Response {
     match serde_json::to_string(data) {
         Ok(json) => (status, [(header::CONTENT_TYPE, "application/json")], json).into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            [(header::CONTENT_TYPE, "application/json")],
-            format!(
-                r#"{{"error":"serialization_failed","message":{}}}"#,
-                serde_json::Value::String(err.to_string())
-            ),
-        )
-            .into_response(),
+        Err(err) => {
+            let expose = cfg!(debug_assertions)
+                && !matches!(
+                    std::env::var("YAV_ENV").as_deref(),
+                    Ok("production" | "prod")
+                );
+            let msg = if expose {
+                err.to_string()
+            } else {
+                "Response serialization failed".to_string()
+            };
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                [(header::CONTENT_TYPE, "application/json")],
+                format!(
+                    r#"{{"error":"serialization_failed","message":{}}}"#,
+                    serde_json::Value::String(msg)
+                ),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -341,9 +353,10 @@ impl HtmlPage {
     /// Create a new `HtmlPage` wrapping the given body content.
     pub fn new(body: impl Into<Node>) -> Self {
         let default_css = resolve_asset_path("/public/styles.css");
+        let escaped_css = yav_core::escape_url(&default_css).unwrap_or_default();
         Self {
             title: String::from("Yav App"),
-            head_extra: format!(r#"<link rel="stylesheet" href="{default_css}" />"#),
+            head_extra: format!(r#"<link rel="stylesheet" href="{escaped_css}" />"#),
             lang: String::from("en"),
             lang_explicit: false,
             body: body.into(),

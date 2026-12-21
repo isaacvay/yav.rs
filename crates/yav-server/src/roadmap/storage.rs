@@ -205,12 +205,11 @@ impl StorageAdapter for ObjectStoreAdapter {
         _max_bytes: usize,
         _expires_at: u64,
     ) -> String {
-        // The trait returns a plain String, so an error must be spelled out
-        // rather than smuggled in as a plausible-looking URL.
-        "error: presigned PUT is not supported by ObjectStoreAdapter; the object_store \
-         core trait has no signer. Use a backend-specific presigning API and return \
-         a real signed URL from the caller."
-            .to_string()
+        // Returning an error string as a URL is unsafe; return empty string and log explicitly.
+        tracing::error!(
+            "ObjectStoreAdapter::presign_put is unsupported because object_store::ObjectStore has no signer"
+        );
+        String::new()
     }
 }
 

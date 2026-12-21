@@ -50,8 +50,12 @@ pub fn render_markdown(md: &str) -> String {
 /// plain text (still safely escaped); if syntect itself fails on a line, that
 /// line is emitted as escaped plain text instead of aborting the render.
 pub fn highlight_code(code: &str, lang: &str) -> String {
-    let syntax_set = SyntaxSet::load_defaults_newlines();
-    let theme_set = ThemeSet::load_defaults();
+    use std::sync::OnceLock;
+    static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
+    static THEME_SET: OnceLock<ThemeSet> = OnceLock::new();
+
+    let syntax_set = SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines);
+    let theme_set = THEME_SET.get_or_init(ThemeSet::load_defaults);
     let theme = &theme_set.themes["base16-ocean.dark"];
     let syntax = syntax_set
         .find_syntax_by_token(lang)
@@ -61,7 +65,7 @@ pub fn highlight_code(code: &str, lang: &str) -> String {
     let mut highlighter = HighlightLines::new(syntax, theme);
     let mut body = String::with_capacity(code.len() * 2);
     for line in LinesWithEndings::from(code) {
-        match highlighter.highlight_line(line, &syntax_set) {
+        match highlighter.highlight_line(line, syntax_set) {
             Ok(regions) => match styled_line_to_highlighted_html(&regions, IncludeBackground::No) {
                 Ok(highlighted) => body.push_str(&highlighted),
                 Err(_) => body.push_str(&escape_html(line)),

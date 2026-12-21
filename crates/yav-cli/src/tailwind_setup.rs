@@ -49,7 +49,9 @@ pub async fn download_with_progress(
     );
 
     let mut last_printed_pct = 0;
-    mgr.download_binary_with_progress(dest_path, None, |downloaded, total| {
+    let platform = yav_build::current_platform()?;
+    let expected_sha = yav_build::tailwind::known_sha256_for_binary(version, &platform);
+    mgr.download_binary_with_progress(dest_path, expected_sha, |downloaded, total| {
         if is_tty {
             let progress_str = format_progress_bar(downloaded, total);
             print!("\r\x1b[2K   {progress_str}");

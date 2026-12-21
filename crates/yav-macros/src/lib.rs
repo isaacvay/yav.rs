@@ -238,11 +238,10 @@ fn check_compile_time_locale_key(key_lit: &syn::LitStr) -> Result<(), syn::Error
         return Ok(());
     }
 
-    let needle = format!("\"{}\"", key_lit.value());
     let found = json_files.iter().any(|path| {
         std::fs::read_to_string(path)
-            .map(|content| content.contains(&needle))
-            .unwrap_or(false)
+            .ok()
+            .is_some_and(|content| json_text_has_key(&content, &key_lit.value()))
     });
 
     if !found {
@@ -256,6 +255,68 @@ fn check_compile_time_locale_key(key_lit: &syn::LitStr) -> Result<(), syn::Error
     }
 
     Ok(())
+}
+
+/// Zero-dependency check verifying that `key` (or its dotted path segments) appears
+/// as a JSON **object property key** (followed by `:`), never merely as a value string.
+fn json_text_has_key(content: &str, key: &str) -> bool {
+    fn read_json_string(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+        if bytes.get(start) != Some(&b'"') {
+            return None;
+        }
+        let mut i = start + 1;
+        let mut out = Vec::new();
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if i + 1 < bytes.len() => {
+                    match bytes[i + 1] {
+                        b'"' => out.push(b'"'),
+                        b'\\' => out.push(b'\\'),
+                        b'/' => out.push(b'/'),
+                        b'n' => out.push(b'\n'),
+                        b'r' => out.push(b'\r'),
+                        b't' => out.push(b'\t'),
+                        other => {
+                            out.push(b'\\');
+                            out.push(other);
+                        }
+                    }
+                    i += 2;
+                }
+                b'"' => return String::from_utf8(out).ok().map(|s| (s, i + 1)),
+                b => {
+                    out.push(b);
+                    i += 1;
+                }
+            }
+        }
+        None
+    }
+
+    let bytes = content.as_bytes();
+    let mut i = 0usize;
+    let mut keys = Vec::new();
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            if let Some((s, next_i)) = read_json_string(bytes, i) {
+                let mut j = next_i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b':') {
+                    keys.push(s);
+                }
+                i = next_i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if keys.iter().any(|k| k == key) {
+        return true;
+    }
+    let parts: Vec<&str> = key.split('.').collect();
+    parts.len() > 1 && parts.iter().all(|seg| keys.iter().any(|k| k == seg))
 }
 
 /// Translate an i18n key or return it as fallback if no catalog is attached.
@@ -293,11 +354,23 @@ pub fn t(input: TokenStream) -> TokenStream {
                     .unwrap_or_else(|| i18n.default_locale().to_string());
                 i18n.translate(&locale, __yav_key, &__borrowed_pairs)
             } else {
-                let mut __res = __yav_key.to_string();
-                for (k, v) in &__borrowed_pairs {
-                    let needle = format!("{{{}}}", k);
-                    __res = __res.replace(&needle, v);
+                let mut __res = String::with_capacity(__yav_key.len());
+                let mut __rest = __yav_key;
+                while let Some(__open) = __rest.find('{') {
+                    __res.push_str(&__rest[..__open]);
+                    let __after = &__rest[__open + 1..];
+                    if let Some(__close) = __after.find('}') {
+                        let __name = &__after[..__close];
+                        if let Some((_, __val)) = __borrowed_pairs.iter().find(|(k, _)| *k == __name) {
+                            __res.push_str(__val);
+                            __rest = &__after[__close + 1..];
+                            continue;
+                        }
+                    }
+                    __res.push('{');
+                    __rest = __after;
                 }
+                __res.push_str(__rest);
                 __res
             }
         }
@@ -513,8 +586,9 @@ pub fn transactional(_attr: TokenStream, item: TokenStream) -> TokenStream {
                     }
                 }
             } else {
-                let __yav_tx_result: ::std::result::Result<_, _> = #exec_body;
-                __yav_tx_result
+                ::std::result::Result::Err(
+                    "#[transactional]: no DatabaseAdapter found in request context".into()
+                )
             }
         }
     };

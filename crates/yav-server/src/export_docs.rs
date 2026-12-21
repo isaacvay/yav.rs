@@ -107,11 +107,32 @@ impl PdfDocument {
         self
     }
 
-    /// Render the document into a valid `%PDF-1.4` binary byte vector.
+    /// Render the document into a valid `%PDF-1.4` binary byte vector with
+    /// automatic multi-page A4 pagination.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
+        self.render_pdf_bytes(false)
+    }
+
+    /// Render the document into a compact multi-page `%PDF-1.4` with zlib-compressed
+    /// content streams (`/Filter /FlateDecode`).
+    #[must_use]
+    pub fn to_bytes_compressed(&self) -> Vec<u8> {
+        self.render_pdf_bytes(true)
+    }
+
+    fn render_pdf_bytes(&self, compress: bool) -> Vec<u8> {
+        const PAGE_TOP_Y: f32 = 780.0;
+        const PAGE_BOTTOM_Y: f32 = 60.0;
+
+        let mut pages: Vec<String> = Vec::new();
         let mut stream = String::with_capacity(2048);
-        let mut y: f32 = 780.0;
+        let mut y: f32 = PAGE_TOP_Y;
+
+        let flush_page = |pages: &mut Vec<String>, stream: &mut String, y: &mut f32| {
+            pages.push(std::mem::take(stream));
+            *y = PAGE_TOP_Y;
+        };
 
         // Title (Helvetica-Bold 20pt)
         stream.push_str(&format!(
@@ -134,6 +155,9 @@ impl PdfDocument {
 
         // Metadata key-value pairs
         for (k, v) in &self.metadata_lines {
+            if y < PAGE_BOTTOM_Y {
+                flush_page(&mut pages, &mut stream, &mut y);
+            }
             stream.push_str(&format!(
                 "BT /F2 10 Tf 50 {y:.1} Td ({}:) Tj ET\n",
                 escape_pdf_text(k)
@@ -151,6 +175,9 @@ impl PdfDocument {
 
         // Body paragraphs
         for p in &self.paragraphs {
+            if y < PAGE_BOTTOM_Y {
+                flush_page(&mut pages, &mut stream, &mut y);
+            }
             stream.push_str(&format!(
                 "BT /F1 10 Tf 50 {y:.1} Td ({}) Tj ET\n",
                 escape_pdf_text(p)
@@ -158,10 +185,9 @@ impl PdfDocument {
             y -= 18.0;
         }
 
-        // Table headers
-        if let Some(ref hdrs) = self.table_headers {
-            y -= 8.0;
-            stream.push_str(&format!("0.94 g 50 {:.1} 495 20 re f 0 g\n", y - 5.0));
+        let draw_table_headers = |stream: &mut String, y: &mut f32, hdrs: &[String; 4]| {
+            *y -= 8.0;
+            stream.push_str(&format!("0.94 g 50 {:.1} 495 20 re f 0 g\n", *y - 5.0));
             let xs = [55.0_f32, 300.0, 390.0, 480.0];
             for (idx, h) in hdrs.iter().enumerate() {
                 stream.push_str(&format!(
@@ -170,11 +196,25 @@ impl PdfDocument {
                     escape_pdf_text(h)
                 ));
             }
-            y -= 22.0;
+            *y -= 22.0;
+        };
+
+        // Table headers
+        if let Some(ref hdrs) = self.table_headers {
+            if y < PAGE_BOTTOM_Y + 30.0 {
+                flush_page(&mut pages, &mut stream, &mut y);
+            }
+            draw_table_headers(&mut stream, &mut y, hdrs);
         }
 
-        // Table rows
+        // Table rows with automatic continuation pages
         for row in &self.table_rows {
+            if y < PAGE_BOTTOM_Y {
+                flush_page(&mut pages, &mut stream, &mut y);
+                if let Some(ref hdrs) = self.table_headers {
+                    draw_table_headers(&mut stream, &mut y, hdrs);
+                }
+            }
             stream.push_str(&format!(
                 "BT /F1 10 Tf 55 {y:.1} Td ({}) Tj ET\n",
                 escape_pdf_text(&row.label)
@@ -195,6 +235,9 @@ impl PdfDocument {
         }
 
         if let Some((ref tot_label, ref tot_val)) = self.footer_total {
+            if y < PAGE_BOTTOM_Y + 24.0 {
+                flush_page(&mut pages, &mut stream, &mut y);
+            }
             y -= 6.0;
             stream.push_str(&format!("0.80 G 1 w 350 {y:.1} m 545 {y:.1} l S\n"));
             y -= 18.0;
@@ -208,46 +251,91 @@ impl PdfDocument {
             ));
         }
 
-        // Assemble PDF 1.4 objects with byte offsets for xref table
-        let mut pdf = Vec::with_capacity(stream.len() + 1024);
+        pages.push(stream);
+        let page_count = pages.len();
+
+        // Object numbering:
+        // 1 = Catalog, 2 = Pages, 3 = Font F1, 4 = Font F2,
+        // then for each page i: (5 + 2*i) = Page, (6 + 2*i) = Content stream
+        let mut pdf = Vec::with_capacity(page_count * 1024 + 1024);
         pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
 
-        let mut offsets = Vec::with_capacity(6);
+        let mut offsets = Vec::with_capacity(4 + page_count * 2);
 
         // Object 1: Catalog
         offsets.push(pdf.len());
         pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
 
         // Object 2: Pages
-        offsets.push(pdf.len());
-        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
-
-        // Object 3: Page (A4 595x842)
-        offsets.push(pdf.len());
-        pdf.extend_from_slice(
-            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>\nendobj\n",
-        );
-
-        // Object 4: Font F1 (Helvetica)
+        let kids: String = (0..page_count)
+            .map(|i| format!("{} 0 R", 5 + i * 2))
+            .collect::<Vec<_>>()
+            .join(" ");
         offsets.push(pdf.len());
         pdf.extend_from_slice(
-            b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+            format!("2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {page_count} >>\nendobj\n")
+                .as_bytes(),
         );
 
-        // Object 5: Font F2 (Helvetica-Bold)
+        // Object 3: Font F1 (Helvetica)
         offsets.push(pdf.len());
         pdf.extend_from_slice(
-            b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n",
+            b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
         );
 
-        // Object 6: Content stream
+        // Object 4: Font F2 (Helvetica-Bold)
         offsets.push(pdf.len());
-        let content_bytes = stream.as_bytes();
         pdf.extend_from_slice(
-            format!("6 0 obj\n<< /Length {} >>\nstream\n", content_bytes.len()).as_bytes(),
+            b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n",
         );
-        pdf.extend_from_slice(content_bytes);
-        pdf.extend_from_slice(b"endstream\nendobj\n");
+
+        for (idx, page_stream) in pages.iter().enumerate() {
+            let page_obj = 5 + idx * 2;
+            let content_obj = page_obj + 1;
+
+            // Page object (A4 595x842)
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(
+                format!(
+                    "{page_obj} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {content_obj} 0 R >>\nendobj\n"
+                )
+                .as_bytes(),
+            );
+
+            // Content stream (optionally FlateDecode-compressed)
+            let encoded_bytes = if compress {
+                use std::io::Write;
+                let mut encoder =
+                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                if encoder.write_all(page_stream.as_bytes()).is_ok() {
+                    encoder.finish().ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            offsets.push(pdf.len());
+            if let Some(compressed) = encoded_bytes {
+                pdf.extend_from_slice(
+                    format!(
+                        "{content_obj} 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+                        compressed.len()
+                    )
+                    .as_bytes(),
+                );
+                pdf.extend_from_slice(&compressed);
+            } else {
+                let raw = page_stream.as_bytes();
+                pdf.extend_from_slice(
+                    format!("{content_obj} 0 obj\n<< /Length {} >>\nstream\n", raw.len())
+                        .as_bytes(),
+                );
+                pdf.extend_from_slice(raw);
+            }
+            pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        }
 
         // Xref table
         let xref_offset = pdf.len();
@@ -278,6 +366,31 @@ fn escape_pdf_text(s: &str) -> String {
             '(' => out.push_str("\\("),
             ')' => out.push_str("\\)"),
             '\\' => out.push_str("\\\\"),
+            '€' => out.push_str("EUR"),
+            '£' => out.push_str("GBP"),
+            '¥' => out.push_str("JPY"),
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => out.push('a'),
+            'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => out.push('A'),
+            'ç' => out.push('c'),
+            'Ç' => out.push('C'),
+            'è' | 'é' | 'ê' | 'ë' => out.push('e'),
+            'È' | 'É' | 'Ê' | 'Ë' => out.push('E'),
+            'ì' | 'í' | 'î' | 'ï' => out.push('i'),
+            'Ì' | 'Í' | 'Î' | 'Ï' => out.push('I'),
+            'ñ' => out.push('n'),
+            'Ñ' => out.push('N'),
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' => out.push('o'),
+            'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' => out.push('O'),
+            'ù' | 'ú' | 'û' | 'ü' => out.push('u'),
+            'Ù' | 'Ú' | 'Û' | 'Ü' => out.push('U'),
+            'ý' | 'ÿ' => out.push('y'),
+            'œ' => out.push_str("oe"),
+            'Œ' => out.push_str("OE"),
+            '–' | '—' => out.push('-'),
+            '’' | '‘' => out.push('\''),
+            '“' | '”' => out.push('"'),
+            '…' => out.push_str("..."),
+            '•' => out.push('*'),
             c if c.is_ascii() && !c.is_ascii_control() => out.push(c),
             _ => out.push('?'),
         }
@@ -385,15 +498,21 @@ impl CsvBuilder {
                 out.push(self.delimiter);
             }
             let mut sanitized = field.clone();
-            // Defend against OWASP CSV Formula Injection (=, +, -, @)
-            if self.sanitize_formulas
-                && sanitized
+            // Defend against OWASP CSV Formula Injection (=, +, -, @, leading \t/\r/\n)
+            if self.sanitize_formulas {
+                let first = sanitized.chars().next();
+                let trimmed_first = sanitized
+                    .trim_start_matches(|c: char| {
+                        c.is_whitespace() || matches!(c, '\t' | '\r' | '\n')
+                    })
                     .chars()
-                    .next()
-                    .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@'))
-                && sanitized.parse::<f64>().is_err()
-            {
-                sanitized.insert(0, '\'');
+                    .next();
+                let starts_dangerous = first
+                    .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r' | '\n'))
+                    || trimmed_first.is_some_and(|c| matches!(c, '=' | '+' | '-' | '@'));
+                if starts_dangerous && sanitized.parse::<f64>().is_err() {
+                    sanitized.insert(0, '\'');
+                }
             }
 
             let needs_quotes = sanitized.contains(self.delimiter)
@@ -476,5 +595,23 @@ mod tests {
         assert!(rendered.contains("\"Said \"\"Hello\"\"\""));
         // Dangerous formula prefixed with single quote
         assert!(rendered.contains("'=cmd|' /C calc'!A0"));
+    }
+
+    #[test]
+    fn test_pdf_multipage_and_flate_decode() {
+        let mut doc =
+            PdfDocument::new("Large Report").table_headers("Item", "Qty", "Price", "Total");
+        for i in 0..60 {
+            doc = doc.add_row(format!("Line {i}"), "1", "$10", "$10");
+        }
+        let plain = doc.to_bytes();
+        let plain_str = String::from_utf8_lossy(&plain);
+        assert!(plain_str.contains("/Count 2"));
+        assert!(plain_str.contains("Line 59"));
+
+        let compressed = doc.to_bytes_compressed();
+        let comp_str = String::from_utf8_lossy(&compressed);
+        assert!(comp_str.contains("/Filter /FlateDecode"));
+        assert!(compressed.len() < plain.len());
     }
 }

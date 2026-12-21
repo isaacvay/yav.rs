@@ -47,7 +47,17 @@ fn cbor_take<'a>(data: &'a [u8], pos: &mut usize, len: u64) -> Option<&'a [u8]> 
     Some(slice)
 }
 
+const MAX_CBOR_DEPTH: usize = 16;
+const MAX_PENDING_CHALLENGES: usize = 10_000;
+
 fn read_cbor<'a>(data: &'a [u8], pos: &mut usize) -> Option<Cbor<'a>> {
+    read_cbor_depth(data, pos, 0)
+}
+
+fn read_cbor_depth<'a>(data: &'a [u8], pos: &mut usize, depth: usize) -> Option<Cbor<'a>> {
+    if depth > MAX_CBOR_DEPTH {
+        return None;
+    }
     let initial = *data.get(*pos)?;
     *pos += 1;
     let major = initial >> 5;
@@ -86,23 +96,29 @@ fn read_cbor<'a>(data: &'a [u8], pos: &mut usize) -> Option<Cbor<'a>> {
             Some(Cbor::Ignored)
         }
         4 => {
+            if arg > 1024 {
+                return None;
+            }
             for _ in 0..arg {
-                read_cbor(data, pos)?;
+                read_cbor_depth(data, pos, depth + 1)?;
             }
             Some(Cbor::Ignored)
         }
         5 => {
+            if arg > 1024 {
+                return None;
+            }
             let mut items = Vec::new();
             for _ in 0..arg {
-                let key = read_cbor(data, pos)?;
-                let value = read_cbor(data, pos)?;
+                let key = read_cbor_depth(data, pos, depth + 1)?;
+                let value = read_cbor_depth(data, pos, depth + 1)?;
                 items.push((key, value));
             }
             Some(Cbor::Map(items))
         }
         6 => {
             // CBOR tag: the argument is the tag number, one data item follows.
-            read_cbor(data, pos)?;
+            read_cbor_depth(data, pos, depth + 1)?;
             Some(Cbor::Ignored)
         }
         7 => Some(Cbor::Ignored),
@@ -388,6 +404,15 @@ impl PasskeyManager {
         let exp = now_secs + 300;
         let mut lock = self.challenges.lock().unwrap_or_else(|e| e.into_inner());
         lock.retain(|_, (_, e)| *e > now_secs);
+        if lock.len() >= MAX_PENDING_CHALLENGES {
+            if let Some(oldest) = lock
+                .iter()
+                .min_by_key(|(_, (_, e))| *e)
+                .map(|(k, _)| k.clone())
+            {
+                lock.remove(&oldest);
+            }
+        }
         lock.insert(challenge.clone(), (user_id.to_string(), exp));
         challenge
     }
@@ -480,8 +505,11 @@ impl PasskeyManager {
         };
 
         let mut creds = self.credentials.lock().unwrap_or_else(|e| e.into_inner());
+        if creds.contains_key(credential_id) {
+            return Err("Passkey credential ID is already registered");
+        }
         const MAX_PASSKEY_CREDENTIALS: usize = 50_000;
-        if creds.len() >= MAX_PASSKEY_CREDENTIALS && !creds.contains_key(credential_id) {
+        if creds.len() >= MAX_PASSKEY_CREDENTIALS {
             if let Some(oldest) = creds
                 .iter()
                 .min_by_key(|(_, c)| c.created_at)
@@ -494,7 +522,8 @@ impl PasskeyManager {
         Ok(cred)
     }
 
-    /// Strict W3C registration variant that also validates `authenticatorData` (`rpIdHash` and UP flag).
+    /// Strict W3C registration variant that also validates `authenticatorData` (`rpIdHash`, UP flag,
+    /// and embedded `attestedCredentialData` ID match when the AT flag is set).
     pub fn finish_registration_with_auth_data(
         &self,
         credential_id: &str,
@@ -516,6 +545,24 @@ impl PasskeyManager {
         }
         if (auth_bytes[32] & 0x01) == 0 {
             return Err("User Present flag (UP) not set in authenticatorData");
+        }
+        if (auth_bytes[32] & 0x40) != 0 {
+            // AT flag set: validate attestedCredentialData layout (16-byte AAGUID + 2-byte len + cred ID).
+            if auth_bytes.len() < 55 {
+                return Err("attestedCredentialData truncated in authenticatorData");
+            }
+            let cred_id_len = u16::from_be_bytes([auth_bytes[53], auth_bytes[54]]) as usize;
+            let end = 55usize
+                .checked_add(cred_id_len)
+                .ok_or("Invalid credentialId length in authenticatorData")?;
+            let attested_cred_id = auth_bytes
+                .get(55..end)
+                .ok_or("attestedCredentialData credentialId truncated")?;
+            let claimed_cred_bytes = base64url_decode(credential_id)
+                .map_err(|_| "Invalid base64url in credential_id")?;
+            if !constant_time_eq(attested_cred_id, &claimed_cred_bytes) {
+                return Err("attestedCredentialData credentialId mismatch");
+            }
         }
         self.finish_registration(credential_id, client_data_json_b64, public_key_b64, label)
     }

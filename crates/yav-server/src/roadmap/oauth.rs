@@ -9,22 +9,22 @@ use oauth2::{
     EndpointNotSet, EndpointSet, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope,
     TokenResponse, TokenUrl,
 };
+use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// A `BasicClient` with both the authorization and token endpoints configured.
 type ConfiguredBasicClient =
     BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
 
-/// An OAuth2 authorization-code client with CSRF `state` and PKCE `S256`.
+/// An OAuth2 authorization-code client with CSRF `state` and per-state PKCE `S256`.
 ///
-/// The PKCE verifier produced by [`authorization_url`](Self::authorization_url)
-/// is kept inside the client and consumed by
-/// [`exchange_code`](Self::exchange_code). This means one pending authorization
-/// flow is tracked at a time per client instance; create a fresh client for
-/// concurrent independent flows.
+/// PKCE verifiers are keyed by `state` with a 10-minute TTL so concurrent login
+/// flows never overwrite each other's verifier.
 pub struct OAuthTokenClient {
     client: ConfiguredBasicClient,
-    pkce_verifier: Mutex<Option<PkceCodeVerifier>>,
+    pkce_verifiers: Mutex<HashMap<String, (PkceCodeVerifier, Instant)>>,
+    http: reqwest::Client,
 }
 
 impl OAuthTokenClient {
@@ -45,10 +45,17 @@ impl OAuthTokenClient {
             .set_redirect_uri(
                 RedirectUrl::new(redirect_url.to_string()).map_err(|err| err.to_string())?,
             );
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|err| err.to_string())?;
 
         Ok(Self {
             client,
-            pkce_verifier: Mutex::new(None),
+            pkce_verifiers: Mutex::new(HashMap::new()),
+            http,
         })
     }
 
@@ -56,40 +63,79 @@ impl OAuthTokenClient {
     ///
     /// The caller-supplied `state` is used verbatim as the CSRF token (do not
     /// reuse it across sessions). A fresh PKCE `S256` challenge is attached and
-    /// the matching verifier is stored for the subsequent token exchange.
+    /// the matching verifier is stored under `state` for token exchange.
     pub fn authorization_url(&self, state: &str, scopes: &[&str]) -> String {
-        let state = state.to_string();
-        let mut request = self.client.authorize_url(move || CsrfToken::new(state));
+        let state_owned = state.to_string();
+        let state_key = state_owned.clone();
+        let mut request = self
+            .client
+            .authorize_url(move || CsrfToken::new(state_owned));
 
         for scope in scopes {
             request = request.add_scope(Scope::new((*scope).to_string()));
         }
 
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
-        if let Ok(mut stored) = self.pkce_verifier.lock() {
-            *stored = Some(verifier);
+        let now = Instant::now();
+        let ttl = Duration::from_secs(600);
+        if let Ok(mut stored) = self.pkce_verifiers.lock() {
+            stored.retain(|_, (_, created)| now.saturating_duration_since(*created) < ttl);
+            if stored.len() >= 10_000 {
+                if let Some(oldest) = stored
+                    .iter()
+                    .min_by_key(|(_, (_, created))| *created)
+                    .map(|(k, _)| k.clone())
+                {
+                    stored.remove(&oldest);
+                }
+            }
+            stored.insert(state_key, (verifier, now));
         }
 
         request.set_pkce_challenge(challenge).url().0.to_string()
     }
 
-    /// Exchange an authorization code for an access token via oauth2's async
-    /// reqwest client.
-    ///
-    /// The stored PKCE verifier (if any) is attached and consumed. Redirects
-    /// are disabled on the HTTP client to avoid SSRF surprises. All failures —
-    /// HTTP, parsing, or provider `error` responses — are returned as `Err`.
-    pub async fn exchange_code(&self, code: &str) -> Result<String, String> {
-        let http_client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|err| err.to_string())?;
-
+    /// Exchange an authorization code for an access token binding it to the PKCE verifier
+    /// stored for `state`.
+    pub async fn exchange_code_with_state(
+        &self,
+        code: &str,
+        state: &str,
+    ) -> Result<String, String> {
+        let now = Instant::now();
+        let ttl = Duration::from_secs(600);
         let verifier = self
-            .pkce_verifier
+            .pkce_verifiers
             .lock()
             .ok()
-            .and_then(|mut stored| stored.take());
+            .and_then(|mut stored| {
+                stored.retain(|_, (_, created)| now.saturating_duration_since(*created) < ttl);
+                stored.remove(state).map(|(v, _)| v)
+            })
+            .ok_or_else(|| "Unknown or expired OAuth state / PKCE verifier".to_string())?;
+
+        let token = self
+            .client
+            .exchange_code(AuthorizationCode::new(code.to_string()))
+            .set_pkce_verifier(verifier)
+            .request_async(&self.http)
+            .await
+            .map_err(|err| err.to_string())?;
+
+        Ok(token.access_token().secret().clone())
+    }
+
+    /// Exchange an authorization code for an access token (consumes the sole pending verifier
+    /// only when exactly one flow is pending; prefer [`exchange_code_with_state`](Self::exchange_code_with_state)).
+    pub async fn exchange_code(&self, code: &str) -> Result<String, String> {
+        let verifier = self.pkce_verifiers.lock().ok().and_then(|mut stored| {
+            if stored.len() == 1 {
+                let key = stored.keys().next()?.clone();
+                stored.remove(&key).map(|(v, _)| v)
+            } else {
+                None
+            }
+        });
 
         let mut request = self
             .client
@@ -99,28 +145,21 @@ impl OAuthTokenClient {
         }
 
         let token = request
-            .request_async(&http_client)
+            .request_async(&self.http)
             .await
             .map_err(|err| err.to_string())?;
 
         Ok(token.access_token().secret().clone())
     }
 
-    /// Fetch OIDC `userinfo` (or any bearer-protected JSON resource).
-    ///
-    /// This is a plain `reqwest` GET with an `Authorization: Bearer` header;
-    /// non-2xx responses and invalid JSON are surfaced as `Err`.
+    /// Fetch OIDC `userinfo` (or any bearer-protected JSON resource) with timeouts and a 1 MB cap.
     pub async fn userinfo(
         &self,
         access_token: &str,
         url: &str,
     ) -> Result<serde_json::Value, String> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|err| err.to_string())?;
-
-        let response = client
+        let response = self
+            .http
             .get(url)
             .bearer_auth(access_token)
             .send()
@@ -130,6 +169,9 @@ impl OAuthTokenClient {
             .map_err(|err| err.to_string())?;
 
         let bytes = response.bytes().await.map_err(|err| err.to_string())?;
+        if bytes.len() > 1024 * 1024 {
+            return Err("OIDC userinfo response exceeds 1 MB limit".to_string());
+        }
         serde_json::from_slice(&bytes).map_err(|err| err.to_string())
     }
 }

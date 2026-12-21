@@ -47,7 +47,7 @@ fn scan_icons_recursive(dir: &Path, out: &mut std::collections::BTreeSet<String>
         } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
             if matches!(ext, "rs" | "rsx" | "yav") {
                 if let Ok(content) = std::fs::read_to_string(&p) {
-                    for marker in ["Icon::new(\"", "render_icon(\"", "icon=\"", "name=\""] {
+                    for marker in ["Icon::new(\"", "render_icon(\"", "icon=\"", "icon_name=\""] {
                         let mut rest = content.as_str();
                         while let Some(pos) = rest.find(marker) {
                             let after = &rest[pos + marker.len()..];

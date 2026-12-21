@@ -70,9 +70,9 @@ pub const VOID_ELEMENTS: &[&str] = &[
     "track", "wbr",
 ];
 
-/// Returns `true` if the given tag is a void element per the HTML spec.
+/// Returns `true` if the given tag is a void element per the HTML spec (case-insensitive).
 pub fn is_void_element(tag: &str) -> bool {
-    VOID_ELEMENTS.contains(&tag)
+    VOID_ELEMENTS.iter().any(|&v| v.eq_ignore_ascii_case(tag))
 }
 
 // ── Builder helpers ─────────────────────────────────────────────────

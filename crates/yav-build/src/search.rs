@@ -177,10 +177,26 @@ fn strip_html_tags(html: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn escape_html_snippet(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn build_highlighted_snippet(body: &str, query_tokens: &[String], max_chars: usize) -> String {
     let snippet: String = body.chars().take(max_chars).collect();
     let mut words = Vec::new();
     for word in snippet.split_whitespace() {
+        let escaped = escape_html_snippet(word);
         let lower = word
             .trim_matches(|c: char| !c.is_alphanumeric())
             .to_lowercase();
@@ -188,9 +204,9 @@ fn build_highlighted_snippet(body: &str, query_tokens: &[String], max_chars: usi
             .iter()
             .any(|q| !lower.is_empty() && lower.starts_with(q))
         {
-            words.push(format!("<mark>{word}</mark>"));
+            words.push(format!("<mark>{escaped}</mark>"));
         } else {
-            words.push(word.to_string());
+            words.push(escaped);
         }
     }
     words.join(" ")

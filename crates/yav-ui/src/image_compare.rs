@@ -3,7 +3,7 @@
 //! Dual image overlay comparison slider with draggable splitter handle,
 //! smooth clip-path transitions, touch gestures, and keyboard navigation.
 
-use yav_core::{escape_html, Component, Element, Node};
+use yav_core::{Component, Element, Node};
 
 use crate::utils::merge_classes;
 
@@ -32,8 +32,8 @@ impl ImageCompareSlider {
             id: id.into(),
             before_src: before_src.into(),
             after_src: after_src.into(),
-            before_label: "Avant".to_string(),
-            after_label: "Après".to_string(),
+            before_label: "Before".to_string(),
+            after_label: "After".to_string(),
             initial_position_pct: 50.0,
             width: 600,
             height: 380,
@@ -68,8 +68,10 @@ impl ImageCompareSlider {
     }
 }
 
-impl Component for ImageCompareSlider {
-    fn render(&self) -> Node {
+impl ImageCompareSlider {
+    /// Render the image compare slider with an optional CSP nonce on its inline `<script>`.
+    #[must_use]
+    pub fn render_with_nonce(&self, nonce: Option<&str>) -> Node {
         let root_class = merge_classes(&[
             "yav-image-compare relative overflow-hidden rounded-xl border border-slate-800 shadow-2xl select-none max-w-full",
             &self.class,
@@ -163,8 +165,13 @@ window.addEventListener('touchend', () => {{
   isDragging = false;
 }});
 }})();"##,
-            id = escape_html(&self.id),
+            id = yav_core::escape_js_str(&self.id),
         );
+
+        let mut script_el = Element::new("script").child(script);
+        if let Some(n) = nonce.filter(|s| !s.is_empty()) {
+            script_el = script_el.attr("nonce", n);
+        }
 
         let container = Element::new("div")
             .attr("id", &self.id)
@@ -175,9 +182,15 @@ window.addEventListener('touchend', () => {{
             .child(before_img)
             .child(before_badge)
             .child(handle)
-            .child(Element::new("script").child(script));
+            .child(script_el);
 
         Node::Element(container)
+    }
+}
+
+impl Component for ImageCompareSlider {
+    fn render(&self) -> Node {
+        self.render_with_nonce(None)
     }
 }
 

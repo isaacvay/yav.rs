@@ -71,7 +71,7 @@ impl CspReporter {
 
     /// Record an incoming violation report.
     pub fn record(&self, report: CspViolation) {
-        let mut lock = self.reports.write().expect("CspReporter lock poisoned");
+        let mut lock = self.reports.write().unwrap_or_else(|e| e.into_inner());
         if lock.len() >= self.max_history {
             lock.remove(0);
         }
@@ -82,7 +82,7 @@ impl CspReporter {
     pub fn list(&self) -> Vec<CspViolation> {
         self.reports
             .read()
-            .expect("CspReporter lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
@@ -90,7 +90,7 @@ impl CspReporter {
     pub fn clear(&self) {
         self.reports
             .write()
-            .expect("CspReporter lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
 }

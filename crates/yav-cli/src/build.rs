@@ -134,7 +134,7 @@ async fn run_with_all_options(
         // Do NOT force `wasm32-unknown-unknown` on standard axum/tokio binaries;
         // edge builds emit proxy/static worker bundles paired with the native SSR binary
         // unless `--target <triple>` is explicitly requested.
-        target_triple,
+        target_triple: target_triple.clone(),
     };
 
     let summary = pipeline.run_prod_build_with_options(&opts).await?;
@@ -144,7 +144,15 @@ async fn run_with_all_options(
         let target_base = std::env::var("CARGO_TARGET_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| std::path::PathBuf::from("target"));
-        let exe_path = target_base.join("release").join(if cfg!(windows) {
+        let release_dir = match target_triple.as_deref() {
+            Some(triple) if !triple.is_empty() => target_base.join(triple).join("release"),
+            _ => target_base.join("release"),
+        };
+        let is_win_exe = target_triple
+            .as_deref()
+            .map(|t| t.contains("windows"))
+            .unwrap_or(cfg!(windows));
+        let exe_path = release_dir.join(if is_win_exe {
             format!("{bin_name}.exe")
         } else {
             bin_name.clone()
@@ -307,7 +315,7 @@ Deno.serve(async (req: Request) => {
             let vercel = out_dir.join("vercel.json");
             std::fs::write(
                 &vercel,
-                "{\n  \"version\": 2,\n  \"rewrites\": [{ \"source\": \"/(.*)\", \"destination\": \"/api/index.mjs\" }]\n}\n",
+                "{\n  \"version\": 2,\n  \"rewrites\": [{ \"source\": \"/((?!public/|favicon\\\\.ico|robots\\\\.txt|sitemap\\\\.xml|.*\\\\.(?:css|js|svg|png|jpg|jpeg|webp|woff2?|ico)).*)\", \"destination\": \"/api/index.mjs\" }]\n}\n",
             )?;
             let handler = api_dir.join("index.mjs");
             std::fs::write(

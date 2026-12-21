@@ -296,10 +296,12 @@ struct CachedComponentEntry {
     tags: HashSet<String>,
 }
 
-/// Fine-grained component-level HTML cache with TTL and tag invalidation.
+/// Fine-grained component-level HTML cache with TTL, tag invalidation, and
+/// async single-flight request coalescing.
 #[derive(Debug, Clone)]
 pub struct ComponentCache {
     entries: Arc<Mutex<HashMap<String, CachedComponentEntry>>>,
+    in_flight: Arc<Mutex<HashMap<String, Arc<tokio::sync::watch::Sender<bool>>>>>,
     max_capacity: usize,
 }
 
@@ -321,6 +323,7 @@ impl ComponentCache {
     pub fn with_capacity(max_capacity: usize) -> Self {
         Self {
             entries: Arc::new(Mutex::new(HashMap::new())),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
             max_capacity: max_capacity.max(16),
         }
     }
@@ -368,6 +371,107 @@ impl ComponentCache {
         );
 
         Node::raw(html)
+    }
+
+    /// Async cache lookup with single-flight coalescing: concurrent misses for the
+    /// same `key` execute `render_fn` only once and share the rendered HTML snapshot.
+    /// Waiters are guaranteed to wake even if the leader task is cancelled or panics.
+    pub async fn get_or_render_async<F, Fut>(
+        &self,
+        key: &str,
+        ttl: Duration,
+        tags: &[&str],
+        render_fn: F,
+    ) -> Node
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Node>,
+    {
+        struct FlightGuard<'a> {
+            map: &'a Mutex<HashMap<String, Arc<tokio::sync::watch::Sender<bool>>>>,
+            key: String,
+            tx: Arc<tokio::sync::watch::Sender<bool>>,
+        }
+        impl Drop for FlightGuard<'_> {
+            fn drop(&mut self) {
+                let mut flights = self.map.lock().unwrap_or_else(|e| e.into_inner());
+                flights.remove(&self.key);
+                let _ = self.tx.send(true);
+            }
+        }
+
+        // Wait at most a few rounds in case a leader is cancelled without populating cache.
+        for _ in 0..8 {
+            {
+                let lock = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = lock.get(key) {
+                    if entry.created_at.elapsed() < entry.ttl {
+                        return Node::raw(entry.html.clone());
+                    }
+                }
+            }
+
+            enum Role {
+                Leader(Arc<tokio::sync::watch::Sender<bool>>),
+                Follower(tokio::sync::watch::Receiver<bool>),
+            }
+
+            let role = {
+                let mut flights = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = flights.get(key) {
+                    Role::Follower(existing.subscribe())
+                } else {
+                    let (tx, _rx) = tokio::sync::watch::channel(false);
+                    let tx = Arc::new(tx);
+                    flights.insert(key.to_string(), Arc::clone(&tx));
+                    Role::Leader(tx)
+                }
+            };
+
+            match role {
+                Role::Follower(mut rx) => {
+                    let _ = rx.changed().await;
+                }
+                Role::Leader(tx) => {
+                    let _guard = FlightGuard {
+                        map: &self.in_flight,
+                        key: key.to_string(),
+                        tx,
+                    };
+                    let node = render_fn().await;
+                    let html = render_to_string(&node);
+                    let tag_set: HashSet<String> = tags.iter().map(|t| (*t).to_string()).collect();
+
+                    let mut lock = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                    if lock.len() >= self.max_capacity {
+                        lock.retain(|_, entry| entry.created_at.elapsed() < entry.ttl);
+                        if lock.len() >= self.max_capacity {
+                            if let Some(oldest_key) = lock
+                                .iter()
+                                .min_by_key(|(_, e)| e.created_at)
+                                .map(|(k, _)| k.clone())
+                            {
+                                lock.remove(&oldest_key);
+                            }
+                        }
+                    }
+                    lock.insert(
+                        key.to_string(),
+                        CachedComponentEntry {
+                            html: html.clone(),
+                            created_at: Instant::now(),
+                            ttl,
+                            tags: tag_set,
+                        },
+                    );
+                    return Node::raw(html);
+                }
+            }
+        }
+
+        // Fallback if repeated leader cancellations occurred: compute directly without stalling.
+        let node = render_fn().await;
+        Node::raw(render_to_string(&node))
     }
 
     /// Invalidate all cached components associated with a given tag.
@@ -614,5 +718,35 @@ mod tests {
         let end = html[gt..].find("</script>").unwrap() + gt;
         let body = &html[gt + 1..end];
         assert!(!body.contains("</script>"));
+    }
+
+    #[tokio::test]
+    async fn test_component_cache_single_flight_coalescing() {
+        let cache = Arc::new(ComponentCache::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let cache_c = Arc::clone(&cache);
+            let calls_c = Arc::clone(&calls);
+            handles.push(tokio::spawn(async move {
+                let node = cache_c
+                    .get_or_render_async(
+                        "shared-widget",
+                        Duration::from_secs(60),
+                        &["widgets"],
+                        move || async move {
+                            calls_c.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            Element::new("p").child(Node::text("Coalesced")).into_node()
+                        },
+                    )
+                    .await;
+                render_to_string(&node)
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.await.unwrap(), "<p>Coalesced</p>");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

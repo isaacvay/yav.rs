@@ -9,24 +9,43 @@ use crate::parser::{RsxAttrValue, RsxAttribute, RsxElement, RsxNode};
 /// Resolves the canonical path to `yav_core` depending on whether the caller
 /// is `yav-core` itself, a crate depending on `yav-core` directly, or the `yav` facade crate.
 pub(crate) fn yav_core_root() -> TokenStream {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+
     if let Ok(pkg) = std::env::var("CARGO_PKG_NAME") {
         if pkg == "yav-core" || pkg == "yav_core" {
             return quote! { crate };
         }
     }
     if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
-        let manifest_path = std::path::Path::new(&manifest_dir).join("Cargo.toml");
-        if let Ok(content) = std::fs::read_to_string(manifest_path) {
-            let has_yav_facade = content.lines().any(|l| {
-                let t = l.trim();
-                (t.starts_with("yav ") || t.starts_with("yav="))
-                    && !t.starts_with("yav-")
-                    && !t.starts_with("yav_")
-            });
-            let has_yav_core = content.contains("yav-core") || content.contains("yav_core");
-            if has_yav_core && !has_yav_facade {
-                return quote! { ::yav_core };
+        let use_direct = {
+            let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&cached) = guard.get(&manifest_dir) {
+                cached
+            } else {
+                let manifest_path = std::path::Path::new(&manifest_dir).join("Cargo.toml");
+                let direct = std::fs::read_to_string(manifest_path)
+                    .ok()
+                    .is_some_and(|content| {
+                        let has_yav_facade = content.lines().any(|l| {
+                            let t = l.trim();
+                            (t.starts_with("yav ") || t.starts_with("yav="))
+                                && !t.starts_with("yav-")
+                                && !t.starts_with("yav_")
+                        });
+                        let has_yav_core =
+                            content.contains("yav-core") || content.contains("yav_core");
+                        has_yav_core && !has_yav_facade
+                    });
+                guard.insert(manifest_dir, direct);
+                direct
             }
+        };
+        if use_direct {
+            return quote! { ::yav_core };
         }
     }
     quote! { ::yav::yav_core }
@@ -423,13 +442,9 @@ fn is_safe_static_url(val: &str) -> bool {
         .filter(|c| !c.is_whitespace() && !c.is_control())
         .flat_map(|c| c.to_lowercase())
         .collect();
-    if normalized.starts_with("javascript:")
+    !(normalized.starts_with("javascript:")
         || normalized.starts_with("vbscript:")
-        || normalized.starts_with("data:")
-    {
-        return false;
-    }
-    true
+        || normalized.starts_with("data:"))
 }
 
 fn escape_html_compile_time(input: &str) -> String {
@@ -459,6 +474,9 @@ fn compile_yav_initial_style(shorthand: &str) -> Option<String> {
         if let (Some(k), Some(v)) = (kv.next(), kv.next()) {
             let key = k.trim();
             if let Ok(val) = v.trim().parse::<f64>() {
+                if !val.is_finite() {
+                    continue;
+                }
                 match key {
                     "opacity" => opacity = Some(val),
                     "x" => x = Some(val),

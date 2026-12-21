@@ -92,6 +92,131 @@ pub enum RateLimitStatus {
     Exceeded { limit: u32, retry_after_secs: u64 },
 }
 
+/// O(1)-per-client Generic Cell Rate Algorithm (GCRA) rate limiter.
+///
+/// Unlike sliding-window logs that store a `Vec<Instant>` per client, GCRA stores
+/// only a single theoretical arrival time (`Instant`) per client/scope key, making
+/// memory strictly constant per key and checks O(1) without per-request vector scans.
+#[derive(Debug, Clone)]
+pub struct GcraRateLimiter {
+    config: RateLimitConfig,
+    /// Map of `client:scope` -> theoretical arrival time (TAT).
+    states: Arc<Mutex<HashMap<String, Instant>>>,
+}
+
+impl Default for GcraRateLimiter {
+    fn default() -> Self {
+        Self::new(RateLimitConfig::default())
+    }
+}
+
+impl GcraRateLimiter {
+    /// Create a new GCRA limiter from a [`RateLimitConfig`].
+    ///
+    /// Each bucket allows `limit` requests per `config.window` with a burst capacity
+    /// equal to `limit`.
+    #[must_use]
+    pub fn new(config: RateLimitConfig) -> Self {
+        Self {
+            config,
+            states: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Check and consume one request cell for `(client_id, path)`.
+    pub fn check(&self, client_id: &str, path: &str) -> RateLimitStatus {
+        let now = Instant::now();
+        let normalized_owned = normalize_rate_limit_path(path);
+        let normalized_path = normalized_owned.as_str();
+
+        let limit = self
+            .config
+            .path_limits
+            .get(path)
+            .or_else(|| self.config.path_limits.get(normalized_path))
+            .copied()
+            .unwrap_or(self.config.default_limit)
+            .max(1);
+
+        let emission_interval = self.config.window / limit;
+        if emission_interval.is_zero() {
+            return RateLimitStatus::Allowed {
+                limit,
+                remaining: limit,
+                reset_secs: self.config.window.as_secs(),
+            };
+        }
+        let burst_offset = emission_interval.saturating_mul(limit);
+
+        let sanitized_client = if client_id.len() > 64 {
+            let mut end = 64;
+            while end > 0 && !client_id.is_char_boundary(end) {
+                end -= 1;
+            }
+            &client_id[..end]
+        } else {
+            client_id
+        };
+        let has_path_override = self.config.path_limits.contains_key(path)
+            || self.config.path_limits.contains_key(normalized_path);
+        let bucket_scope = if has_path_override {
+            normalized_path
+        } else {
+            "*"
+        };
+        let key = format!("{sanitized_client}:{bucket_scope}");
+
+        let mut lock = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        if lock.len() >= MAX_RATE_LIMITER_CLIENTS && !lock.contains_key(&key) {
+            lock.retain(|_, &mut tat| tat > now);
+            if lock.len() >= MAX_RATE_LIMITER_CLIENTS {
+                if let Some(oldest) = lock
+                    .iter()
+                    .min_by_key(|(_, &tat)| tat)
+                    .map(|(k, _)| k.clone())
+                {
+                    lock.remove(&oldest);
+                }
+            }
+        }
+
+        let tat = lock.get(&key).copied().unwrap_or(now).max(now);
+        let new_tat = tat + emission_interval;
+        let allow_at = new_tat.checked_sub(burst_offset).unwrap_or(now);
+
+        if allow_at > now {
+            let retry_after = allow_at.duration_since(now).as_secs().max(1);
+            return RateLimitStatus::Exceeded {
+                limit,
+                retry_after_secs: retry_after,
+            };
+        }
+
+        lock.insert(key, new_tat);
+        let used_window = new_tat.saturating_duration_since(now);
+        let remaining_budget = burst_offset.saturating_sub(used_window);
+        let remaining = (remaining_budget.as_nanos() / emission_interval.as_nanos().max(1)) as u32;
+        RateLimitStatus::Allowed {
+            limit,
+            remaining: remaining.min(limit),
+            reset_secs: used_window.as_secs().max(1),
+        }
+    }
+
+    /// Drop all entries whose theoretical arrival time has already passed.
+    pub fn cleanup(&self) {
+        let now = Instant::now();
+        let mut lock = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        lock.retain(|_, &mut tat| tat > now);
+    }
+
+    /// Current number of tracked client/scope keys.
+    #[must_use]
+    pub fn tracked_clients(&self) -> usize {
+        self.states.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
 /// Sliding-window in-memory rate limiter.
 #[derive(Debug, Clone, Default)]
 pub struct RateLimiter {
@@ -101,6 +226,52 @@ pub struct RateLimiter {
 
 /// Maximum number of distinct client keys kept in memory to prevent memory exhaustion attacks.
 pub const MAX_RATE_LIMITER_CLIENTS: usize = 10_000;
+
+fn normalize_rate_limit_path(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut decoded_bytes = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                decoded_bytes.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        decoded_bytes.push(bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8_lossy(&decoded_bytes);
+    let mut collapsed = String::with_capacity(decoded.len());
+    let mut prev_slash = false;
+    for ch in decoded.chars() {
+        let c = if ch == '\\' { '/' } else { ch };
+        if c == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+            }
+            prev_slash = true;
+        } else {
+            collapsed.push(c);
+            prev_slash = false;
+        }
+    }
+    if collapsed.len() > 1 && collapsed.ends_with('/') {
+        collapsed.truncate(collapsed.trim_end_matches('/').len());
+    }
+    if collapsed.is_empty() {
+        "/".to_string()
+    } else {
+        collapsed
+    }
+}
 
 impl RateLimiter {
     /// Create a rate limiter with custom configuration.
@@ -114,11 +285,8 @@ impl RateLimiter {
     /// Check and record an incoming request for a client identifier (IP or user ID) and path.
     pub fn check(&self, client_id: &str, path: &str) -> RateLimitStatus {
         let now = Instant::now();
-        let normalized_path = if path.len() > 1 && path.ends_with('/') {
-            path.trim_end_matches('/')
-        } else {
-            path
-        };
+        let normalized_owned = normalize_rate_limit_path(path);
+        let normalized_path = normalized_owned.as_str();
 
         let limit = self
             .config
@@ -149,8 +317,8 @@ impl RateLimiter {
 
         let window_start = now.checked_sub(self.config.window).unwrap_or(now);
 
-        // Amortized periodic cleanup when the map grows (at powers of 2)
-        if lock.len() >= 512 && lock.len().is_power_of_two() {
+        // Periodic cleanup across plateaus (not only powers of two)
+        if lock.len() >= 256 && lock.len().is_multiple_of(128) {
             lock.retain(|_, ts| {
                 ts.retain(|&t| t >= window_start);
                 !ts.is_empty()
@@ -217,6 +385,35 @@ impl RateLimiter {
             ts.retain(|&t| t >= window_start);
             !ts.is_empty()
         });
+    }
+
+    /// Produce an HTTP 429 Too Many Requests response tailored for JSON APIs or HTML pages.
+    pub fn response_429_negotiated(
+        &self,
+        retry_after_secs: u64,
+        limit: u32,
+        wants_json: bool,
+    ) -> Response {
+        if wants_json {
+            let body = format!(
+                r#"{{"error":"too_many_requests","retry_after":{retry_after_secs},"limit":{limit}}}"#
+            );
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [
+                    (header::CONTENT_TYPE, "application/json"),
+                    (header::RETRY_AFTER, &retry_after_secs.to_string()),
+                    (
+                        header::HeaderName::from_static("ratelimit-limit"),
+                        &limit.to_string(),
+                    ),
+                    (header::HeaderName::from_static("ratelimit-remaining"), "0"),
+                ],
+                body,
+            )
+                .into_response();
+        }
+        self.response_429(retry_after_secs, limit)
     }
 
     /// Produce an HTTP 429 Too Many Requests response with standard headers and HTML alert.
@@ -353,7 +550,22 @@ pub async fn rate_limit_middleware(
         RateLimitStatus::Exceeded {
             limit,
             retry_after_secs,
-        } => limiter.response_429(retry_after_secs, limit),
+        } => {
+            let wants_json = req
+                .headers()
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|a| {
+                    a.to_ascii_lowercase().contains("application/json")
+                        && !a.to_ascii_lowercase().contains("text/html")
+                })
+                || req
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|c| c.to_ascii_lowercase().contains("application/json"));
+            limiter.response_429_negotiated(retry_after_secs, limit, wants_json)
+        }
     }
 }
 
@@ -460,5 +672,32 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(extract_client_ip(&req2, &cfg_trusted), "198.51.100.77");
+    }
+
+    #[test]
+    fn test_gcra_rate_limiter_burst_and_enforcement() {
+        let cfg = RateLimitConfig::new()
+            .limit_per_window(3)
+            .window_duration(Duration::from_secs(60))
+            .path_limit("/login", 2);
+        let limiter = GcraRateLimiter::new(cfg);
+
+        assert!(matches!(
+            limiter.check("10.0.0.2", "/login"),
+            RateLimitStatus::Allowed { remaining: 1, .. }
+        ));
+        assert!(matches!(
+            limiter.check("10.0.0.2", "/login"),
+            RateLimitStatus::Allowed { remaining: 0, .. }
+        ));
+        assert!(matches!(
+            limiter.check("10.0.0.2", "/login"),
+            RateLimitStatus::Exceeded { limit: 2, .. }
+        ));
+        // Unrelated route has its own bucket
+        assert!(matches!(
+            limiter.check("10.0.0.2", "/home"),
+            RateLimitStatus::Allowed { limit: 3, .. }
+        ));
     }
 }

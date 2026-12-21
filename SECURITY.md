@@ -4,17 +4,17 @@
 
 | Version | Supported |
 | --- | --- |
-| `0.2.0` (current workspace version) | Yes |
-| `0.1.x` older releases | No — upgrade to 0.2.0 |
+| `0.2.5` (current workspace version) | Yes |
+| `0.1.x` / `0.2.0` older releases | No — upgrade to 0.2.5 |
 | Unreleased `main` | Best effort; not recommended for production |
 
 Yav is pre-1.0. Security fixes land on `main` and are released as the next
-`0.1.x` patch; there are no long-term support branches yet.
+`0.2.x` patch; there are no long-term support branches yet.
 
 > **Historical metadata caveat:** the `0.1.5` artifact on crates.io declared
 > `rust-version = 1.75`, while its locked dependency graph required **Rust
 > 1.88**, so `cargo install yav-cli` on 1.75 was accepted and then failed to
-> compile. `0.1.6` declares `rust-version = 1.88` and resolves this.
+> compile. `0.1.6` declared `rust-version = 1.88`, and the current workspace (`0.2.5`) requires **Rust 1.94**.
 
 ## Reporting a vulnerability
 

@@ -1,7 +1,7 @@
 //! In-App Developer Tools Overlay (`<DevTools />`).
 //!
 //! Provides Next.js Dev Indicator / Nuxt DevTools / TanStack Devtools parity:
-//! - Floating bottom-right trigger pill with keyboard shortcut (`Ctrl+K` / `Alt+D` via `yav:hotkey`).
+//! - Floating bottom-right trigger pill with keyboard shortcut (`Ctrl+D` via `yav:hotkey`).
 //! - Multi-tab inspection drawer using zero-JS `yav:tab-group="yav-devtools"`:
 //!   - **Routes**: Active route pattern, extracted parameters, and layout chain.
 //!   - **SSR & Cache**: Cache hits/misses, PPR shell status, and render latency.
@@ -74,8 +74,14 @@ impl DevTools {
     }
 }
 
-impl Component for DevTools {
-    fn render(&self) -> Node {
+impl DevTools {
+    /// Render the DevTools overlay with an optional CSP nonce attached to its bridge `<script>`.
+    #[must_use]
+    pub fn render_with_nonce(&self, nonce: Option<&str>) -> Node {
+        self.render_inner(nonce)
+    }
+
+    fn render_inner(&self, nonce: Option<&str>) -> Node {
         let p = &self.props;
         let ms = (p.ssr_duration_us as f64) / 1000.0;
 
@@ -236,11 +242,21 @@ impl Component for DevTools {
             "totalRoutes": p.total_routes,
         });
         let bridge_safe = yav_core::escape_script_json(&bridge_json.to_string());
+        let nonce_attr = nonce
+            .filter(|n| !n.is_empty())
+            .map(|n| format!(" nonce=\"{}\"", yav_core::escape_attribute(n)))
+            .unwrap_or_default();
         let bridge_script = Node::raw(format!(
-            r#"<script id="yav-devtools-bridge">(function(){{var meta={bridge_safe};var rpcs=[];if(!window.__YAV_DEVTOOLS_FETCH__&&window.fetch){{window.__YAV_DEVTOOLS_FETCH__=1;var orig=window.fetch;window.fetch=function(input,init){{var url=typeof input==='string'?input:(input&&input.url)||'';var isAction=url.indexOf('/_actions/')!==-1||url.indexOf('/api/')!==-1;var t0=performance.now();return orig.apply(this,arguments).then(function(res){{if(isAction)rpcs.push({{url:url,status:res.status,ms:+(performance.now()-t0).toFixed(2)}});return res}})}};}}window.__YAV_DEVTOOLS__={{meta:meta,snapshot:function(){{var signals=[];document.querySelectorAll('[yav\\:state],[data-yav-state]').forEach(function(el,idx){{signals.push({{index:idx,tag:el.tagName,state:el.__yav_state||{{}}}})}});var islands=[];document.querySelectorAll('.yav-wasm-island').forEach(function(el){{islands.push({{id:el.id,url:el.getAttribute('data-wasm-url')}})}});return {{meta:meta,signals:signals,islands:islands,serverActions:rpcs.slice(-25)}}}}}};}})();</script>"#
+            r#"<script id="yav-devtools-bridge"{nonce_attr}>(function(){{var meta={bridge_safe};var rpcs=[];if(!window.__YAV_DEVTOOLS_FETCH__&&window.fetch){{window.__YAV_DEVTOOLS_FETCH__=1;var orig=window.fetch;window.fetch=function(input,init){{var url=typeof input==='string'?input:(input&&input.url)||'';var isAction=url.indexOf('/_actions/')!==-1||url.indexOf('/api/')!==-1;var t0=performance.now();return orig.apply(this,arguments).then(function(res){{if(isAction)rpcs.push({{url:url,status:res.status,ms:+(performance.now()-t0).toFixed(2)}});return res}})}};}}window.__YAV_DEVTOOLS__={{meta:meta,snapshot:function(){{var signals=[];document.querySelectorAll('[yav\\:state],[data-yav-state]').forEach(function(el,idx){{signals.push({{index:idx,tag:el.tagName,state:el.__yav_state||{{}}}})}});var islands=[];document.querySelectorAll('.yav-wasm-island').forEach(function(el){{islands.push({{id:el.id,url:el.getAttribute('data-wasm-url')}})}});return {{meta:meta,signals:signals,islands:islands,serverActions:rpcs.slice(-25)}}}}}};}})();</script>"#
         ));
 
         Node::Fragment(vec![trigger.into_node(), panel.into_node(), bridge_script])
+    }
+}
+
+impl Component for DevTools {
+    fn render(&self) -> Node {
+        self.render_inner(None)
     }
 }
 

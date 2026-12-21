@@ -104,7 +104,7 @@ This compiles in release mode, minifies CSS, and prepares assets for deployment.
 ```toml
 [package]
 name = "my-app"
-version = "0.1.0"
+version = "0.2.6"
 description = "A fast Yav web app"
 license = "MIT"
 

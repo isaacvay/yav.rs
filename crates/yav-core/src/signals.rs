@@ -86,22 +86,24 @@ impl<T: Clone + Send + Sync + 'static> Signal<T> {
 
     /// Set a new value and notify all registered subscribers.
     pub fn set(&self, new_value: T) {
+        let snapshot = new_value.clone();
         {
             let mut guard = self.inner.value.write().unwrap_or_else(|e| e.into_inner());
             *guard = new_value;
+            self.inner.version.fetch_add(1, Ordering::SeqCst);
         }
-        self.inner.version.fetch_add(1, Ordering::SeqCst);
-        self.notify_subscribers();
+        self.notify_with(&snapshot);
     }
 
     /// Mutate the value in-place and notify subscribers.
     pub fn update(&self, f: impl FnOnce(&mut T)) {
-        {
+        let snapshot = {
             let mut guard = self.inner.value.write().unwrap_or_else(|e| e.into_inner());
             f(&mut *guard);
-        }
-        self.inner.version.fetch_add(1, Ordering::SeqCst);
-        self.notify_subscribers();
+            self.inner.version.fetch_add(1, Ordering::SeqCst);
+            guard.clone()
+        };
+        self.notify_with(&snapshot);
     }
 
     /// Monotonically increasing revision number bumped on every mutation.
@@ -147,8 +149,7 @@ impl<T: Clone + Send + Sync + 'static> Signal<T> {
         )
     }
 
-    fn notify_subscribers(&self) {
-        let snapshot = self.get();
+    fn notify_with(&self, snapshot: &T) {
         let subs: Vec<Subscriber<T>> = {
             let subs_guard = self
                 .inner
@@ -158,7 +159,7 @@ impl<T: Clone + Send + Sync + 'static> Signal<T> {
             subs_guard.iter().map(|(_, sub)| Arc::clone(sub)).collect()
         };
         for sub in subs {
-            sub(&snapshot);
+            sub(snapshot);
         }
     }
 }

@@ -90,7 +90,8 @@ impl LockBackend for MemoryLockBackend {
             }
         }
 
-        let token = format!("tok_{:x}_{}", now_ms, fastrand_hex_lock(8));
+        let fencing_seq = LOCK_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let token = format!("tok_{fencing_seq:016x}_{}", csprng_hex_lock(16));
         let lock = DistributedLock {
             resource: resource.to_string(),
             owner: owner.to_string(),
@@ -280,17 +281,17 @@ impl LeaderElector {
 
 static LOCK_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn fastrand_hex_lock(len: usize) -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos();
-    let ctr = LOCK_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!(
-        "{:016x}",
-        (now as u64) ^ (ctr.wrapping_mul(0x517cc1b727220a95)) ^ 0xFEEDC0DECAFE
-    )[0..len.min(16)]
-        .to_string()
+fn csprng_hex_lock(byte_len: usize) -> String {
+    let mut bytes = vec![0u8; byte_len.max(16)];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        panic!("FATAL: OS CSPRNG getrandom failed while generating distributed lock token");
+    }
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
 }
 
 #[cfg(test)]

@@ -100,7 +100,7 @@ The [documentation](#documentation) describes each module's scope and maturity.
 
 One practical wrinkle: the `0.1.5` archive on crates.io declares
 `rust-version = 1.75`, enables all three icon families and does not expose the
-`full-icons` feature described below. Version `0.2.5` needs **Rust 1.94** and
+`full-icons` feature described below. Version `0.2.6` needs **Rust 1.94** and
 enables only the Classic family by default; use `full-icons` to restore the
 whole catalog.
 
@@ -329,9 +329,9 @@ Rust source; `yav` enables the Classic family by default (~1,900 variants) and
 
 ## What else is in the box
 
-Yav is not a thin wrapper. It ships **117+ UI components** across **58 modules**,
+Yav is not a thin wrapper. It ships **57 UI modules** (including **82+ exported component functions**),
 bundled with **8 themes**, a **~1,900-icon** classic set (and **~13,600** more
-behind the `full-icons` feature), and **57 server modules** for sessions, CSRF,
+behind the `full-icons` feature), and **61 server modules** for sessions, CSRF,
 auth, jobs, graphs and streaming. A short index first; the component names below
 it are real, taken from `yav-ui`. The full component catalogue lives in
 [`docs/components.md`](docs/components.md).
@@ -362,10 +362,10 @@ entry points and the boundaries that still apply.
 A few things that are easy to misread. `GraphQlSchema` includes top-level
 resolvers, fragments, `$variables`, `@include`/`@skip` directives, SDL parsing,
 and SSE subscription streaming (`graphql_handler`), backed by an inline GraphiQL
-HTML page rather than full GraphiQL 3.x. `pdf_signer` (`PdfSigner` HMAC /
-`PadesSigner` raw DER ECDSA P-256 over `/ByteRange`) provides self-contained
-tamper detection, not an external X.509 / PKCS#7 CMS certificate chain for
-Adobe Acrobat. `SecurityAuditor` computes a local header heuristic, not an
+HTML page rather than full GraphiQL 3.x. `pdf_signer` (`PdfSigner` HMAC / `PadesSigner` detached RFC 5652 CMS/PKCS#7 `SignedData`
+with embedded X.509 v3 certificate over `/ByteRange`, `/SubFilter /ETSI.CAdES.detached`)
+supports both self-signed certificates and caller-supplied CA-issued chains via
+`sign_pdf_with_certificate`. `SecurityAuditor` computes a local header heuristic, not an
 OWASP certification. Static pages emit **0 B client JS**; tree-shaken modular
 scripts are injected only when `yav:*` directives or interactive components
 (`KanbanBoard`, `Spreadsheet`, `FlowCanvas`, etc.) appear in the rendered HTML.
@@ -376,7 +376,7 @@ anything that is not instrumented.
 
 ### The component library
 
-`yav-ui` exposes 82 components. They are grouped below by what they are for; the
+`yav-ui` exposes 82+ component functions across 57 modules. They are grouped below by what they are for; the
 names are the actual exported functions.
 
 **Layout & structure** — `Container`, `Grid`, `Stack`, `Card` (+ `CardHeader`,

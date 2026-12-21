@@ -85,13 +85,11 @@ pub fn split_frontmatter_with_lines(content: &str) -> (Option<(&str, usize)>, &s
         .filter(|&b| b == b'\n')
         .count();
     if let Some(after_first) = trimmed.strip_prefix("---") {
-        let first_newline = after_first.find('\n').unwrap_or(0);
-        let body_start = if first_newline > 0 {
-            first_newline + 1
-        } else {
-            0
+        let (body_start, nl_consumed) = match after_first.find('\n') {
+            Some(nl) => (nl + 1, 1),
+            None => (0, 0),
         };
-        let fm_start_line = 1 + leading_newlines + if first_newline > 0 { 1 } else { 0 };
+        let fm_start_line = 1 + leading_newlines + nl_consumed;
         let remaining = &after_first[body_start..];
 
         let mut curr_idx = 0;
@@ -182,7 +180,24 @@ pub fn yav_component_impl(input: YavComponentInput) -> Result<TokenStream> {
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("Component");
-            format_ident!("{}", stem)
+            let sanitized: String = stem
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let ident_str = if sanitized.is_empty()
+                || sanitized.chars().next().is_some_and(|c| c.is_ascii_digit())
+            {
+                format!("Component_{sanitized}")
+            } else {
+                sanitized
+            };
+            syn::parse_str::<Ident>(&ident_str).unwrap_or_else(|_| format_ident!("Component"))
         }
     };
 

@@ -183,17 +183,26 @@ fn parse_node(reader: &mut TokenReader) -> Result<RsxNode> {
         Some(TokenTree::Punct(p)) if p.as_char() == '<' => {
             if let Some(TokenTree::Punct(p2)) = reader.peek_nth(1) {
                 if p2.as_char() == '>' {
+                    let frag_span = p.span();
                     reader.next(); // consume `<`
                     reader.next(); // consume `>`
                     let mut children = Vec::new();
+                    let mut closed = false;
                     while !reader.is_empty() {
                         if reader.is_closing_fragment() {
                             reader.expect_punct('<')?;
                             reader.expect_punct('/')?;
                             reader.expect_punct('>')?;
+                            closed = true;
                             break;
                         }
                         children.push(parse_node(reader)?);
+                    }
+                    if !closed {
+                        return Err(syn::Error::new(
+                            frag_span,
+                            "unclosed fragment `<>`: expected `</>`",
+                        ));
                     }
                     return Ok(RsxNode::Fragment(children));
                 }
@@ -517,7 +526,7 @@ fn parse_element(reader: &mut TokenReader) -> Result<RsxNode> {
         reader.expect_punct('<')?;
         reader.expect_punct('/')?;
         let (close_tag, close_span) = parse_tag_name(reader)?;
-        if close_tag != tag {
+        if close_tag != tag && (is_component || !close_tag.eq_ignore_ascii_case(&tag)) {
             return Err(syn::Error::new(
                 close_span,
                 format!(
@@ -547,7 +556,7 @@ fn parse_element(reader: &mut TokenReader) -> Result<RsxNode> {
             reader.expect_punct('<')?;
             reader.expect_punct('/')?;
             let (close_tag, close_span) = parse_tag_name(reader)?;
-            if close_tag != tag {
+            if close_tag != tag && (is_component || !close_tag.eq_ignore_ascii_case(&tag)) {
                 return Err(syn::Error::new(
                     close_span,
                     format!(
@@ -611,22 +620,20 @@ fn parse_attr_name(reader: &mut TokenReader) -> Result<(String, Span)> {
         .unwrap_or(&ident_str)
         .to_string();
 
-    // Allow hyphenated and colon-separated names: `data-id`, `aria-label`, `client:load`, `class:active`, `class:opacity-50`
     loop {
         match reader.peek() {
-            Some(TokenTree::Punct(p)) if p.as_char() == '-' || p.as_char() == ':' => {
+            Some(TokenTree::Punct(p)) if matches!(p.as_char(), '-' | ':' | '/' | '.') => {
                 let sep = p.as_char();
-                // Lookahead: is this `- ident/lit` or `: ident`?
                 match reader.peek_nth(1) {
                     Some(TokenTree::Ident(_)) => {
-                        reader.next(); // consume separator
+                        reader.next();
                         let next = reader.expect_ident()?;
                         let next_str = next.to_string();
                         name.push(sep);
                         name.push_str(next_str.strip_prefix("r#").unwrap_or(&next_str));
                     }
-                    Some(TokenTree::Literal(_)) if sep == '-' => {
-                        reader.next(); // consume `-`
+                    Some(TokenTree::Literal(_)) if sep == '-' || sep == '.' || sep == '/' => {
+                        reader.next();
                         let lit = reader.next().unwrap();
                         name.push(sep);
                         name.push_str(&lit.to_string());

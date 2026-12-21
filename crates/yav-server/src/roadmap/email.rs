@@ -58,18 +58,23 @@ fn build_message(email: &EmailMessage) -> Result<lettre::Message, String> {
     }
     builder = builder.subject(email.subject.clone());
 
-    let (content_type, body) = if !email.html_body.is_empty() {
-        (ContentType::TEXT_HTML, email.html_body.as_str())
+    let message_res = if !email.html_body.is_empty() && !email.text_body.is_empty() {
+        builder.multipart(lettre::message::MultiPart::alternative_plain_html(
+            email.text_body.clone(),
+            email.html_body.clone(),
+        ))
+    } else if !email.html_body.is_empty() {
+        builder
+            .header(ContentType::TEXT_HTML)
+            .body(email.html_body.clone())
     } else if !email.text_body.is_empty() {
-        (ContentType::TEXT_PLAIN, email.text_body.as_str())
+        builder
+            .header(ContentType::TEXT_PLAIN)
+            .body(email.text_body.clone())
     } else {
         return Err("EmailMessage has neither an HTML nor a text body".to_string());
     };
-
-    builder
-        .header(content_type)
-        .body(body.to_string())
-        .map_err(|e| format!("failed to build SMTP message: {e}"))
+    message_res.map_err(|e| format!("failed to build SMTP message: {e}"))
 }
 
 /// SMTP mail adapter backed by lettre's async transport.
@@ -111,7 +116,9 @@ impl SmtpMailAdapter {
             AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&relay)
                 .map_err(|e| format!("failed to configure SMTP STARTTLS relay: {e}"))?
         };
-        let builder = builder.port(port);
+        let builder = builder
+            .port(port)
+            .timeout(Some(std::time::Duration::from_secs(15)));
         let builder = match (username, password) {
             (Some(user), Some(pass)) => builder.credentials(Credentials::new(user, pass)),
             (None, None) => builder,

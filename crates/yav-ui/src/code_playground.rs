@@ -55,8 +55,7 @@ impl CodePlayground {
             read_only: false,
             theme: PlaygroundTheme::default(),
             height_px: 380,
-            output_placeholder: "Cliquez sur 'Exécuter' pour compiler et tester votre code..."
-                .to_string(),
+            output_placeholder: "Click 'Run' to compile and test your code...".to_string(),
             class: String::new(),
         }
     }
@@ -116,8 +115,10 @@ impl CodePlayground {
     }
 }
 
-impl Component for CodePlayground {
-    fn render(&self) -> Node {
+impl CodePlayground {
+    /// Render the code playground with an optional CSP nonce on its inline `<script>`.
+    #[must_use]
+    pub fn render_with_nonce(&self, nonce: Option<&str>) -> Node {
         let theme_bg = self.theme.bg_class();
         let base_cls = format!(
             "yav-code-playground border rounded-xl overflow-hidden shadow-2xl flex flex-col font-sans {theme_bg}"
@@ -177,8 +178,8 @@ impl Component for CodePlayground {
                 "class",
                 "yav-play-copy px-2.5 py-1 text-xs font-medium rounded bg-white/5 hover:bg-white/10 text-slate-300 transition-colors border border-white/10",
             )
-            .attr("title", "Copier le code")
-            .child("Copier");
+            .attr("title", "Copy code")
+            .child("Copy");
         right_header = right_header.child(copy_btn);
 
         // Run button
@@ -188,8 +189,8 @@ impl Component for CodePlayground {
                 "class",
                 "yav-play-run flex items-center gap-1.5 px-3 py-1 text-xs font-semibold rounded bg-emerald-600 hover:bg-emerald-500 text-white transition-all shadow-sm active:scale-95",
             )
-            .attr("title", "Exécuter (Ctrl+Entrée)")
-            .child("▶ Exécuter");
+            .attr("title", "Run (Ctrl+Enter)")
+            .child("▶ Run");
         right_header = right_header.child(run_btn);
 
         header = header.child(left_header).child(right_header);
@@ -245,7 +246,7 @@ impl Component for CodePlayground {
                     .child(
                         Element::new("span")
                             .attr("class", "yav-play-status text-emerald-400 font-medium")
-                            .child("Prêt"),
+                            .child("Ready"),
                     ),
             )
             .child(
@@ -303,42 +304,58 @@ codeArea.addEventListener('keydown', (e) => {{
 
 copyBtn.addEventListener('click', () => {{
   navigator.clipboard.writeText(codeArea.value).then(() => {{
-    copyBtn.textContent = '✓ Copié !';
-    setTimeout(() => {{ copyBtn.textContent = 'Copier'; }}, 2000);
+    copyBtn.textContent = '✓ Copied!';
+    setTimeout(() => {{ copyBtn.textContent = 'Copy'; }}, 2000);
+  }}).catch(() => {{
+    copyBtn.textContent = 'Copy failed';
+    setTimeout(() => {{ copyBtn.textContent = 'Copy'; }}, 2000);
   }});
 }});
 
 function executeCode() {{
   const code = codeArea.value;
-  statusSpan.textContent = 'Exécution...';
+  statusSpan.textContent = 'Running...';
   statusSpan.className = 'yav-play-status text-amber-400 font-medium animate-pulse';
 
   const t0 = performance.now();
 
   if (runEndpoint) {{
+    const headers = {{ 'Content-Type': 'application/json' }};
+    const csrfMeta = document.querySelector('meta[name="csrf-token"]');
+    const csrfInput = document.querySelector('input[name="_csrf"]');
+    const csrfToken = csrfMeta ? csrfMeta.getAttribute('content') : (csrfInput ? csrfInput.value : '');
+    if (csrfToken) {{
+      try {{
+        const target = new URL(runEndpoint, window.location.href);
+        if (target.origin === window.location.origin) headers['X-CSRF-Token'] = csrfToken;
+      }} catch (_) {{}}
+    }}
     fetch(runEndpoint, {{
       method: 'POST',
-      headers: {{ 'Content-Type': 'application/json' }},
+      headers,
       body: JSON.stringify({{ code: code, language: '{lang}' }})
     }})
-    .then(r => r.json())
+    .then(r => {{
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    }})
     .then(data => {{
       const elapsed = Math.round(performance.now() - t0);
-      statusSpan.textContent = `Succès (${{elapsed}}ms)`;
+      statusSpan.textContent = `Success (${{elapsed}}ms)`;
       statusSpan.className = 'yav-play-status text-emerald-400 font-medium';
-      outputPre.textContent = data.output || data.result || 'Programme terminé sans sortie standard.';
+      outputPre.textContent = data.output || data.result || 'Program exited with no output.';
     }})
     .catch(err => {{
-      statusSpan.textContent = 'Erreur';
+      statusSpan.textContent = 'Error';
       statusSpan.className = 'yav-play-status text-rose-400 font-medium';
-      outputPre.textContent = 'Échec de connexion au serveur d\'exécution: ' + err.message;
+      outputPre.textContent = 'Execution request failed: ' + err.message;
     }});
   }} else {{
     setTimeout(() => {{
       const elapsed = Math.round(performance.now() - t0);
-      statusSpan.textContent = `Exécuté (${{elapsed}}ms)`;
+      statusSpan.textContent = `Executed (${{elapsed}}ms)`;
       statusSpan.className = 'yav-play-status text-emerald-400 font-medium';
-      outputPre.textContent = `[Yav REPL] Aucun endpoint d'exécution configuré. Définissez \`run_endpoint\` sur l'URL de votre serveur d'exécution pour exécuter ce code.\n---\nCode soumis: ${{code.length}} caractères, ${{code.split('\\n').length}} lignes.`;
+      outputPre.textContent = `[Yav REPL] No execution endpoint configured. Set \`run_endpoint\` to execute code.\n---\nSubmitted: ${{code.length}} chars, ${{code.split('\\n').length}} lines.`;
     }}, 120);
   }}
 }}
@@ -357,14 +374,25 @@ runBtn.addEventListener('click', executeCode);
             lang = yav_core::escape_js_str(&self.language),
         );
 
+        let mut script_el = Element::new("script").child(Node::raw(script));
+        if let Some(n) = nonce.filter(|s| !s.is_empty()) {
+            script_el = script_el.attr("nonce", n);
+        }
+
         let container = Element::new("div")
             .attr("id", &self.id)
             .attr("class", root_class)
             .child(header)
             .child(split_pane)
-            .child(Element::new("script").child(script));
+            .child(script_el);
 
         Node::Element(container)
+    }
+}
+
+impl Component for CodePlayground {
+    fn render(&self) -> Node {
+        self.render_with_nonce(None)
     }
 }
 

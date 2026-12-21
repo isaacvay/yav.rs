@@ -1,10 +1,10 @@
 //! Icon allowlist recorded at build time by the `icon-minify` feature.
 //!
-//! Set `YAV_ICON_ALLOWLIST=home,user,settings` before building to record a
-//! sorted list of icon names. This module is a deterministic audit/generator
-//! hook: it does not remove icons from the compiled catalog, because silently
-//! changing the public API from an environment variable would be unsafe for a
-//! library crate.
+//! Set `YAV_ICON_ALLOWLIST=home,user,settings` before building with
+//! `--features icon-minify` to emit pruned catalog files (`yav_icon_pruned`)
+//! containing only the allowlisted icon names, as well as the sorted allowlist
+//! exposed through [`allowed_icon_names`] and [`is_allowed`]. When unset or
+//! empty, all icons from the enabled families are compiled.
 
 /// Names supplied through `YAV_ICON_ALLOWLIST`, sorted and deduplicated.
 pub fn allowed_icon_names() -> impl Iterator<Item = &'static str> {

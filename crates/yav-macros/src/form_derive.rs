@@ -41,6 +41,11 @@ fn parse_field_rules(attrs: &[syn::Attribute], field_name: &str) -> Result<Field
                         rules.required = Some(format!("{field_name} is required"));
                     } else if path.is_ident("email") {
                         rules.email = Some(format!("{field_name} must be a valid email address"));
+                    } else {
+                        return Err(syn::Error::new_spanned(
+                            path,
+                            "Unknown #[form(...)] flag; expected `required` or `email`",
+                        ));
                     }
                 }
                 Meta::NameValue(nv) => {
@@ -99,7 +104,12 @@ fn parse_field_rules(attrs: &[syn::Attribute], field_name: &str) -> Result<Field
                                 rules.custom_message = Some(s.value());
                             }
                         }
-                        _ => {}
+                        _ => {
+                            return Err(syn::Error::new_spanned(
+                                &nv.path,
+                                format!("Unknown #[form(...)] rule `{ident}`"),
+                            ));
+                        }
                     }
                 }
                 _ => {}
@@ -160,7 +170,10 @@ pub fn derive_from_form_data_impl(input: DeriveInput) -> Result<TokenStream> {
     let mut field_assignments = Vec::new();
 
     for field in fields {
-        let field_ident = field.ident.as_ref().unwrap();
+        let field_ident = field
+            .ident
+            .as_ref()
+            .ok_or_else(|| syn::Error::new_spanned(field, "Expected named struct field"))?;
         let field_name = field_ident.to_string();
         let rules = parse_field_rules(&field.attrs, &field_name)?;
         let ty = &field.ty;

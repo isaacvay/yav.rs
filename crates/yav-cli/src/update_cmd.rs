@@ -68,6 +68,9 @@ pub fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next()?.parse::<u64>().ok()?;
     let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
     Some((major, minor, patch))
 }
 
@@ -372,7 +375,10 @@ fn is_yav_project_dir() -> bool {
 /// Build `yav-cli` into a throwaway root, then atomically replace the running
 /// executable. Overwriting `yav.exe` in place is impossible on Windows while it
 /// is mapped, so `self_replace` renames the old binary instead.
-async fn install_cli_update(from_git: bool) -> Result<(), Box<dyn std::error::Error>> {
+async fn install_cli_update(
+    from_git: bool,
+    target_version: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let source = if from_git {
         format!("Git repository ({YAV_REPO_URL})")
     } else {
@@ -387,9 +393,12 @@ async fn install_cli_update(from_git: bool) -> Result<(), Box<dyn std::error::Er
         .arg("--root")
         .arg(temp_root.path())
         .arg("yav-cli")
-        .arg("--force");
+        .arg("--force")
+        .arg("--locked");
     if from_git {
         cmd.args(["--git", YAV_REPO_URL]);
+    } else if let Some(ver) = target_version {
+        cmd.args(["--version", ver]);
     }
     let status = cmd
         .stdin(Stdio::null())
@@ -490,7 +499,7 @@ pub async fn run(args: &UpdateArgs) -> Result<(), Box<dyn std::error::Error>> {
                 println!(
                     "CLI update mode: Git repository ({YAV_REPO_URL}) [current: v{CURRENT_CLI_VERSION}]"
                 );
-            } else if let Err(err) = install_cli_update(true).await {
+            } else if let Err(err) = install_cli_update(true, None).await {
                 errors.push(format!("CLI update failed: {err}"));
             }
         } else {
@@ -504,7 +513,8 @@ pub async fn run(args: &UpdateArgs) -> Result<(), Box<dyn std::error::Error>> {
                         ));
                         if args.check {
                             println!("Run 'yav update' to install yav-cli v{latest_cli}");
-                        } else if let Err(err) = install_cli_update(false).await {
+                        } else if let Err(err) = install_cli_update(false, Some(&latest_cli)).await
+                        {
                             errors.push(format!("CLI update failed: {err}"));
                         }
                     } else {
@@ -521,7 +531,7 @@ pub async fn run(args: &UpdateArgs) -> Result<(), Box<dyn std::error::Error>> {
                     // failed build with a working registry is not fixed by
                     // compiling the same tree from GitHub.
                     if args.force && !args.check {
-                        if let Err(err) = install_cli_update(true).await {
+                        if let Err(err) = install_cli_update(true, None).await {
                             errors.push(format!("CLI update from Git failed: {err}"));
                         }
                     }

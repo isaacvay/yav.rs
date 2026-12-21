@@ -21,6 +21,12 @@ fn load_dotenv_vars() -> Vec<(String, String)> {
             if k.is_empty() || std::env::var_os(k).is_some() {
                 continue;
             }
+            let valid_key = k.bytes().enumerate().all(|(i, b)| {
+                b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())
+            });
+            if !valid_key {
+                continue;
+            }
             let v_trim = raw_val.trim();
             let val = if let Some(q) = v_trim.chars().next().filter(|&c| c == '"' || c == '\'') {
                 if let Some(end) = v_trim[q.len_utf8()..].find(q) {
@@ -53,6 +59,12 @@ pub fn run(script: &str, args: &[String]) -> Result<(), Box<dyn std::error::Erro
     let manifest = PackageYav::discover().unwrap_or_default();
 
     if let Some(cmd_template) = manifest.scripts.get(script) {
+        #[cfg(target_os = "windows")]
+        for arg in args {
+            validate_windows_arg(arg).map_err(|msg| -> Box<dyn std::error::Error> {
+                format!("Refusing unsafe argument for cmd.exe ({msg}): {arg}").into()
+            })?;
+        }
         // Shell-escape user-provided args to prevent injection.
         // Each arg is quoted so shell metacharacters are treated literally.
         let escaped_args: Vec<String> = args.iter().map(|a| shell_escape_arg(a)).collect();
@@ -96,13 +108,30 @@ pub fn run(script: &str, args: &[String]) -> Result<(), Box<dyn std::error::Erro
     }
 }
 
+/// Reject arguments containing `cmd.exe` metacharacters that cannot be safely
+/// neutralized inside double quotes (`^` is literal inside `"..."` in `cmd.exe`,
+/// and `%VAR%` / `!VAR!` are still expanded).
+#[cfg(any(target_os = "windows", test))]
+fn validate_windows_arg(arg: &str) -> Result<(), &'static str> {
+    if arg.chars().any(|c| {
+        matches!(
+            c,
+            '"' | '%' | '!' | '^' | '&' | '|' | '<' | '>' | '\r' | '\n' | '\0'
+        )
+    }) {
+        return Err("contains disallowed cmd.exe metacharacter");
+    }
+    Ok(())
+}
+
 /// Shell-escape a single argument so it is treated literally by `sh -c` / `cmd /C`.
 ///
 /// On Unix: wraps in single quotes and escapes any embedded single quotes
 /// via the standard `'\''` sequence.
 ///
-/// On Windows: wraps in double quotes and escapes embedded double quotes
-/// with `^"`. This is sufficient for `cmd /C` interpretation.
+/// On Windows: pairs with [`validate_windows_arg`] (which rejects quotes,
+/// `%`/`!` expansion, `^`, `&`, `|`, `<`, `>`, CR/LF, and NUL) and wraps
+/// remaining arguments in double quotes.
 fn shell_escape_arg(arg: &str) -> String {
     if arg.is_empty() {
         return "\"\"".to_string();
@@ -118,9 +147,18 @@ fn shell_escape_arg(arg: &str) -> String {
 
     #[cfg(target_os = "windows")]
     {
-        // Windows cmd.exe: wrap in double quotes, escape embedded double quotes.
-        let escaped = arg.replace('"', "^\"");
-        format!("\"{escaped}\"")
+        // `run()` validates Windows args before invoking cmd.exe; strip any
+        // residual control/quote characters so direct callers cannot break out.
+        let sanitized: String = arg
+            .chars()
+            .filter(|&c| {
+                !matches!(
+                    c,
+                    '"' | '%' | '!' | '^' | '&' | '|' | '<' | '>' | '\r' | '\n' | '\0'
+                )
+            })
+            .collect();
+        format!("\"{sanitized}\"")
     }
 
     #[cfg(not(target_os = "windows"))]
