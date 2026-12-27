@@ -71,16 +71,6 @@ pub async fn run(args: &BuildArgs) -> Result<(), Box<dyn std::error::Error>> {
     .await
 }
 
-/// Executes `yav build` with explicit options.
-#[allow(dead_code)]
-pub async fn run_with_options(
-    edge: Option<EdgeTarget>,
-    size_opt: bool,
-    tree_shake_icons: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    run_with_all_options(edge, None, size_opt, tree_shake_icons).await
-}
-
 async fn run_with_all_options(
     edge: Option<EdgeTarget>,
     target_triple: Option<String>,

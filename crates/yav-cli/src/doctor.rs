@@ -264,46 +264,90 @@ pub fn apply_fixes(root: &Path) -> Result<Vec<String>, Box<dyn std::error::Error
 
 /// Execute `yav doctor`.
 pub fn run(fix: bool) -> Result<(), Box<dyn std::error::Error>> {
-    println!("\n  \x1b[1;38;2;224;89;47m//\x1b[0m \x1b[1myav doctor\x1b[0m \x1b[90m— Environment & Project Diagnostics\x1b[0m\n");
+    let json = crate::output::is_json_mode();
+    let actions = if fix {
+        apply_fixes(Path::new("."))?
+    } else {
+        Vec::new()
+    };
+    let checks = collect_checks(Path::new("."));
+    let critical_failures = checks.iter().filter(|c| !c.ok).count();
+    let all_ok = critical_failures == 0;
+
+    if json {
+        let json_checks: Vec<serde_json::Value> = checks
+            .iter()
+            .map(|c| serde_json::json!({ "name": c.name, "ok": c.ok, "detail": c.detail }))
+            .collect();
+        crate::output::print_json(&serde_json::json!({
+            "ok": all_ok,
+            "failures": critical_failures,
+            "fixed": actions,
+            "checks": json_checks,
+        }))?;
+        if !all_ok {
+            return Err(format!("{critical_failures} doctor check(s) failed").into());
+        }
+        return Ok(());
+    }
+
+    println!(
+        "\n  {} {} {}\n",
+        crate::output::style("1;38;2;224;89;47", "//"),
+        crate::output::style("1", "yav doctor"),
+        crate::output::style("90", "— Environment & Project Diagnostics")
+    );
     if fix {
-        let actions = apply_fixes(Path::new("."))?;
         if actions.is_empty() {
             println!(
-                "  \x1b[90mAuto-fix: no missing project directories/manifests to repair.\x1b[0m\n"
+                "  {}\n",
+                crate::output::style(
+                    "90",
+                    "Auto-fix: no missing project directories/manifests to repair."
+                )
             );
         } else {
-            for act in actions {
-                println!("  \x1b[32m✔ [fix]\x1b[0m {act}");
+            for act in &actions {
+                println!("  {} {act}", crate::output::style("32", "✔ [fix]"));
             }
             println!();
         }
     }
-    let checks = collect_checks(Path::new("."));
-    let mut all_ok = true;
-    let mut critical_failures = 0;
 
     for check in &checks {
         if check.ok {
             println!(
-                "  \x1b[32m✔\x1b[0m \x1b[1m{:<26}\x1b[0m \x1b[90m{}\x1b[0m",
-                check.name, check.detail
+                "  {} {:<26} {}",
+                crate::output::style("32", "✔"),
+                crate::output::style("1", check.name),
+                crate::output::style("90", &check.detail)
             );
         } else {
-            all_ok = false;
-            critical_failures += 1;
             println!(
-                "  \x1b[31m✖\x1b[0m \x1b[1m{:<26}\x1b[0m \x1b[31m{}\x1b[0m",
-                check.name, check.detail
+                "  {} {:<26} {}",
+                crate::output::style("31", "✖"),
+                crate::output::style("1", check.name),
+                crate::output::style("31", &check.detail)
             );
         }
     }
 
     println!();
     if all_ok {
-        println!("  \x1b[1;32m✔ All checks passed. Your Yav environment is ready.\x1b[0m\n");
+        println!(
+            "  {}\n",
+            crate::output::style(
+                "1;32",
+                "✔ All checks passed. Your Yav environment is ready."
+            )
+        );
     } else {
         println!(
-            "  \x1b[1;31m✖ {critical_failures} check(s) failed. Fix the issues above before continuing.\x1b[0m\n"
+            "  {}\n",
+            crate::output::style(
+                "1;31",
+                &format!("✖ {critical_failures} check(s) failed. Fix the issues above before continuing.")
+            )
         );
         return Err(format!("{critical_failures} doctor check(s) failed").into());
     }

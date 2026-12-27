@@ -40,15 +40,12 @@ pub struct ImageOptParams {
     pub fm: Option<String>,
 }
 
-/// Single extractor combining the query string and the `Accept` header.
-///
-/// Keeping this to one extractor lets the handler be registered through both
-/// `YavApp::get_with` (single-extractor API) and plain `axum::routing::get`,
-/// while still performing real content negotiation.
+/// Single extractor combining query string, `Accept`, and `If-None-Match` headers.
 #[derive(Debug, Clone)]
 pub struct ImageOptRequest {
     pub params: ImageOptParams,
     pub accept: Option<String>,
+    pub if_none_match: Option<String>,
     pub public_dir: Option<PathBuf>,
 }
 
@@ -67,6 +64,11 @@ where
             .get(header::ACCEPT)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let if_none_match = parts
+            .headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let public_dir = parts
             .extensions
             .get::<ImageOptimizerDir>()
@@ -74,6 +76,7 @@ where
         Ok(Self {
             params,
             accept,
+            if_none_match,
             public_dir,
         })
     }
@@ -82,8 +85,11 @@ where
 /// Output format used by the optimizer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
-    /// Lossless WebP (pure Rust encoder from the `image` crate).
+    /// WebP (lossy with `webp-lossy` feature when `q < 100`, otherwise lossless pure-Rust).
     WebP,
+    /// AVIF (pure-Rust `ravif`/`rav1e` encoder behind feature `avif`).
+    #[cfg(feature = "avif")]
+    Avif,
     /// JPEG, honouring the `q` quality parameter.
     Jpeg,
     /// PNG (lossless, preserves alpha).
@@ -94,6 +100,8 @@ impl OutputFormat {
     fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "webp" => Some(Self::WebP),
+            #[cfg(feature = "avif")]
+            "avif" => Some(Self::Avif),
             "jpg" | "jpeg" => Some(Self::Jpeg),
             "png" => Some(Self::Png),
             _ => None,
@@ -103,6 +111,8 @@ impl OutputFormat {
     fn mime(self) -> &'static str {
         match self {
             Self::WebP => "image/webp",
+            #[cfg(feature = "avif")]
+            Self::Avif => "image/avif",
             Self::Jpeg => "image/jpeg",
             Self::Png => "image/png",
         }
@@ -122,6 +132,8 @@ fn default_quality() -> u8 {
 pub struct ImageOptimizerConfig {
     pub public_dir: PathBuf,
     pub max_width: u32,
+    /// Optional persistent disk cache directory for resized/re-encoded variants.
+    pub disk_cache_dir: Option<PathBuf>,
 }
 
 impl Default for ImageOptimizerConfig {
@@ -129,8 +141,60 @@ impl Default for ImageOptimizerConfig {
         Self {
             public_dir: PathBuf::from("public"),
             max_width: 3840,
+            disk_cache_dir: None,
         }
     }
+}
+
+impl ImageOptimizerConfig {
+    #[must_use]
+    pub fn with_disk_cache(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.disk_cache_dir = Some(dir.into());
+        self
+    }
+}
+
+/// Optional extension configuring a persistent disk cache directory for `/_yav/image`.
+#[derive(Debug, Clone)]
+pub struct ImageDiskCacheDir(pub PathBuf);
+
+/// Compute a compact 24-byte (4x2 average color grid) pure-Rust placeholder hash
+/// (zero-dependency BlurHash/ThumbHash-style LQIP) from image bytes.
+pub fn compute_compact_color_hash(bytes: &[u8]) -> Result<[u8; 24], String> {
+    let decoded = decode_bounded_image(bytes)?;
+    let tiny = image::imageops::resize(
+        &decoded.to_rgba8(),
+        4,
+        2,
+        image::imageops::FilterType::Triangle,
+    );
+    let mut out = [0u8; 24];
+    for (idx, px) in tiny.pixels().take(8).enumerate() {
+        out[idx * 3] = px[0];
+        out[idx * 3 + 1] = px[1];
+        out[idx * 3 + 2] = px[2];
+    }
+    Ok(out)
+}
+
+/// Render a CSS multi-stop gradient placeholder string from a 24-byte compact color hash.
+#[must_use]
+pub fn render_compact_color_hash_css(hash: &[u8; 24]) -> String {
+    let c = |idx: usize| -> String {
+        format!(
+            "#{:02x}{:02x}{:02x}",
+            hash[idx * 3],
+            hash[idx * 3 + 1],
+            hash[idx * 3 + 2]
+        )
+    };
+    format!(
+        "linear-gradient(135deg, {} 0%, {} 33%, {} 66%, {} 100%)",
+        c(0),
+        c(2),
+        c(5),
+        c(7)
+    )
 }
 
 /// Generate a lightweight SVG Gaussian-blur LQIP (Low-Quality Image Placeholder) `data:image/svg+xml` URI.
@@ -286,16 +350,49 @@ pub fn optimize_image_bytes(
     let mut out = Vec::new();
     match format {
         OutputFormat::WebP => {
-            // Note: `image 0.25`'s pure-Rust WebPEncoder only supports lossless encoding,
-            // so `quality` does not affect WebP byte size.
-            image::codecs::webp::WebPEncoder::new_lossless(&mut out)
-                .write_image(
-                    resized.as_bytes(),
-                    resized.width(),
-                    resized.height(),
-                    resized.color().into(),
-                )
+            #[cfg(feature = "webp-lossy")]
+            {
+                let rgba = resized.to_rgba8();
+                let encoder = webp::Encoder::from_rgba(rgba.as_raw(), rgba.width(), rgba.height());
+                let webp_mem = if quality >= 100 {
+                    encoder.encode_lossless()
+                } else {
+                    encoder.encode(f32::from(quality))
+                };
+                out.extend_from_slice(&webp_mem);
+            }
+            #[cfg(not(feature = "webp-lossy"))]
+            {
+                // Note: `image 0.25`'s pure-Rust WebPEncoder only supports lossless encoding,
+                // so `quality` does not affect WebP byte size unless `webp-lossy` is enabled.
+                image::codecs::webp::WebPEncoder::new_lossless(&mut out)
+                    .write_image(
+                        resized.as_bytes(),
+                        resized.width(),
+                        resized.height(),
+                        resized.color().into(),
+                    )
+                    .map_err(|err| err.to_string())?;
+            }
+        }
+        #[cfg(feature = "avif")]
+        OutputFormat::Avif => {
+            let rgba = resized.to_rgba8();
+            let pixels: Vec<ravif::RGBA8> = rgba
+                .pixels()
+                .map(|p| ravif::RGBA8::new(p[0], p[1], p[2], p[3]))
+                .collect();
+            let img = ravif::Img::new(
+                pixels.as_slice(),
+                rgba.width() as usize,
+                rgba.height() as usize,
+            );
+            let encoded = ravif::Encoder::new()
+                .with_quality(f32::from(quality))
+                .with_speed(6)
+                .encode_rgba(img)
                 .map_err(|err| err.to_string())?;
+            out.extend_from_slice(&encoded.avif_file);
         }
         OutputFormat::Jpeg => {
             let rgb = resized.to_rgb8();
@@ -394,10 +491,12 @@ fn negotiated_format(fm: Option<&str>, accept: Option<&str>, source_path: &Path)
     if let Some(explicit) = fm.and_then(OutputFormat::parse) {
         return explicit;
     }
-    let accepts_webp = accept
-        .map(|a| a.to_ascii_lowercase().contains("image/webp"))
-        .unwrap_or(false);
-    if accepts_webp {
+    let accept_lower = accept.map(str::to_ascii_lowercase).unwrap_or_default();
+    #[cfg(feature = "avif")]
+    if accept_lower.contains("image/avif") {
+        return OutputFormat::Avif;
+    }
+    if accept_lower.contains("image/webp") {
         return OutputFormat::WebP;
     }
     match image::ImageFormat::from_path(source_path) {
@@ -427,7 +526,35 @@ fn image_decode_semaphore() -> std::sync::Arc<tokio::sync::Semaphore> {
     std::sync::Arc::clone(SEM.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4))))
 }
 
-/// Axum route handler for `/_yav/image`.
+#[derive(Clone)]
+struct CachedVariant {
+    bytes: Vec<u8>,
+    mime: &'static str,
+    etag: String,
+    width: u32,
+    height: u32,
+}
+
+type VariantCacheMap = (
+    std::collections::VecDeque<String>,
+    std::collections::HashMap<String, CachedVariant>,
+);
+
+fn image_variant_cache() -> &'static std::sync::Mutex<VariantCacheMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<VariantCacheMap>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        std::sync::Mutex::new((
+            std::collections::VecDeque::new(),
+            std::collections::HashMap::new(),
+        ))
+    })
+}
+
+const MAX_CACHED_IMAGE_VARIANTS: usize = 256;
+const MAX_CACHED_VARIANT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Axum route handler for `/_yav/image` with bounded LRU variant caching and `304 Not Modified`.
 pub async fn image_optimizer_handler(request: ImageOptRequest) -> Response {
     let params = request.params;
     let width = params.w.clamp(16, 3840);
@@ -449,6 +576,122 @@ pub async fn image_optimizer_handler(request: ImageOptRequest) -> Response {
     }
     if meta.len() > MAX_SOURCE_IMAGE_BYTES {
         return (StatusCode::PAYLOAD_TOO_LARGE, "Image asset too large").into_response();
+    }
+
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let disk_cache_dir = yav_core::use_context::<ImageDiskCacheDir>().map(|d| d.0.clone());
+    let variant_hash_hex = {
+        let mut hasher = Sha256::new();
+        hasher.update(file_path.to_string_lossy().as_bytes());
+        hasher.update(meta.len().to_le_bytes());
+        hasher.update(mtime_secs.to_le_bytes());
+        hasher.update(width.to_le_bytes());
+        hasher.update([quality]);
+        let d = hasher.finalize();
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]
+        )
+    };
+
+    if !params.blur {
+        let format = negotiated_format(params.fm.as_deref(), request.accept.as_deref(), &file_path);
+        let cache_key = format!(
+            "{}:{}:{}:{}:{}:{}",
+            file_path.display(),
+            meta.len(),
+            mtime_secs,
+            width,
+            quality,
+            format.mime()
+        );
+        let mut cached = {
+            let mut guard = image_variant_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = guard.1.get(&cache_key).cloned() {
+                guard.0.retain(|k| k != &cache_key);
+                guard.0.push_back(cache_key.clone());
+                Some(hit)
+            } else {
+                None
+            }
+        };
+        if cached.is_none() {
+            if let Some(ref dir) = disk_cache_dir {
+                let ext = match format {
+                    OutputFormat::WebP => "webp",
+                    #[cfg(feature = "avif")]
+                    OutputFormat::Avif => "avif",
+                    OutputFormat::Jpeg => "jpg",
+                    OutputFormat::Png => "png",
+                };
+                let disk_path = dir.join(format!("{variant_hash_hex}.{ext}"));
+                let disk_read = tokio::task::spawn_blocking(move || {
+                    yav_build::cache_store::read_safe_regular(
+                        &disk_path,
+                        MAX_CACHED_VARIANT_BYTES as u64,
+                    )
+                })
+                .await;
+                if let Ok(Ok(disk_bytes)) = disk_read {
+                    let etag = sha256_etag(&disk_bytes);
+                    cached = Some(CachedVariant {
+                        bytes: disk_bytes,
+                        mime: format.mime(),
+                        etag,
+                        width,
+                        height: 0,
+                    });
+                }
+            }
+        }
+        if let Some(hit) = cached {
+            if let Some(inm) = request.if_none_match.as_deref() {
+                if crate::static_files::etag_matches_if_none_match(inm, &hit.etag) {
+                    let mut resp = StatusCode::NOT_MODIFIED.into_response();
+                    if let Ok(v) = HeaderValue::from_str(&hit.etag) {
+                        resp.headers_mut().insert(header::ETAG, v);
+                    }
+                    resp.headers_mut().insert(
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("public, max-age=31536000, immutable"),
+                    );
+                    resp.headers_mut()
+                        .insert(header::VARY, HeaderValue::from_static("Accept"));
+                    return resp;
+                }
+            }
+            let mut resp = (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, hit.mime),
+                    (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+                ],
+                hit.bytes,
+            )
+                .into_response();
+            if let Ok(etag_val) = HeaderValue::from_str(&hit.etag) {
+                resp.headers_mut().insert(header::ETAG, etag_val);
+            }
+            resp.headers_mut()
+                .insert(header::VARY, HeaderValue::from_static("Accept"));
+            resp.headers_mut()
+                .insert("x-yav-image-cache", HeaderValue::from_static("HIT"));
+            if let Ok(meta_val) = HeaderValue::from_str(&format!(
+                "w={};h={};q={quality};fm={}",
+                hit.width, hit.height, hit.mime
+            )) {
+                resp.headers_mut().insert("x-yav-image-params", meta_val);
+            }
+            return resp;
+        }
     }
 
     let Ok(bytes) = tokio::fs::read(&file_path).await else {
@@ -536,6 +779,71 @@ pub async fn image_optimizer_handler(request: ImageOptRequest) -> Response {
     };
 
     let etag = sha256_etag(&output);
+    if let Some(ref dir) = disk_cache_dir {
+        let ext = match format {
+            OutputFormat::WebP => "webp",
+            #[cfg(feature = "avif")]
+            OutputFormat::Avif => "avif",
+            OutputFormat::Jpeg => "jpg",
+            OutputFormat::Png => "png",
+        };
+        let dir_clone = dir.clone();
+        let disk_path = dir_clone.join(format!("{variant_hash_hex}.{ext}"));
+        let bytes_copy = output.clone();
+        tokio::task::spawn_blocking(move || {
+            if yav_build::cache_store::write_atomic_exclusive(&disk_path, &bytes_copy).is_ok() {
+                if let Some(max_bytes) = yav_build::cache_store::resolve_cache_max_bytes() {
+                    let _ = yav_build::cache_store::prune_cache_dir(&dir_clone, max_bytes);
+                }
+            }
+        });
+    }
+    if output.len() <= MAX_CACHED_VARIANT_BYTES {
+        let cache_key = format!(
+            "{}:{}:{}:{}:{}:{}",
+            file_path.display(),
+            meta.len(),
+            mtime_secs,
+            width,
+            quality,
+            format.mime()
+        );
+        let mut guard = image_variant_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.1.contains_key(&cache_key) && guard.0.len() >= MAX_CACHED_IMAGE_VARIANTS {
+            if let Some(evict) = guard.0.pop_front() {
+                guard.1.remove(&evict);
+            }
+        }
+        guard.0.retain(|k| k != &cache_key);
+        guard.0.push_back(cache_key.clone());
+        guard.1.insert(
+            cache_key,
+            CachedVariant {
+                bytes: output.clone(),
+                mime,
+                etag: etag.clone(),
+                width: out_w,
+                height: out_h,
+            },
+        );
+    }
+    if let Some(inm) = request.if_none_match.as_deref() {
+        if crate::static_files::etag_matches_if_none_match(inm, &etag) {
+            let mut resp = StatusCode::NOT_MODIFIED.into_response();
+            if let Ok(v) = HeaderValue::from_str(&etag) {
+                resp.headers_mut().insert(header::ETAG, v);
+            }
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=31536000, immutable"),
+            );
+            resp.headers_mut()
+                .insert(header::VARY, HeaderValue::from_static("Accept"));
+            return resp;
+        }
+    }
     let mut resp = (
         StatusCode::OK,
         [
@@ -551,6 +859,8 @@ pub async fn image_optimizer_handler(request: ImageOptRequest) -> Response {
     }
     resp.headers_mut()
         .insert(header::VARY, HeaderValue::from_static("Accept"));
+    resp.headers_mut()
+        .insert("x-yav-image-cache", HeaderValue::from_static("MISS"));
     if let Ok(meta_val) =
         HeaderValue::from_str(&format!("w={out_w};h={out_h};q={quality};fm={mime}"))
     {
@@ -578,6 +888,21 @@ mod tests {
             optimized_image_url("/hero.webp", 1200, 85),
             "/_yav/image?url=/hero.webp&w=1200&q=85"
         );
+    }
+
+    #[test]
+    fn test_compact_color_hash_and_css_gradient() {
+        let img = image::RgbaImage::from_fn(8, 8, |x, y| {
+            image::Rgba([(x * 30) as u8, (y * 30) as u8, 180, 255])
+        });
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(img.as_raw(), 8, 8, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let hash = compute_compact_color_hash(&png).unwrap();
+        let css = render_compact_color_hash_css(&hash);
+        assert!(css.starts_with("linear-gradient(135deg, #"));
+        assert!(css.contains("100%)"));
     }
 
     fn sample_png(width: u32, height: u32) -> Vec<u8> {
@@ -646,8 +971,18 @@ mod tests {
     #[test]
     fn test_content_negotiation() {
         let path = Path::new("photo.jpg");
+        #[cfg(feature = "avif")]
         assert_eq!(
             negotiated_format(None, Some("image/avif,image/webp,*/*"), path),
+            OutputFormat::Avif
+        );
+        #[cfg(not(feature = "avif"))]
+        assert_eq!(
+            negotiated_format(None, Some("image/avif,image/webp,*/*"), path),
+            OutputFormat::WebP
+        );
+        assert_eq!(
+            negotiated_format(None, Some("image/webp,*/*"), path),
             OutputFormat::WebP
         );
         assert_eq!(negotiated_format(None, None, path), OutputFormat::Jpeg);
@@ -655,6 +990,26 @@ mod tests {
             negotiated_format(Some("png"), Some("image/webp"), path),
             OutputFormat::Png
         );
+    }
+
+    #[cfg(feature = "webp-lossy")]
+    #[test]
+    fn test_lossy_webp_encoding_produces_valid_webp() {
+        let src = sample_png(64, 64);
+        let (bytes, mime, w, h) = optimize_image_bytes(&src, 32, 70, OutputFormat::WebP).unwrap();
+        assert_eq!(mime, "image/webp");
+        assert_eq!((w, h), (32, 32));
+        assert!(bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP");
+    }
+
+    #[cfg(feature = "avif")]
+    #[test]
+    fn test_avif_encoding_produces_valid_avif() {
+        let src = sample_png(32, 32);
+        let (bytes, mime, w, h) = optimize_image_bytes(&src, 16, 65, OutputFormat::Avif).unwrap();
+        assert_eq!(mime, "image/avif");
+        assert_eq!((w, h), (16, 16));
+        assert!(bytes.len() > 16 && &bytes[4..8] == b"ftyp");
     }
 
     #[test]

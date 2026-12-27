@@ -21,7 +21,7 @@ input = "src/styles/app.css"
 output = "public/styles.css"
 ```
 
-*(Note: legacy `package.yav` and `yav.toml` files remain supported for backwards compatibility).*
+| `tailwind` | `3.4.17` (default standalone CLI) or CSS-first Tailwind v4 (`@import "tailwindcss";`, `@theme { ... }` detected via `yav_build::tailwind::is_tailwind_v4_css`). |
 
 ### How It Works
 

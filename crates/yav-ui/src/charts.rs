@@ -179,13 +179,15 @@ impl LineChart {
                 .join(" ");
 
             if self.area_fill && coords.len() >= 2 {
-                let first_x = coords.first().unwrap().0;
-                let last_x = coords.last().unwrap().0;
-                let baseline_y = pad_y + plot_h;
-                let area_d = format!(
-                    "{path_d} L {last_x:.1} {baseline_y:.1} L {first_x:.1} {baseline_y:.1} Z"
-                );
-                svg.push_str(&format!("<path d=\"{area_d}\" fill=\"url(#{grad_id})\" />"));
+                if let (Some(first), Some(last)) = (coords.first(), coords.last()) {
+                    let first_x = first.0;
+                    let last_x = last.0;
+                    let baseline_y = pad_y + plot_h;
+                    let area_d = format!(
+                        "{path_d} L {last_x:.1} {baseline_y:.1} L {first_x:.1} {baseline_y:.1} Z"
+                    );
+                    svg.push_str(&format!("<path d=\"{area_d}\" fill=\"url(#{grad_id})\" />"));
+                }
             }
 
             svg.push_str(&format!(

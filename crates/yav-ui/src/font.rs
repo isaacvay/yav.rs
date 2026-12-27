@@ -62,6 +62,10 @@ impl Default for FallbackMetrics {
 }
 
 /// Google Font optimizer with automatic preconnect, subsetting, and zero-CLS fallback metrics.
+///
+/// Note: Emits `<link>` tags to `fonts.googleapis.com` / `fonts.gstatic.com`, which are blocked
+/// by Yav's default strict CSP (`style-src 'self' 'unsafe-inline'; font-src 'self' data:`).
+/// Prefer [`LocalFont`] with self-hosted `.woff2` assets under `/public/fonts/` for zero-CDN apps.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GoogleFont {
     family: String,

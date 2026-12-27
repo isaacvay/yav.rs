@@ -29,184 +29,7 @@ fn now_epoch() -> u64 {
         .unwrap_or(0)
 }
 
-/// Split a SQL section into individual statements while respecting `'...'` string
-/// literals, `"..."` quoted identifiers, PostgreSQL `$tag$...$tag$` dollar-quoting,
-/// `CREATE TRIGGER/FUNCTION/PROCEDURE ... BEGIN ... END;` blocks, `--` line comments,
-/// and `/* ... */` blocks.
-pub fn split_sql_statements(sql: &str) -> Vec<String> {
-    let mut statements = Vec::new();
-    let mut current = String::new();
-    let chars: Vec<char> = sql.chars().collect();
-    let mut i = 0;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut in_line_comment = false;
-    let mut in_block_comment = false;
-    let mut dollar_tag: Option<String> = None;
-    let mut compound_depth: usize = 0;
-
-    fn extract_dollar_tag(chars: &[char], start: usize) -> Option<(String, usize)> {
-        if chars.get(start) != Some(&'$') {
-            return None;
-        }
-        let mut j = start + 1;
-        while j < chars.len() {
-            let c = chars[j];
-            if c == '$' {
-                let tag: String = chars[start..=j].iter().collect();
-                return Some((tag, j + 1));
-            }
-            if !(c.is_ascii_alphanumeric() || c == '_') {
-                return None;
-            }
-            j += 1;
-        }
-        None
-    }
-
-    fn is_ident_char(c: char) -> bool {
-        c.is_ascii_alphanumeric() || c == '_'
-    }
-
-    fn current_defines_routine(buf: &str) -> bool {
-        let lower = buf.to_ascii_lowercase();
-        let trimmed = lower.trim_start();
-        trimmed.starts_with("create")
-            && (trimmed.contains("trigger")
-                || trimmed.contains("function")
-                || trimmed.contains("procedure"))
-    }
-
-    while i < chars.len() {
-        let ch = chars[i];
-        let next = chars.get(i + 1).copied();
-
-        if in_line_comment {
-            if ch == '\n' {
-                in_line_comment = false;
-                current.push('\n');
-            }
-            i += 1;
-            continue;
-        }
-        if in_block_comment {
-            if ch == '*' && next == Some('/') {
-                in_block_comment = false;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if let Some(ref tag) = dollar_tag {
-            let tag_chars: Vec<char> = tag.chars().collect();
-            if i + tag_chars.len() <= chars.len() && chars[i..i + tag_chars.len()] == tag_chars[..]
-            {
-                current.push_str(tag);
-                i += tag_chars.len();
-                dollar_tag = None;
-                continue;
-            }
-            current.push(ch);
-            i += 1;
-            continue;
-        }
-        if in_single {
-            current.push(ch);
-            if ch == '\'' {
-                if next == Some('\'') {
-                    current.push('\'');
-                    i += 2;
-                    continue;
-                }
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_double {
-            current.push(ch);
-            if ch == '"' {
-                if next == Some('"') {
-                    current.push('"');
-                    i += 2;
-                    continue;
-                }
-                in_double = false;
-            }
-            i += 1;
-            continue;
-        }
-
-        if ch == '-' && next == Some('-') {
-            in_line_comment = true;
-            i += 2;
-            continue;
-        }
-        if ch == '/' && next == Some('*') {
-            in_block_comment = true;
-            i += 2;
-            continue;
-        }
-        if ch == '\'' {
-            in_single = true;
-            current.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == '"' {
-            in_double = true;
-            current.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == '$' {
-            if let Some((tag, next_i)) = extract_dollar_tag(&chars, i) {
-                current.push_str(&tag);
-                dollar_tag = Some(tag);
-                i = next_i;
-                continue;
-            }
-        }
-
-        // Track compound BEGIN/CASE ... END blocks inside CREATE TRIGGER/FUNCTION/PROCEDURE
-        if is_ident_char(ch) && (i == 0 || !is_ident_char(chars[i - 1])) {
-            let mut end_idx = i + 1;
-            while end_idx < chars.len() && is_ident_char(chars[end_idx]) {
-                end_idx += 1;
-            }
-            let word: String = chars[i..end_idx].iter().collect();
-            if current_defines_routine(&current) {
-                if word.eq_ignore_ascii_case("begin") || word.eq_ignore_ascii_case("case") {
-                    compound_depth += 1;
-                } else if word.eq_ignore_ascii_case("end") {
-                    compound_depth = compound_depth.saturating_sub(1);
-                }
-            }
-            current.push_str(&word);
-            i = end_idx;
-            continue;
-        }
-
-        if ch == ';' && compound_depth == 0 {
-            let trimmed = current.trim().to_string();
-            if !trimmed.is_empty() {
-                statements.push(trimmed);
-            }
-            current.clear();
-            i += 1;
-            continue;
-        }
-        current.push(ch);
-        i += 1;
-    }
-
-    let trimmed = current.trim().to_string();
-    if !trimmed.is_empty() {
-        statements.push(trimmed);
-    }
-    statements
-}
+pub use crate::async_adapters::split_sql_statements;
 
 impl Migrator {
     fn ensure_migrations_table(&self, adapter: &dyn DatabaseAdapter) -> Result<(), String> {
@@ -326,27 +149,42 @@ impl Migrator {
                 continue;
             }
 
-            for statement in split_sql_statements(&migration.up_sql) {
-                adapter.execute(&statement, &[])?;
+            let stmts = split_sql_statements(&migration.up_sql);
+            let tx_opt = adapter.begin_tx().ok();
+            let exec_res = (|| -> Result<(), String> {
+                let target: &dyn DatabaseAdapter = match tx_opt.as_deref() {
+                    Some(tx) => tx,
+                    None => adapter,
+                };
+                for statement in &stmts {
+                    target.execute(statement, &[])?;
+                }
+                if sync_db_table {
+                    if migration.version.contains('\0') || migration.checksum.contains('\0') {
+                        return Err(format!(
+                            "Migration '{}' contains invalid NUL byte in metadata",
+                            migration.version
+                        ));
+                    }
+                    let epoch_str = now_epoch().to_string();
+                    target.execute(
+                        "INSERT INTO _yav_migrations (version, checksum, applied_at_epoch) VALUES ($1, $2, $3) ON CONFLICT (version) DO UPDATE SET checksum = $2, applied_at_epoch = $3",
+                        &[migration.version.clone(), migration.checksum.clone(), epoch_str],
+                    )?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = exec_res {
+                if let Some(tx) = tx_opt {
+                    let _ = tx.rollback();
+                }
+                return Err(err);
+            }
+            if let Some(tx) = tx_opt {
+                tx.commit()?;
             }
 
             let epoch = now_epoch();
-            if sync_db_table {
-                if migration.version.contains('\0') || migration.checksum.contains('\0') {
-                    return Err(format!(
-                        "Migration '{}' contains invalid NUL byte in metadata",
-                        migration.version
-                    ));
-                }
-                let safe_ver = migration.version.replace('\'', "''");
-                let safe_sum = migration.checksum.replace('\'', "''");
-                adapter.execute(
-                    &format!(
-                        "INSERT INTO _yav_migrations (version, checksum, applied_at_epoch) VALUES ('{safe_ver}', '{safe_sum}', {epoch}) ON CONFLICT (version) DO UPDATE SET checksum = '{safe_sum}', applied_at_epoch = {epoch}"
-                    ),
-                    &[],
-                )?;
-            }
             applied.push(AppliedMigration {
                 version: migration.version.clone(),
                 checksum: migration.checksum.clone(),
@@ -395,30 +233,46 @@ impl Migrator {
             return Ok(None);
         };
 
-        if let Some(migration) = discovered.into_iter().find(|d| d.version == last.version) {
-            if migration.checksum != last.checksum {
-                return Err(format!(
-                    "Checksum mismatch for migration '{}' during rollback",
-                    last.version
-                ));
+        let tx_opt = adapter.begin_tx().ok();
+        let down_res = (|| -> Result<(), String> {
+            let target: &dyn DatabaseAdapter = match tx_opt.as_deref() {
+                Some(tx) => tx,
+                None => adapter,
+            };
+            if let Some(migration) = discovered.into_iter().find(|d| d.version == last.version) {
+                if migration.checksum != last.checksum {
+                    return Err(format!(
+                        "Checksum mismatch for migration '{}' during rollback",
+                        last.version
+                    ));
+                }
+                for statement in split_sql_statements(&migration.down_sql) {
+                    target.execute(&statement, &[])?;
+                }
             }
-            for statement in split_sql_statements(&migration.down_sql) {
-                adapter.execute(&statement, &[])?;
-            }
-        }
 
-        if sync_db_table {
-            if last.version.contains('\0') {
-                return Err(format!(
-                    "Migration '{}' contains invalid NUL byte in metadata",
-                    last.version
-                ));
+            if sync_db_table {
+                if last.version.contains('\0') {
+                    return Err(format!(
+                        "Migration '{}' contains invalid NUL byte in metadata",
+                        last.version
+                    ));
+                }
+                target.execute(
+                    "DELETE FROM _yav_migrations WHERE version = $1",
+                    std::slice::from_ref(&last.version),
+                )?;
             }
-            let safe_ver = last.version.replace('\'', "''");
-            adapter.execute(
-                &format!("DELETE FROM _yav_migrations WHERE version = '{safe_ver}'"),
-                &[],
-            )?;
+            Ok(())
+        })();
+        if let Err(err) = down_res {
+            if let Some(tx) = tx_opt {
+                let _ = tx.rollback();
+            }
+            return Err(err);
+        }
+        if let Some(tx) = tx_opt {
+            tx.commit()?;
         }
         self.record_applied(&applied)?;
         Ok(Some(last.version))
@@ -1252,12 +1106,16 @@ mod migration_tests {
 
         let applied = migrator.apply_all_with(&adapter).expect("apply ok");
         assert_eq!(applied, vec!["0001_init".to_string()]);
-        assert_eq!(adapter.statements.lock().unwrap().len(), 2);
+        // Wrapped in BEGIN / COMMIT transaction around the 2 migration statements.
+        let stmts = adapter.statements.lock().unwrap().clone();
+        assert_eq!(stmts.len(), 4);
+        assert_eq!(stmts[0], "BEGIN");
+        assert_eq!(stmts[3], "COMMIT");
         assert_eq!(migrator.load_applied().unwrap().len(), 1);
 
         // Re-applying is a no-op, not a duplicate execution.
         assert!(migrator.apply_all_with(&adapter).unwrap().is_empty());
-        assert_eq!(adapter.statements.lock().unwrap().len(), 2);
+        assert_eq!(adapter.statements.lock().unwrap().len(), 4);
 
         let rolled = migrator
             .rollback_last_with_adapter(&adapter)

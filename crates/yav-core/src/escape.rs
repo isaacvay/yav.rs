@@ -82,7 +82,9 @@ fn strip_control_chars(s: &str) -> String {
 /// (`http:`, `https:`, `mailto:`, `tel:`, relative paths, query/fragment references,
 /// and strict base64 non-SVG raster/font `data:` URIs). Returns `None` for any
 /// unknown or dangerous scheme (`javascript:`, `vbscript:`, `file:`, `ftp:`, `blob:`,
-/// `data:image/svg+xml`, etc.).
+/// `data:image/svg+xml`, etc.) and **rejects protocol-relative URLs** (`//evil.com`, `/\evil.com`)
+/// by default to prevent open redirects and phishing. Use
+/// [`escape_url_allow_protocol_relative`] when a caller explicitly intends `//cdn...`.
 ///
 /// Control characters are stripped from the returned URL to prevent injection bypasses.
 ///
@@ -91,8 +93,19 @@ fn strip_control_chars(s: &str) -> String {
 /// use yav_core::escape_url;
 /// assert_eq!(escape_url("https://example.com"), Some("https://example.com".to_string()));
 /// assert_eq!(escape_url("javascript:alert(1)"), None);
+/// assert_eq!(escape_url("//evil.com/phish"), None);
 /// ```
 pub fn escape_url(url: &str) -> Option<String> {
+    escape_url_inner(url, false)
+}
+
+/// Same as [`escape_url`], except protocol-relative URLs (`//cdn.example.com/a.js`)
+/// are explicitly permitted. Still rejects `/\` backslash obfuscation and dangerous schemes.
+pub fn escape_url_allow_protocol_relative(url: &str) -> Option<String> {
+    escape_url_inner(url, true)
+}
+
+fn escape_url_inner(url: &str, allow_protocol_relative: bool) -> Option<String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Some(String::new());
@@ -105,7 +118,14 @@ pub fn escape_url(url: &str) -> Option<String> {
         .collect();
     let lower_compact = compact.to_ascii_lowercase();
 
-    // Reject protocol-relative? Keep `//`? Actually allow relative paths starting with `/`, `./`, `../`, `?`, `#`.
+    // Always block backslash-prefixed scheme/authority confusion (`/\evil.com`, `\\evil.com`)
+    if lower_compact.starts_with(r"/\") || lower_compact.starts_with(r"\\") {
+        return None;
+    }
+    if !allow_protocol_relative && lower_compact.starts_with("//") {
+        return None;
+    }
+
     let allowed = if lower_compact.starts_with("http://")
         || lower_compact.starts_with("https://")
         || lower_compact.starts_with("mailto:")
@@ -297,18 +317,24 @@ fn normalize_css_for_security_check(input: &str) -> String {
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = in_quote {
-            no_comments.push(b as char);
             if b == b'\\' && i + 1 < bytes.len() {
+                no_comments.push('\\');
                 i += 1;
-                let ch = input[i..].chars().next().unwrap();
+                let Some(ch) = input[i..].chars().next() else {
+                    break;
+                };
                 no_comments.push(ch);
                 i += ch.len_utf8();
                 continue;
             }
+            let Some(ch) = input[i..].chars().next() else {
+                break;
+            };
+            no_comments.push(ch);
             if b == q {
                 in_quote = None;
             }
-            i += 1;
+            i += ch.len_utf8();
             continue;
         }
         if b == b'"' || b == b'\'' {
@@ -329,7 +355,9 @@ fn normalize_css_for_security_check(input: &str) -> String {
             }
             continue;
         }
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
         no_comments.push(ch);
         i += ch.len_utf8();
     }
@@ -754,7 +782,9 @@ fn decode_basic_html_entities(input: &str) -> String {
                 }
             }
         }
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }

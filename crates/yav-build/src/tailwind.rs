@@ -139,10 +139,22 @@ pub fn validate_version(version: &str) -> Result<(), TailwindError> {
     )))
 }
 
+/// Returns `true` when the input CSS uses Tailwind CSS v4 CSS-first syntax (`@import "tailwindcss"` or `@theme`).
+#[must_use]
+pub fn is_tailwind_v4_css(css: &str) -> bool {
+    let lower = css.to_ascii_lowercase();
+    lower.contains("@import \"tailwindcss\"")
+        || lower.contains("@import 'tailwindcss'")
+        || lower.contains("@import url(\"tailwindcss\")")
+        || lower.contains("@theme ")
+        || lower.contains("@theme{")
+}
+
 /// Returns the official pinned SHA-256 checksum for a known Tailwind standalone release and platform.
 pub fn known_sha256_for_binary(version: &str, platform: &str) -> Option<&'static str> {
     let clean_version = version.trim_start_matches('v');
     match (clean_version, platform) {
+        // Tailwind CSS v3.4.17 official SHA-256 checksums
         ("3.4.17", "linux-arm64") => {
             Some("69b1378b8133192d7d2feb12a116fa12d035594f58db3eff215879e4ad8cf39b")
         }
@@ -161,6 +173,29 @@ pub fn known_sha256_for_binary(version: &str, platform: &str) -> Option<&'static
         ("3.4.17", "windows-x64.exe") => {
             Some("67f1c5e3f5a03406a7bf5badf5ada09b79f3ae78ec43450c15f7e983068da346")
         }
+        // Tailwind CSS v4.3.5 official SHA-256 checksums
+        // Source: https://github.com/tailwindlabs/tailwindcss/releases/download/v4.3.5/sha256sums.txt
+        ("4.3.5", "linux-arm64") => {
+            Some("ffcd0d21dbd7c605dc12743ff0c0b47debc963c86b399674084c1c8f2c96ecad")
+        }
+        ("4.3.5", "linux-arm64-musl") => {
+            Some("564dad3028c029b0c69042c66a7a79873ed7289b73fcb7b37973fbf79cb9a32f")
+        }
+        ("4.3.5", "linux-x64") => {
+            Some("e47695cee3f0d90623a91f3939b08bdee610eb5ad99340adff9d4145b284d6cc")
+        }
+        ("4.3.5", "linux-x64-musl") => {
+            Some("bb050edd13f15006d872a9bb1772b908618a8df6806d30bf095cba26a09e640b")
+        }
+        ("4.3.5", "macos-arm64") => {
+            Some("f3f4f5d1727e2b693b8f1c9a1492b5dd87008c86ea286bee1589cb458e6235fc")
+        }
+        ("4.3.5", "macos-x64") => {
+            Some("a63702686a3ed048b3135d84a73be49ea9d47f880c9b20e54b3ef60934ad8cdf")
+        }
+        ("4.3.5", "windows-x64.exe") => {
+            Some("2803583268c53f4713e89943e211081fddb186c0a4a7d07b5c342c6ae853ec95")
+        }
         _ => None,
     }
 }
@@ -173,16 +208,10 @@ pub struct TailwindManager {
 }
 
 impl TailwindManager {
-    /// Returns the global cache directory for Tailwind standalone binaries (`~/.yav/cache/tailwind`).
+    /// Returns the global cache directory for Tailwind standalone binaries
+    /// (`$YAV_CACHE_DIR/tailwind` or OS cache default via [`crate::cache_store::resolve_cache_dir`]).
     pub fn default_cache_dir() -> PathBuf {
-        #[cfg(windows)]
-        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
-
-        #[cfg(not(windows))]
-        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-
-        home.map(|h| PathBuf::from(h).join(".yav").join("cache").join("tailwind"))
-            .unwrap_or_else(|| PathBuf::from(".yav/cache/tailwind"))
+        crate::cache_store::resolve_cache_dir().join("tailwind")
     }
 
     /// Creates a new `TailwindManager` with the specified version string.
@@ -246,17 +275,33 @@ impl TailwindManager {
         }
         let platform = current_platform()?;
         if let Some(expected_hash) = known_sha256_for_binary(&self.version, &platform) {
-            if let Ok(cached_bytes) = tokio::fs::read(candidate).await {
-                use sha2::{Digest, Sha256};
-                let mut hasher = Sha256::new();
-                hasher.update(&cached_bytes);
-                let actual = format!("{:x}", hasher.finalize());
-                if !actual.eq_ignore_ascii_case(expected_hash) {
+            const MAX_CACHED_BINARY_BYTES: u64 = 150 * 1024 * 1024;
+            let cand_buf = candidate.to_path_buf();
+            let hash_res = tokio::task::spawn_blocking(move || {
+                crate::cache_store::sha256_file_hex(&cand_buf, MAX_CACHED_BINARY_BYTES)
+            })
+            .await
+            .map_err(|e| TailwindError::DownloadFailed(format!("Hash task failed: {e}")))?;
+            match hash_res {
+                Ok(actual) => {
+                    if !crate::cache_store::verify_digest_hex_constant_time(&actual, expected_hash)
+                    {
+                        tracing::warn!(
+                            "Cached Tailwind binary checksum mismatch at {} (expected {}, got {})",
+                            candidate.display(),
+                            expected_hash,
+                            actual
+                        );
+                        if delete_on_mismatch {
+                            let _ = tokio::fs::remove_file(candidate).await;
+                        }
+                        return Ok(false);
+                    }
+                }
+                Err(err) => {
                     tracing::warn!(
-                        "Cached Tailwind binary checksum mismatch at {} (expected {}, got {})",
-                        candidate.display(),
-                        expected_hash,
-                        actual
+                        "Refusing cached Tailwind binary at {}: {err}",
+                        candidate.display()
                     );
                     if delete_on_mismatch {
                         let _ = tokio::fs::remove_file(candidate).await;
@@ -354,6 +399,31 @@ impl TailwindManager {
             )));
         }
 
+        // Require a pinned or explicitly provided SHA-256 checksum before downloading so we
+        // never write unverified executables to disk (even temporarily).
+        let resolved_expected =
+            expected_sha256.or_else(|| known_sha256_for_binary(&self.version, &platform));
+        let Some(expected) = resolved_expected else {
+            return Err(TailwindError::ChecksumMismatch {
+                expected: "N/A (no pinned checksum for this version)".to_string(),
+                actual: format!(
+                    "No SHA-256 checksum available for Tailwind v{} ({}). \
+                     Refusing to execute unverified binary. \
+                     Use a pinned version (e.g. 3.4.17 or 4.3.5) or provide an explicit checksum.",
+                    self.version, platform
+                ),
+            });
+        };
+
+        if let Ok(meta) = std::fs::symlink_metadata(dest_path) {
+            if meta.file_type().is_symlink() {
+                return Err(TailwindError::DownloadFailed(format!(
+                    "Refusing to overwrite symlink Tailwind target '{}'",
+                    dest_path.display()
+                )));
+            }
+        }
+
         const MAX_BINARY_BYTES: u64 = 150 * 1024 * 1024;
         let total_size = response.content_length();
         if let Some(len) = total_size {
@@ -362,52 +432,6 @@ impl TailwindManager {
                     "Tailwind binary exceeds maximum allowed size ({len} bytes)"
                 )));
             }
-        }
-        let mut downloaded: u64 = 0;
-        let mut bytes = Vec::with_capacity(
-            total_size.unwrap_or(45 * 1024 * 1024).min(MAX_BINARY_BYTES) as usize,
-        );
-
-        let mut response = response;
-        while let Some(chunk) = response.chunk().await? {
-            downloaded += chunk.len() as u64;
-            if downloaded > MAX_BINARY_BYTES {
-                return Err(TailwindError::DownloadFailed(
-                    "Tailwind binary stream exceeded maximum allowed size (150 MB)".into(),
-                ));
-            }
-            bytes.extend_from_slice(&chunk);
-            on_progress(downloaded, total_size);
-        }
-
-        // Verify SHA-256 checksum (explicit override or built-in pinned hash for official releases)
-        let resolved_expected =
-            expected_sha256.or_else(|| known_sha256_for_binary(&self.version, &platform));
-        if let Some(expected) = resolved_expected {
-            use sha2::{Digest, Sha256};
-            let mut hasher = Sha256::new();
-            hasher.update(&bytes);
-            let actual = format!("{:x}", hasher.finalize());
-            if !actual.eq_ignore_ascii_case(expected) {
-                return Err(TailwindError::ChecksumMismatch {
-                    expected: expected.to_string(),
-                    actual,
-                });
-            }
-            tracing::info!("Verified SHA-256 checksum for tailwindcss-{platform}");
-        } else {
-            // No checksum available — reject unverified binaries to prevent
-            // supply-chain attacks. The caller must provide an explicit
-            // expected_sha256 or use a version with a pinned checksum.
-            return Err(TailwindError::ChecksumMismatch {
-                expected: "N/A (no pinned checksum for this version)".to_string(),
-                actual: format!(
-                    "No SHA-256 checksum available for Tailwind v{} ({}). \
-                     Refusing to execute unverified binary. \
-                     Use a pinned version (e.g. 3.4.17) or provide an explicit checksum.",
-                    self.version, platform
-                ),
-            });
         }
 
         static TW_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -418,16 +442,69 @@ impl TailwindManager {
             .as_nanos();
         let temp_dest =
             dest_path.with_extension(format!("tmp.{}.{}.{}", std::process::id(), nanos, seq));
-        tokio::fs::write(&temp_dest, &bytes).await?;
+
+        let mut temp_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_dest)?;
+        let mut downloaded: u64 = 0;
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+
+        let mut response = response;
+        while let Some(chunk) = response.chunk().await? {
+            downloaded += chunk.len() as u64;
+            if downloaded > MAX_BINARY_BYTES {
+                drop(temp_file);
+                let _ = tokio::fs::remove_file(&temp_dest).await;
+                return Err(TailwindError::DownloadFailed(
+                    "Tailwind binary stream exceeded maximum allowed size (150 MB)".into(),
+                ));
+            }
+            use std::io::Write;
+            if let Err(err) = temp_file.write_all(&chunk) {
+                drop(temp_file);
+                let _ = tokio::fs::remove_file(&temp_dest).await;
+                return Err(err.into());
+            }
+            hasher.update(&chunk);
+            on_progress(downloaded, total_size);
+        }
+        if let Err(err) = temp_file.sync_all() {
+            drop(temp_file);
+            let _ = tokio::fs::remove_file(&temp_dest).await;
+            return Err(err.into());
+        }
+        drop(temp_file);
+
+        let actual = format!("{:x}", hasher.finalize());
+        if !crate::cache_store::verify_digest_hex_constant_time(&actual, expected) {
+            let _ = tokio::fs::remove_file(&temp_dest).await;
+            return Err(TailwindError::ChecksumMismatch {
+                expected: expected.to_string(),
+                actual,
+            });
+        }
+        tracing::info!("Verified SHA-256 checksum for tailwindcss-{platform}");
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let perms = std::fs::Permissions::from_mode(0o755);
-            std::fs::set_permissions(&temp_dest, perms)?;
+            if let Err(err) = std::fs::set_permissions(&temp_dest, perms) {
+                let _ = tokio::fs::remove_file(&temp_dest).await;
+                return Err(err.into());
+            }
         }
 
         tokio::fs::rename(&temp_dest, dest_path).await?;
+        if let Some(max_bytes) = crate::cache_store::resolve_cache_max_bytes() {
+            let cache_root = self.cache_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::cache_store::prune_cache_dir(&cache_root, max_bytes);
+            })
+            .await;
+        }
 
         tracing::info!("Tailwind standalone CLI saved to {}", dest_path.display());
         Ok(())
@@ -680,5 +757,24 @@ mod tests {
         assert!(content.contains("dark:bg-slate-900"));
         assert!(content.contains("backdrop-blur-sm"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_known_sha256_pins_v3_and_v4() {
+        assert_eq!(
+            known_sha256_for_binary("v4.3.5", "windows-x64.exe"),
+            Some("2803583268c53f4713e89943e211081fddb186c0a4a7d07b5c342c6ae853ec95")
+        );
+        assert_eq!(
+            known_sha256_for_binary("4.3.5", "linux-x64"),
+            Some("e47695cee3f0d90623a91f3939b08bdee610eb5ad99340adff9d4145b284d6cc")
+        );
+        assert_eq!(
+            known_sha256_for_binary("4.3.5", "macos-arm64"),
+            Some("f3f4f5d1727e2b693b8f1c9a1492b5dd87008c86ea286bee1589cb458e6235fc")
+        );
+        assert!(is_tailwind_v4_css("@import \"tailwindcss\";"));
+        assert!(!is_tailwind_v4_css("@tailwind base;"));
+        assert!(known_sha256_for_binary("3.4.17", "linux-x64").is_some());
     }
 }

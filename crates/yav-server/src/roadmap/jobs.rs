@@ -253,6 +253,11 @@ impl PgJobQueue {
             "CREATE INDEX IF NOT EXISTS idx_yav_jobs_claimable ON yav_jobs (status, run_at)",
             &[],
         )?;
+        // Functional BIGINT index for PostgreSQL `try_claim` queries (ignores error on SQLite).
+        let _ = self.adapter.execute(
+            "CREATE INDEX IF NOT EXISTS idx_yav_jobs_pg_claimable ON yav_jobs (status, CAST(run_at AS BIGINT))",
+            &[],
+        );
         self.adapter.execute(
             "CREATE TABLE IF NOT EXISTS yav_jobs_dlq (\
              id TEXT PRIMARY KEY, \
@@ -462,6 +467,240 @@ impl PgJobQueue {
         self.adapter
             .execute("DELETE FROM yav_jobs_dlq WHERE id = $1", &[id.to_string()])?;
         Ok(())
+    }
+}
+
+/// Native strongly-typed durable job queue backed by [`crate::async_adapters::AsyncDatabaseAdapter`].
+///
+/// Uses native `BIGINT` (`run_at`, `updated_at`, `failed_at`) and `INTEGER` (`attempts`)
+/// columns so PostgreSQL and SQLite B-tree indexes `(status, run_at)` are used directly
+/// with zero `CAST(...)` overhead or lexicographical comparison bugs.
+pub struct AsyncJobQueue {
+    db: Arc<dyn crate::async_adapters::AsyncDatabaseAdapter>,
+    postgres_mode: bool,
+}
+
+impl AsyncJobQueue {
+    #[must_use]
+    pub fn sqlite(db: Arc<dyn crate::async_adapters::AsyncDatabaseAdapter>) -> Self {
+        Self {
+            db,
+            postgres_mode: false,
+        }
+    }
+
+    #[must_use]
+    pub fn postgres(db: Arc<dyn crate::async_adapters::AsyncDatabaseAdapter>) -> Self {
+        Self {
+            db,
+            postgres_mode: true,
+        }
+    }
+
+    pub async fn ensure_schema(&self) -> Result<(), String> {
+        self.db
+            .execute(
+                "CREATE TABLE IF NOT EXISTS yav_jobs_v2 (\
+                 id TEXT PRIMARY KEY, \
+                 name TEXT NOT NULL, \
+                 payload TEXT NOT NULL, \
+                 status TEXT NOT NULL, \
+                 attempts INTEGER NOT NULL DEFAULT 0, \
+                 run_at BIGINT NOT NULL, \
+                 claimed_by TEXT NOT NULL DEFAULT '', \
+                 updated_at BIGINT NOT NULL\
+                 )",
+                &[],
+            )
+            .await?;
+        self.db
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_yav_jobs_v2_claimable ON yav_jobs_v2 (status, run_at)",
+                &[],
+            )
+            .await?;
+        self.db
+            .execute(
+                "CREATE TABLE IF NOT EXISTS yav_jobs_v2_dlq (\
+                 id TEXT PRIMARY KEY, \
+                 name TEXT NOT NULL, \
+                 payload TEXT NOT NULL, \
+                 attempts INTEGER NOT NULL, \
+                 last_error TEXT NOT NULL, \
+                 failed_at BIGINT NOT NULL\
+                 )",
+                &[],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn enqueue_at(
+        &self,
+        name: impl Into<String>,
+        payload: impl Into<String>,
+        run_at_epoch: i64,
+    ) -> Result<String, String> {
+        use crate::async_adapters::SqlValue;
+        let id = new_job_id();
+        let now = now_epoch() as i64;
+        self.db
+            .execute(
+                "INSERT INTO yav_jobs_v2 \
+                 (id, name, payload, status, attempts, run_at, claimed_by, updated_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                &[
+                    SqlValue::Text(id.clone()),
+                    SqlValue::Text(name.into()),
+                    SqlValue::Text(payload.into()),
+                    SqlValue::Text("pending".into()),
+                    SqlValue::I64(0),
+                    SqlValue::I64(run_at_epoch),
+                    SqlValue::Text(String::new()),
+                    SqlValue::I64(now),
+                ],
+            )
+            .await?;
+        Ok(id)
+    }
+
+    pub async fn enqueue(
+        &self,
+        name: impl Into<String>,
+        payload: impl Into<String>,
+    ) -> Result<String, String> {
+        self.enqueue_at(name, payload, now_epoch() as i64).await
+    }
+
+    pub async fn try_claim(&self, worker_id: &str) -> Result<Option<DurableJob>, String> {
+        use crate::async_adapters::SqlValue;
+        let now = now_epoch() as i64;
+        if self.postgres_mode {
+            let rows = self
+                .db
+                .query(
+                    "UPDATE yav_jobs_v2 \
+                     SET status = 'running', claimed_by = $1, attempts = attempts + 1, updated_at = $2 \
+                     WHERE id = (\
+                         SELECT id FROM yav_jobs_v2 \
+                         WHERE status = 'pending' AND run_at <= $2 \
+                         ORDER BY run_at ASC \
+                         FOR UPDATE SKIP LOCKED LIMIT 1\
+                     ) \
+                     RETURNING id, name, payload, attempts",
+                    &[SqlValue::Text(worker_id.into()), SqlValue::I64(now)],
+                )
+                .await?;
+            let Some(row) = rows.into_iter().next() else {
+                return Ok(None);
+            };
+            return Ok(Some(DurableJob {
+                id: row.get_text("id").unwrap_or_default().to_string(),
+                name: row.get_text("name").unwrap_or_default().to_string(),
+                payload: row.get_text("payload").unwrap_or_default().to_string(),
+                attempts: row.get_i64("attempts").unwrap_or(1).max(0) as u32,
+            }));
+        }
+
+        for _ in 0..8 {
+            let rows = self
+                .db
+                .query(
+                    "SELECT id, name, payload, attempts FROM yav_jobs_v2 \
+                     WHERE status = 'pending' AND run_at <= $1 \
+                     ORDER BY run_at ASC LIMIT 1",
+                    &[SqlValue::I64(now)],
+                )
+                .await?;
+            let Some(row) = rows.into_iter().next() else {
+                return Ok(None);
+            };
+            let id = row.get_text("id").unwrap_or_default().to_string();
+            let name = row.get_text("name").unwrap_or_default().to_string();
+            let payload = row.get_text("payload").unwrap_or_default().to_string();
+            let attempts = row
+                .get_i64("attempts")
+                .unwrap_or(0)
+                .saturating_add(1)
+                .max(1) as u32;
+            let affected = self
+                .db
+                .execute(
+                    "UPDATE yav_jobs_v2 \
+                     SET status = 'running', claimed_by = $1, attempts = $2, updated_at = $3 \
+                     WHERE id = $4 AND status = 'pending'",
+                    &[
+                        SqlValue::Text(worker_id.into()),
+                        SqlValue::I64(i64::from(attempts)),
+                        SqlValue::I64(now),
+                        SqlValue::Text(id.clone()),
+                    ],
+                )
+                .await?;
+            if affected == 1 {
+                return Ok(Some(DurableJob {
+                    id,
+                    name,
+                    payload,
+                    attempts,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    pub async fn ack(&self, id: &str) -> Result<(), String> {
+        self.db
+            .execute(
+                "DELETE FROM yav_jobs_v2 WHERE id = $1",
+                &[crate::async_adapters::SqlValue::Text(id.into())],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn retry_or_dlq(
+        &self,
+        job: &DurableJob,
+        max_attempts: u32,
+        base_delay_secs: u64,
+        last_error: &str,
+    ) -> Result<bool, String> {
+        use crate::async_adapters::SqlValue;
+        let now = now_epoch() as i64;
+        if job.attempts >= max_attempts.max(1) {
+            self.db
+                .execute(
+                    "INSERT INTO yav_jobs_v2_dlq (id, name, payload, attempts, last_error, failed_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6)",
+                    &[
+                        SqlValue::Text(job.id.clone()),
+                        SqlValue::Text(job.name.clone()),
+                        SqlValue::Text(job.payload.clone()),
+                        SqlValue::I64(i64::from(job.attempts)),
+                        SqlValue::Text(last_error.into()),
+                        SqlValue::I64(now),
+                    ],
+                )
+                .await?;
+            self.ack(&job.id).await?;
+            return Ok(true);
+        }
+        let exp = job.attempts.saturating_sub(1).min(10);
+        let delay = base_delay_secs.saturating_mul(1u64 << exp) as i64;
+        self.db
+            .execute(
+                "UPDATE yav_jobs_v2 \
+                 SET status = 'pending', claimed_by = '', run_at = $1, updated_at = $2 \
+                 WHERE id = $3",
+                &[
+                    SqlValue::I64(now.saturating_add(delay)),
+                    SqlValue::I64(now),
+                    SqlValue::Text(job.id.clone()),
+                ],
+            )
+            .await?;
+        Ok(false)
     }
 }
 

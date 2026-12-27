@@ -5,6 +5,83 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-27
+
+### Security & Hardening
+
+- **Inline Client JS Runtimes (`yav-core/runtime/*.js`)**:
+  - Extracted all 6 client micro-runtimes out of raw single-line strings in `render.rs` into maintainable `crates/yav-core/runtime/*.js` files embedded via `include_str!`, and exposed `select_runtime_scripts()`.
+  - Fixed DOM XSS in virtual-list fetch rendering (`signals.js`) by parsing untrusted HTML with inert `DOMParser` and stripping active tags (`script`, `style`, `iframe`, `object`, `embed`, `svg`, `math`, `form`, `base`, `meta`, `link`), `on*`/`srcdoc`/`formaction`, and dangerous URI schemes (`javascript:`, `vbscript:`, `data:text/html`, protocol-relative `//`) before inserting fragments.
+  - Hardened `ws.js` with strict swap mode allowlisting and inert `DOMParser` sanitization (explicit opt-in `data-yav-ws-trusted` for trusted server markup).
+  - Hardened `micro_actions.js` with a CSP **Trusted Types** policy (`yav-html`), strict swap mode allowlist, and attribute filtering inside `morphEl`.
+  - Replaced deprecated `document.execCommand` in `RichTextEditor` (`signals.js`) with the standard Selection/Range API.
+- **URL Escaping & Fail-Closed CSPRNG (`yav-core`, `yav-server`)**:
+  - `escape_url` now rejects protocol-relative URLs (`//evil.com`) and backslash obfuscation (`/\evil.com`) by default; added `escape_url_allow_protocol_relative`.
+  - Replaced predictable timestamp/PID fallbacks in `generate_crypto_salt_16` and `CspNonce::generate` with fail-closed `try_generate_crypto_salt_16` / `CspNonce::try_generate`.
+  - Added startup `session::try_validate_runtime_secrets()` invoked by `YavApp::serve_with_shutdown`.
+  - Hardened `federation::sanitize_upstream_fragment` against HTML-entity-obfuscated URI schemes (`&#x6a;avascript:`), `vbscript:`, `data:text/html`, `expression(`, and active embedding elements (`<svg>`, `<math>`, `<form>`, `<base>`, `<meta>`, `<link>`, `<style>`).
+
+### Added
+
+- **Native Async Typed Infrastructure Adapters (`yav-server::async_adapters`)**:
+  - Added `SqlValue` (preserving `Null` vs empty `Text`, `Bool`, `I64`, `F64`, `Bytes`, `Json`, `TimestampEpochMs`), `SqlRow`, `AsyncDatabaseAdapter`, `AsyncTxSession`, `AsyncCacheAdapter`, `AsyncLockBackend`, `AsyncStorageAdapter`, `AsyncMailAdapter`, `AsyncLlmAdapter`, `AsyncSqliteAdapter`, `AsyncPostgresAdapter`, and transactional `run_migrations_async` (with optional PostgreSQL advisory locks) — running directly on the caller's Tokio runtime without `block_on_shared`.
+- **Pooled Redis + Pub/Sub + RESP3 (`yav-server::redis`)**:
+  - Added bounded `RedisPool` (concurrent semaphore-backed pool eliminating single-mutex serialization), `HELLO 3` opt-in negotiation (`with_resp3`), dedicated `RedisPubSub` streaming subscriber, and `AsyncCacheAdapter` + `AsyncLockBackend` implementations for `RedisPool`.
+- **Pure-Rust RFC 6455 WebSocket Engine & Phoenix-Style Presence (`yav-server::ws`)**:
+  - Added FIPS 180-4 SHA-1 `sha1_digest`, `compute_ws_accept`, `WsOpcode`, `WsFrame`, `encode_ws_frame`, `decode_ws_frame` (with unmasking & 1 MiB cap), `build_ws_upgrade_response`, and multi-tab `WsPresence`.
+- **Native Redis TLS (`rediss://`), HTML5 Sanitizer, Multi-Node Live Queries & Native BIGINT Jobs (`yav-server`, `yav-build`)**:
+  - Added opt-in `redis-tls` feature using already-locked `tokio-rustls`, `rustls`, `webpki-roots`, and `rustls-pki-types` across `RedisClient`, `RedisPool`, and `RedisPubSub`.
+  - Added `yav_build::sanitize_html5` (`html5ever` / `scraper` behind `a11y` / `yav-server/html5-sanitizer`) wired into `federation::sanitize_upstream_fragment`.
+  - Added `live_query::spawn_redis_bridge` and `spawn_postgres_notify_bridge` (`LISTEN/NOTIFY` under `postgres`).
+  - Added `roadmap::jobs::AsyncJobQueue` using native `BIGINT`/`INTEGER` columns (`yav_jobs_v2`) so `(status, run_at)` indexes are hit directly without `CAST(...)`.
+  - Added true LRU eviction to `ComponentCache` in `ppr.rs`, persistent disk cache (`ImageDiskCacheDir`) and 24-byte compact color-hash gradient LQIP (`compute_compact_color_hash`, `render_compact_color_hash_css`) in `image_opt.rs`, GFM rendering + `filter_entries`/`paginate_entries` in `content.rs`, `SlowQueryLog` + live SSE `/events` stream in `studio.rs`, auto-tracked `TrackedSignal` + `create_effect` in `yav-core::signals`, soft-delete & cursor pagination SQL helpers in `#[derive(Model)]`, `rate_limit`/`cache_tag` + OpenAPI/TS helpers in `#[server]`, `RecommendedPasswordHasher` alias in `auth.rs`, Tailwind/icon completions + `textDocument/definition` in `yav lsp`, `yav import` alias for `yav migrate`, additive `yav-ui` feature groups (`core`, `forms`, `data`, `charts`, `editors`, `saas`, `experimental-3d`, `full`), extracted `app_tests.rs` from `app.rs`, and new unit tests in `yav-macros/src/{codegen,schema_derive,server_macro}.rs`.
+- **Agent-First DX, Simulation, Flow Verification, Refined Types & Structured Concurrency (`yav-core`, `yav-server`, `yav-build`, `yav-cli`)**:
+  - Added root `llms.txt`, `skills/yav/SKILL.md`, offline embedded `yav guide [topic]`, and global `--json` + adaptive terminal styling (`NO_COLOR`, `CI`, `TERM=dumb`, non-TTY) in `yav-cli`.
+  - Added `yav_server::sim` (`Clock`, `SystemClock`, `SimClock`, `SimRng`, `FaultPlan`, `SimFs`, `FaultInjectingDatabase`, `FaultInjectingCache`, `FaultInjectingStorage`).
+  - Added `yav_server::verify` (`FlowModel`, `ExploreConfig`, `Verdict`, `VerificationReport`, BFS `explore_bounded`, `shrink_sequence`, `check_random_sequences`).
+  - Added `yav_core::refined` (`BoundedI64<MIN, MAX>`, `Percentage`, `NonEmptyString`, `Slug`, `EmailAddr`, `SafeRelativePath`, `RefinedType`, `RefinedConstraint`) with `serde` validation and OpenAPI constraint metadata.
+  - Added `yav_server::concurrency` (`with_timeout`, `all_bounded`, `try_all_bounded`, `race_ok`).
+  - Added `yav rewrite --pass <no-cdn-csp|safe-dom|escape-url-strict|all> [--check|--write]`, `yav check --affected` / `yav test --affected` reverse-dependency planner, `yav_build::cache_store` (`YAV_CACHE_DIR`, `YAV_CACHE_MAX_GB`, exclusive atomic writes, symlink-refusing reads, SHA-256 verification, oldest-first pruning), and `update_cmd::verify_download_sha256`.
+  - Added starter LSP configs for Zed, Neovim, and Sublime Text under `editors/`, `.github/workflows/release-audit.yml` (`SHA256SUMS.txt`, `api-diff.txt`, `UPGRADE.md`), and `docs/benchmarks.md` reproducible benchmark methodology.
+- **Asymmetric ES256 JWT & JWKS Exporter (`yav-server::auth`)**:
+  - Added `Es256JwtSigner` (P-256 `ES256` sign/verify with `kid`) and RFC 7517 `export_jwks_json()`.
+- **Integrated LiveDashboard & Read-Only DB Studio (`yav-server::studio`)**:
+  - Added zero-CDN CSP-nonce `render_studio_html`, `StudioSnapshot`, `is_safe_table_identifier`, and `studio_router` (metrics p50/p95/p99, cache hit rate, jobs/DLQ, routes, feature flags, and safe read-only SQL table browser).
+- **Typed Content Collections & RSS 2.0 (`yav-server::content`)**:
+  - Added `load_collection`, `parse_content_entry`, frontmatter schema validation via `serde`, `extract_toc`, `estimate_reading_time_mins`, and XML-escaped `generate_rss_feed`.
+- **Built-in LSP Server (`yav lsp` in `yav-cli`)**:
+  - Added stdio JSON-RPC 2.0 `yav lsp` server providing completions (`yav-ui` components & `yav:*` attributes), hover tooltips, and diagnostics (unclosed `.yav` frontmatter fences, deprecated `document.execCommand`).
+- **Upgraded `#[server]` Macro, `.yav` CRLF Support, MCP 2025-06-18 & i18n (`yav-macros`, `yav-server`, `yav-core`, `yav-build`)**:
+  - `#[server]` now supports `json` multi-argument `serde` JSON RPC and `auth = "role"` guards.
+  - `yav_component!` normalizes CRLF and injects slot `children` fields independent of indentation/whitespace.
+  - Replaced all 13 production `.unwrap()` calls in `yav-macros/src/parser.rs` with structured `syn::Error` diagnostics.
+  - Upgraded `McpServer` to negotiate `2025-06-18` (with `2025-03-26` / `2024-11-05` fallback), emit `Mcp-Session-Id`, and support JSON-RPC batch arrays.
+  - Added `is_tailwind_v4_css` detection in `yav-build::tailwind` and comment-stripping in `scan_used_icons`.
+  - Added Swiss (`de-CH`), Indian (`en-IN`), 3-decimal ISO currency (`BHD`/`KWD`/`OMR`/`TND`/`JOD`), and `format_ordinal` formatting in `yav-core::i18n`.
+  - Added `ChannelAuthorizer` + `live_query_sse_handler_authorized` in `yav-server::live_query`.
+- **Extended Opt-In Ecosystem Integrations, E2E & Fuzzing (`yav-build`, `yav-server`, `yav-cli`, `e2e/`, `fuzz/`)**:
+  - Upgraded `p256` to `0.14` (`crypto-bigint 0.7+`) and added opt-in integrations: `ammonia 4.2` (`html_sanitizer`), `tantivy 0.27` (`tantivy_search`), `fred 10.1` (`redis-fred`), `ravif 0.13` (`avif`), `webp 0.3` (`webp-lossy`), `webauthn-rs 0.6` (`webauthn`), `resvg 0.51` (`svg-raster`), `ab_glyph 0.2` (`ttf-fonts`), and `tower-lsp-server 0.23` (`lsp-tower`).
+  - Added Playwright E2E suite (`e2e/`, `.github/workflows/e2e.yml`), 5 `cargo-fuzz` targets (`fuzz/`, `.github/workflows/fuzz.yml`), and Tailwind CSS `v4.3.5` SHA-256 binary pins.
+- **Audit Remediation (`v0.3.0` final hardening)**:
+  - Removed external CDN links from `yav export` CSP default, `yav new` starter templates, and `test-app/`; replaced `innerHTML` usage in `turbo_stream.rs`, `motion.js`, and `reload.rs` with Trusted-Types-safe DOM APIs.
+  - Wired `yav_build::cache_store` (streaming `sha256_file_hex`, constant-time verification, atomic `create_new` writes, symlink rejection, pruning) into `TailwindManager` and `/_yav/image` disk caching; added `verify_sha256sums_manifest` in `update_cmd.rs`.
+  - Eliminated remaining production `.unwrap()` panics (`resumable_upload.rs`, `charts.rs`, `trie.rs`, `escape.rs`, `middleware.rs`) and added fallible `try_*` CSPRNG constructors (`adapters.rs`, `distributed_lock.rs`, `forms.rs`).
+  - Re-exported `AsyncJobQueue`, `spawn_postgres_notify_bridge`, `cache_store`, `refined`, `concurrency`, `sim`, `verify`, `TrackedSignal`, and `create_effect`; added `FormData::parse_refined`, `YavApp::{image_disk_cache, slow_query_log, studio_protected}`, RFC 9457 `YavError::{into_problem_response, into_negotiated_response}`, `yav test --affected --base <ref>`, and `goto_definition` in `lsp_tower`.
+  - Gated all 7 `yav-ui` feature groups (`core`, `forms`, `data`, `charts`, `editors`, `saas`, `experimental-3d`) with real `#[cfg(feature = "...")]` attributes (`default = ["full"]`).
+  - Upgraded `toml` from `0.8` to `1.2` (migrating `.parse::<toml::Value>()` calls to `toml::from_str`), split `og_glyphs.rs` and `app_export.rs`, removed 7 unused CLI compatibility wrappers, expanded `release-audit.yml` to a 3-OS matrix, and updated `README.md` / `docs/architecture.md` / example versions to `0.3.0`.
+
+### Fixed & Performance
+
+- **HTTP `304 Not Modified` (`static_files.rs`, `image_opt.rs`)**: Added `etag_matches_if_none_match` and short-circuit `304` responses before reading static assets or serving cached image variants; added bounded LRU variant cache (`256` entries) to `/_yav/image` and removed `Vec` allocation in `is_fingerprinted`.
+- **PPR (`ppr.rs`)**: Eliminated duplicate HTML payloads in `<script>` blocks via `<template>` cloning, removed duplicate `inject_csp_nonce_into_scripts` pass, and switched `SHELL_CACHE` (and `MemoryL1Store` in `distributed_cache.rs`) to LRU eviction.
+- **Jobs, Billing, Outbox, Event Store & Migrations**:
+  - Fixed unbounded `JobQueue::enqueue_with_retry` tracking map leak (`MAX_TRACKED_JOBS`), split `durable-jobs-sqlite` / `durable-jobs-postgres` features, and added a functional PostgreSQL `BIGINT` index hint in `PgJobQueue`.
+  - Fixed `i128` overflow risk in `Money::allocate`.
+  - Added `EventStore::with_max_events` retention cap and `TransactionalOutbox::prune_delivered` + `OUTBOX_TABLE_SQL`.
+  - Parameterized migration journal queries (`$1/$2/$3`), wrapped migration up/down in `begin_tx()`/`commit()`/`rollback()`, and hoisted `dollar_tag` `Vec<char>` allocation outside the `split_sql_statements` loop.
+- **Router (`yav-router`)**: Eliminated redundant `match_route` call in `RouteTrie::resolve` and registered base routes for optional `[[id]]` params in `FileSystemRouter::populate_table`.
+- **Deduplication & DX**: Consolidated 7 duplicate `percent_decode` helpers into `yav_core::url_util`; switched `navigation.rs` fallback from `document.body.innerHTML` to `window.__yavMorph`; increased Unix graceful `SIGTERM` wait before `SIGKILL` in `yav dev` (`YAV_DEV_SHUTDOWN_TIMEOUT_MS`); added tests for `code_block.rs`, `add.rs`, `ext.rs`, `icon_cmd.rs`, `pwa.rs`, `lsp.rs`, `studio.rs`, `content.rs`, `async_adapters.rs`, ES256 JWT, and RFC 6455 WS/Presence; synced `deny.toml`, `graphql.rs`, `dev.rs`, `docs/`, and `README.md`.
+
 ## [0.2.6] - 2026-12-21
 
 ### Added

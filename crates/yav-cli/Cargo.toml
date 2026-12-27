@@ -39,6 +39,7 @@ serde_json.workspace = true
 syn.workspace = true
 cargo_metadata = { workspace = true, optional = true }
 tracing-tree = { workspace = true, optional = true }
+tower-lsp-server = { workspace = true, optional = true }
 self-replace.workspace = true
 tempfile.workspace = true
 
@@ -51,3 +52,4 @@ default = ["sqlite"]
 sqlite = ["yav-server/sqlite"]
 postgres = ["yav-server/postgres"]
 dx-inspect = ["dep:cargo_metadata", "dep:tracing-tree"]
+lsp-tower = ["dep:tower-lsp-server"]

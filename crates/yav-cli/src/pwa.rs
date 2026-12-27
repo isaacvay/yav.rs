@@ -210,3 +210,16 @@ pub fn run(force: bool) -> Result<(), Box<dyn std::error::Error>> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pwa_service_worker_generator_includes_offline_url() {
+        let cfg = PwaConfig::new("Demo", "Demo").colors("#000000", "#ffffff");
+        let sw = generate_service_worker(&cfg, &["/manifest.webmanifest"]);
+        assert!(sw.contains("manifest.webmanifest"));
+        assert!(sw.contains("offline.html"));
+    }
+}

@@ -126,33 +126,31 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 // 1. PasswordHasher (PBKDF2-HMAC-SHA256)
 // ─────────────────────────────────────────────────────────────────────────────
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static SALT_COUNTER: AtomicU64 = AtomicU64::new(1);
+/// Cryptographically secure 16-byte salt generator seeded from OS CSPRNG entropy.
+///
+/// Returns an explicit error if the OS CSPRNG is unavailable (fail-closed; never
+/// falls back to predictable timestamps/PIDs).
+pub fn try_generate_crypto_salt_16() -> Result<[u8; 16], String> {
+    let mut salt = [0u8; 16];
+    getrandom::getrandom(&mut salt)
+        .map_err(|err| format!("OS CSPRNG unavailable for salt generation: {err}"))?;
+    Ok(salt)
+}
 
 /// Cryptographically secure 16-byte salt generator seeded from OS CSPRNG entropy.
+///
+/// Fails closed if the OS CSPRNG is unavailable rather than emitting predictable salts.
 pub fn generate_crypto_salt_16() -> [u8; 16] {
-    let mut salt = [0u8; 16];
-    if getrandom::getrandom(&mut salt).is_ok() {
-        return salt;
-    }
-
-    let seq = SALT_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-
-    let mut hasher = Sha256::new();
-    hasher.update(nanos.to_le_bytes());
-    hasher.update(seq.to_le_bytes());
-    hasher.update(pid.to_le_bytes());
-
-    let digest = hasher.finalize();
-    salt.copy_from_slice(&digest[..16]);
-    salt
+    try_generate_crypto_salt_16()
+        .expect("FATAL: OS CSPRNG unavailable for cryptographic salt generation")
 }
+
+/// Recommended password hasher alias: uses [`crate::roadmap::security::Argon2Hasher`]
+/// when the `argon2` feature is enabled, otherwise falls back to OWASP PBKDF2-HMAC-SHA256.
+#[cfg(feature = "argon2")]
+pub type RecommendedPasswordHasher = crate::roadmap::security::Argon2Hasher;
+#[cfg(not(feature = "argon2"))]
+pub type RecommendedPasswordHasher = PasswordHasher;
 
 /// Default PBKDF2 iteration count (OWASP 2023+ recommendation: 600,000 for HMAC-SHA256).
 pub const DEFAULT_PBKDF2_ITERATIONS: u32 = 600_000;
@@ -563,6 +561,136 @@ impl JwtManager {
         let mut out = [0u8; 32];
         out.copy_from_slice(&bytes);
         out
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 2b. Asymmetric ES256 (P-256) JWT Signer & JWKS Exporter
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Asymmetric ECDSA P-256 (`ES256`) JWT signer, verifier, and JWKS exporter.
+///
+/// Preferred over HS256 for multi-service / OIDC deployments so verifying
+/// services only need the public JWKS endpoint (`/.well-known/jwks.json`).
+#[derive(Clone)]
+pub struct Es256JwtSigner {
+    kid: String,
+    signing_key: p256::ecdsa::SigningKey,
+}
+
+impl std::fmt::Debug for Es256JwtSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Es256JwtSigner")
+            .field("kid", &self.kid)
+            .field("signing_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Es256JwtSigner {
+    /// Generate a fresh random P-256 signing key with key identifier `kid`.
+    pub fn generate(kid: impl Into<String>) -> Result<Self, String> {
+        let mut scalar_bytes = [0u8; 32];
+        getrandom::getrandom(&mut scalar_bytes)
+            .map_err(|e| format!("CSPRNG failed generating ES256 key: {e}"))?;
+        let signing_key = p256::ecdsa::SigningKey::from_slice(&scalar_bytes)
+            .map_err(|e| format!("Invalid P-256 scalar: {e}"))?;
+        zeroize::Zeroize::zeroize(&mut scalar_bytes);
+        Ok(Self {
+            kid: kid.into(),
+            signing_key,
+        })
+    }
+
+    /// Construct from a raw 32-byte P-256 private scalar.
+    pub fn from_bytes(kid: impl Into<String>, secret_bytes: &[u8; 32]) -> Result<Self, String> {
+        let signing_key = p256::ecdsa::SigningKey::from_slice(secret_bytes)
+            .map_err(|e| format!("Invalid P-256 private key bytes: {e}"))?;
+        Ok(Self {
+            kid: kid.into(),
+            signing_key,
+        })
+    }
+
+    #[must_use]
+    pub fn kid(&self) -> &str {
+        &self.kid
+    }
+
+    /// Sign [`JwtClaims`] using `ES256` (IEEE P1363 fixed 64-byte `r || s` signature).
+    pub fn sign(&self, claims: &JwtClaims) -> Result<String, String> {
+        use p256::ecdsa::{signature::Signer, Signature};
+        let header = serde_json::json!({ "alg": "ES256", "typ": "JWT", "kid": self.kid });
+        let header_b64 = base64url_encode(&serde_json::to_vec(&header).map_err(|e| e.to_string())?);
+        let payload_b64 = base64url_encode(&serde_json::to_vec(claims).map_err(|e| e.to_string())?);
+        let signing_input = format!("{header_b64}.{payload_b64}");
+        let sig: Signature = self.signing_key.sign(signing_input.as_bytes());
+        let sig_b64 = base64url_encode(sig.to_bytes().as_slice());
+        Ok(format!("{signing_input}.{sig_b64}"))
+    }
+
+    /// Verify an `ES256` compact JWT against this signer's public key and expiration claims.
+    pub fn verify(&self, token: &str, config: &JwtValidation) -> Result<JwtClaims, String> {
+        use p256::ecdsa::{signature::Verifier, Signature};
+        let parts: Vec<&str> = token.split('.').collect();
+        if parts.len() != 3 {
+            return Err("Malformed JWT: expected 3 segments".to_string());
+        }
+        let header_bytes = base64url_decode(parts[0])?;
+        let header: serde_json::Value = serde_json::from_slice(&header_bytes)
+            .map_err(|e| format!("Invalid JWT header: {e}"))?;
+        if header.get("alg").and_then(|v| v.as_str()) != Some("ES256") {
+            return Err("JWT algorithm mismatch: expected ES256".to_string());
+        }
+        let sig_bytes = base64url_decode(parts[2])?;
+        let sig = Signature::from_slice(&sig_bytes)
+            .map_err(|e| format!("Invalid ES256 signature: {e}"))?;
+        let signing_input = format!("{}.{}", parts[0], parts[1]);
+        self.signing_key
+            .verifying_key()
+            .verify(signing_input.as_bytes(), &sig)
+            .map_err(|_| "ES256 signature verification failed".to_string())?;
+        let payload_bytes = base64url_decode(parts[1])?;
+        let claims: JwtClaims = serde_json::from_slice(&payload_bytes)
+            .map_err(|e| format!("Invalid JWT claims: {e}"))?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if now > claims.exp.saturating_add(config.leeway_secs) {
+            return Err("JWT expired".to_string());
+        }
+        if let Some(nbf) = claims.nbf {
+            if now.saturating_add(config.leeway_secs) < nbf {
+                return Err("JWT not yet valid".to_string());
+            }
+        }
+        Ok(claims)
+    }
+
+    /// Export the public key as a standard RFC 7517 JWKS JSON document (`{"keys":[...]}`).
+    #[must_use]
+    pub fn export_jwks_json(&self) -> serde_json::Value {
+        let encoded = self.signing_key.verifying_key().to_sec1_point(false);
+        let x = encoded
+            .x()
+            .map(|b| base64url_encode(b.as_slice()))
+            .unwrap_or_default();
+        let y = encoded
+            .y()
+            .map(|b| base64url_encode(b.as_slice()))
+            .unwrap_or_default();
+        serde_json::json!({
+            "keys": [{
+                "kty": "EC",
+                "use": "sig",
+                "alg": "ES256",
+                "crv": "P-256",
+                "kid": self.kid,
+                "x": x,
+                "y": y
+            }]
+        })
     }
 }
 
@@ -1141,27 +1269,7 @@ impl AuthConfig {
 }
 
 fn percent_decode_path(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
-            ) {
-                let decoded = ((h << 4) | l) as u8;
-                if decoded != 0 {
-                    out.push(decoded);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    yav_core::url_util::percent_decode_path_segment(input)
 }
 
 /// Per-user sliding-window rate limiter for authenticated endpoints.
@@ -1764,7 +1872,7 @@ mod tests {
         use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 
         let sk = SigningKey::from_slice(&[7u8; 32]).unwrap();
-        let pk_point = sk.verifying_key().to_encoded_point(false);
+        let pk_point = sk.verifying_key().to_sec1_point(false);
         let jwks = OidcJwkSet {
             keys: vec![OidcJwk {
                 kid: Some("k1".into()),
@@ -1812,5 +1920,23 @@ mod tests {
             },
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_es256_jwt_sign_verify_and_jwks_export() {
+        let signer = Es256JwtSigner::generate("key-v03").unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let claims = JwtClaims::new("user-42", now + 3600);
+        let token = signer.sign(&claims).unwrap();
+        let verified = signer.verify(&token, &JwtValidation::default()).unwrap();
+        assert_eq!(verified.sub, "user-42");
+
+        let jwks = signer.export_jwks_json();
+        assert_eq!(jwks["keys"][0]["alg"], "ES256");
+        assert_eq!(jwks["keys"][0]["kid"], "key-v03");
+        assert_eq!(jwks["keys"][0]["crv"], "P-256");
     }
 }

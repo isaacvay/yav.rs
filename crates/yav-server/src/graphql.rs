@@ -4,22 +4,18 @@
 //! with top-level field selection, aliasing, variable substitution, and introspection.
 //!
 //! ## Capabilities
-//! - Top-level query and mutation field resolution with typed resolvers.
-//! - Field aliasing (`alias: fieldName`).
-//! - Variable substitution (`$varName`).
+//! - Top-level and nested query/mutation field resolution with typed resolvers.
+//! - Field aliasing (`alias: fieldName`), `$varName` variable substitution, named
+//!   `fragment` spreads, `@include`/`@skip` directives, SDL parsing, `DataLoader`,
+//!   and subscription channels.
 //! - Basic introspection (`__schema { types }`).
 //! - A small hand-written HTML playground page (not GraphiQL 3.x, no CDN
 //!   bundles, no external JavaScript).
 //!
 //! ## Limitations
-//! This is a lightweight engine designed for simple schemas. It does **not** support:
-//! - Nested selection sets (field sub-selections).
-//! - GraphQL fragments or directives.
-//! - Full type validation.
-//!
-//! For complex schemas, consider using `async-graphql` alongside your Yav app.
-//! The `GraphQlSchema` builder API is designed to be compatible with a future
-//! migration to a full GraphQL engine.
+//! This is a lightweight engine designed for simple-to-medium schemas. It does **not**
+//! perform full GraphQL specification static type validation or federation planning.
+//! For very complex schemas, consider pairing `async-graphql` with your Yav app.
 
 use axum::{
     body::Body,

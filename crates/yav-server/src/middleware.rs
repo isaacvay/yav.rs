@@ -12,7 +12,7 @@ use axum::{
         Method, StatusCode,
     },
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use sha2::{Digest, Sha256};
 use std::time::Instant;
@@ -79,37 +79,24 @@ const MAX_NONCE_REWRITE_BYTES: usize = 8 * 1024 * 1024;
 pub struct CspNonce(pub String);
 
 impl CspNonce {
-    /// Generate a fresh 128-bit cryptographic hex nonce seeded from OS CSPRNG entropy.
-    pub fn generate() -> Self {
+    /// Fallible 128-bit cryptographic hex nonce generator (fail-closed if OS CSPRNG fails).
+    pub fn try_generate() -> Result<Self, String> {
         let mut random_bytes = [0u8; 16];
-        if getrandom::getrandom(&mut random_bytes).is_ok() {
-            let mut hex = String::with_capacity(32);
-            for b in random_bytes {
-                use std::fmt::Write;
-                let _ = write!(&mut hex, "{:02x}", b);
-            }
-            return Self(hex);
-        }
-
-        static FALLBACK_COUNTER: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(1);
-        tracing::error!("OS CSPRNG getrandom failed; falling back to mixed monotonic nonce");
-        let seq = FALLBACK_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let mut hasher = sha2::Sha256::new();
-        hasher.update(now.to_le_bytes());
-        hasher.update(seq.to_le_bytes());
-        hasher.update(std::process::id().to_le_bytes());
-        let digest = hasher.finalize();
+        getrandom::getrandom(&mut random_bytes)
+            .map_err(|err| format!("OS CSPRNG unavailable for CSP nonce: {err}"))?;
         let mut hex = String::with_capacity(32);
-        for b in &digest[..16] {
+        for b in random_bytes {
             use std::fmt::Write;
             let _ = write!(&mut hex, "{:02x}", b);
         }
-        Self(hex)
+        Ok(Self(hex))
+    }
+
+    /// Generate a fresh 128-bit cryptographic hex nonce seeded from OS CSPRNG entropy.
+    ///
+    /// Fails closed if the OS CSPRNG is unavailable instead of falling back to predictable values.
+    pub fn generate() -> Self {
+        Self::try_generate().expect("FATAL: OS CSPRNG unavailable for CSP nonce generation")
     }
 
     /// Return the nonce string slice.
@@ -385,10 +372,7 @@ pub async fn inject_nonce_into_html_response(response: &mut Response, nonce: &st
         Ok(bytes) => bytes,
         Err(err) => {
             tracing::error!(error = %err, "Failed to buffer HTML body for CSP nonce injection");
-            *response = Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .body(Body::empty())
-                .unwrap();
+            *response = (StatusCode::BAD_GATEWAY, Body::empty()).into_response();
             return false;
         }
     };
@@ -825,12 +809,14 @@ pub async fn etag_middleware(req: Request, next: Next) -> Response {
 
     if let Some(ref req_etag) = if_none_match {
         if etag_matches(req_etag, &etag) {
-            let mut not_modified = Response::builder()
-                .status(StatusCode::NOT_MODIFIED)
-                .header(header::ETAG, etag)
-                .header(header::CACHE_CONTROL, default_cache_control)
-                .body(Body::empty())
-                .unwrap();
+            let mut not_modified = (StatusCode::NOT_MODIFIED, Body::empty()).into_response();
+            if let Ok(etag_val) = HeaderValue::from_str(&etag) {
+                not_modified.headers_mut().insert(header::ETAG, etag_val);
+            }
+            not_modified.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(default_cache_control),
+            );
             apply_default_security_headers(not_modified.headers_mut());
             return not_modified;
         }

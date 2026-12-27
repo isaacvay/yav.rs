@@ -53,7 +53,7 @@ pub fn discover_members(root: &Path) -> Vec<PathBuf> {
     }
     if members.is_empty() {
         if let Ok(raw) = fs::read_to_string(root.join("Cargo.toml")) {
-            if let Ok(val) = raw.parse::<toml::Value>() {
+            if let Ok(val) = toml::from_str::<toml::Value>(&raw) {
                 if let Some(arr) = val
                     .get("workspace")
                     .and_then(|w| w.get("members"))
@@ -223,7 +223,7 @@ fn root_lockfile_fingerprint(root: &Path) -> String {
 
 fn read_cargo_pkg_name(member: &Path) -> Option<String> {
     let raw = fs::read_to_string(member.join("Cargo.toml")).ok()?;
-    let val = raw.parse::<toml::Value>().ok()?;
+    let val = toml::from_str::<toml::Value>(&raw).ok()?;
     val.get("package")
         .and_then(|p| p.get("name"))
         .and_then(|n| n.as_str())

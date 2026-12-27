@@ -91,6 +91,7 @@ impl std::error::Error for FederationError {}
 
 /// Case-insensitive ASCII substring search. Returns the absolute byte index of
 /// the first match at or after `from`, or `None`.
+#[cfg(not(feature = "html5-sanitizer"))]
 fn find_ci(haystack: &str, needle: &str, from: usize) -> Option<usize> {
     let h = haystack.as_bytes();
     let n = needle.as_bytes();
@@ -140,6 +141,7 @@ fn extract_host(url: &str) -> Option<String> {
 }
 
 /// Remove every case-insensitive `javascript:` occurrence from `input`.
+#[cfg(not(feature = "html5-sanitizer"))]
 fn strip_javascript_scheme(input: &str) -> String {
     let pattern = "javascript:";
     let mut out = String::with_capacity(input.len());
@@ -152,21 +154,120 @@ fn strip_javascript_scheme(input: &str) -> String {
     out
 }
 
-/// Conservatively strip active content from an upstream HTML fragment.
+/// Decode basic HTML character references (`&#x..;`, `&#..;`, `&colon;`, `&tab;`, `&newline;`)
+/// before inspecting URL schemes to block obfuscated `&#x6a;avascript:` payloads.
+#[cfg(not(feature = "html5-sanitizer"))]
+fn decode_html_entities_for_scheme(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';').filter(|&i| i <= 12) {
+            let ent = &after[..semi];
+            let decoded_ch =
+                if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
+                    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                } else if let Some(dec) = ent.strip_prefix('#') {
+                    dec.parse::<u32>().ok().and_then(char::from_u32)
+                } else if ent.eq_ignore_ascii_case("colon") {
+                    Some(':')
+                } else if ent.eq_ignore_ascii_case("tab") || ent.eq_ignore_ascii_case("newline") {
+                    Some(' ')
+                } else {
+                    None
+                };
+            if let Some(ch) = decoded_ch {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Remove dangerous elements, event handlers, obfuscated URI schemes, and CSS script vectors
+/// from an upstream HTML fragment.
 ///
-/// Case-insensitive and dependency-free. Removes:
-/// - `<script ...>...</script>` blocks (unterminated ones drop the remainder),
-/// - `<iframe ...>...</iframe>` blocks,
-/// - stray `</script>` / `</iframe>` closing tags,
-/// - inline `on*` event-handler attributes (`onclick`, `onerror`, ...),
-/// - `javascript:` URL schemes (both in attributes and in text).
-///
-/// This is deliberately conservative defense-in-depth for untrusted upstream
-/// fragments, **not** a full HTML sanitizer: unknown/unusual markup is left
-/// intact. Callers should still serve a strict Content-Security-Policy.
+/// When the `html5-sanitizer` feature is enabled, delegates to the `html5ever`-backed
+/// [`yav_build::sanitize_html5`] parser for browser-grade tree normalization and allowlisting.
+/// Otherwise applies the hardened zero-dependency sanitizer. Pair with a strict CSP in production.
 pub fn sanitize_upstream_fragment(fragment: &str) -> String {
-    let cleaned = yav_core::sanitize_html_strict(fragment);
-    strip_javascript_scheme(&cleaned)
+    #[cfg(feature = "html5-sanitizer")]
+    {
+        yav_build::sanitize_html5(fragment)
+    }
+    #[cfg(not(feature = "html5-sanitizer"))]
+    {
+        let mut current = yav_core::sanitize_html_strict(fragment);
+        // Strip additional active/embedding tags not covered by sanitize_html_strict.
+        for tag in ["svg", "math", "form", "base", "meta", "link", "style"] {
+            let open = format!("<{tag}");
+            let close = format!("</{tag}>");
+            while let Some(start) = find_ci(&current, &open, 0) {
+                let after_open = &current[start + open.len()..];
+                let valid_boundary = after_open
+                    .as_bytes()
+                    .first()
+                    .is_none_or(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/');
+                if !valid_boundary {
+                    break;
+                }
+                if matches!(tag, "base" | "meta" | "link") {
+                    let end = current[start..]
+                        .find('>')
+                        .map(|i| start + i + 1)
+                        .unwrap_or(current.len());
+                    current.replace_range(start..end, "");
+                } else if let Some(end_rel) = find_ci(&current, &close, start) {
+                    current.replace_range(start..end_rel + close.len(), "");
+                } else if let Some(gt_rel) = current[start..].find('>') {
+                    current.replace_range(start..start + gt_rel + 1, "");
+                } else {
+                    current.truncate(start);
+                    break;
+                }
+            }
+        }
+        let decoded_check = decode_html_entities_for_scheme(&current);
+        let compact: String = decoded_check
+            .chars()
+            .filter(|c| !c.is_control() && !c.is_whitespace())
+            .collect();
+        if find_ci(&compact, "javascript:", 0).is_some()
+            || find_ci(&compact, "vbscript:", 0).is_some()
+            || find_ci(&compact, "data:text/html", 0).is_some()
+            || find_ci(&compact, "expression(", 0).is_some()
+        {
+            current = strip_javascript_scheme(&current);
+            for pat in [
+                "vbscript:",
+                "data:text/html",
+                "srcdoc",
+                "formaction",
+                "expression(",
+            ] {
+                let mut out = String::with_capacity(current.len());
+                let mut cursor = 0;
+                while let Some(i) = find_ci(&current, pat, cursor) {
+                    out.push_str(&current[cursor..i]);
+                    cursor = i + pat.len();
+                }
+                out.push_str(&current[cursor..]);
+                current = out;
+            }
+            // If entity-encoded javascript: remained, drop the dangerous entity payload too.
+            if find_ci(&compact, "javascript:", 0).is_some() {
+                let normalized = decode_html_entities_for_scheme(&current);
+                current = strip_javascript_scheme(&normalized);
+            }
+        }
+        current
+    }
 }
 
 /// One slot to resolve in a parallel federation request.
@@ -641,7 +742,8 @@ impl FederationGateway {
         let fetches = slots
             .iter()
             .map(|slot| self.fetch_fragment(&slot.upstream_path, slot.timeout_secs));
-        let fragments = futures_util::future::join_all(fetches).await;
+        let max_concurrency = slots.len().clamp(1, 16);
+        let fragments = crate::concurrency::all_bounded(fetches, max_concurrency).await;
 
         let mut out = parent_shell.to_string();
         for (slot, fragment) in slots.iter().zip(fragments) {
@@ -904,6 +1006,8 @@ mod tests {
         assert!(!lower.contains("<script"));
         assert!(!lower.contains("onclick"));
         assert!(!lower.contains("onerror"));
+        assert!(!lower.contains("href=\"javascript:"));
+        #[cfg(not(feature = "html5-sanitizer"))]
         assert!(!lower.contains("javascript:"));
         assert!(!lower.contains("alert(1)"));
         assert!(!lower.contains("alert(2)"));

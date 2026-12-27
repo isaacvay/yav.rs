@@ -1,0 +1,45 @@
+# Yav.rs
+
+> A Rust-first full-stack web framework (SSR, file-system routing, Zero-JS by default with opt-in declarative micro-actions, built-in security, Tailwind CSS without Node.js). Current workspace version: 0.3.0.
+
+## Quick Start
+
+```bash
+yav new my-app --template minimal --check
+cd my-app
+yav dev
+```
+
+Templates: `minimal`, `saas`, `ai-rag`, `docs`.
+
+## Core Rules for Coding Agents
+
+1. Read `skills/yav/SKILL.md` before editing a Yav application.
+2. Run `yav guide` (or `yav guide <topic>`) for offline docs embedded in the CLI binary:
+   - Topics: `overview`, `routing`, `server`, `ui`, `security`, `testing`, `cli`, `integrations`.
+3. Use `yav --json check`, `yav --json routes`, `yav --json doctor`, or `yav --json rewrite --pass all --check` for structured machine-readable diagnostics.
+4. Use `yav check --affected` / `yav test --affected` to scope checks to impacted crates and routes.
+5. Never disable CSRF (`CsrfConfig::disabled()`), add external CDN `<script>`/`<link>` tags under strict default CSP, or use deprecated `document.execCommand`.
+6. Use `yav_core::escape_html` / `escape_attribute` / `escape_url` and typed domain wrappers (`yav_core::refined::{NonEmptyString, Slug, EmailAddr, SafeRelativePath, BoundedI64, Percentage}`).
+7. Test infrastructure resilience deterministically with `yav_server::sim::{SimClock, SimRng, SimFs, FaultPlan, FaultInjectingDatabase}` and state invariants with `yav_server::verify::{explore_bounded, check_random_sequences}`.
+
+## Workspace Crates
+
+- `crates/yav` — facade crate re-exporting core, router, server, macros, ui, icons, build.
+- `crates/yav-core` — `Node`/`Element` SSR renderer, escaping, i18n, signals, state machine, refined domain types.
+- `crates/yav-macros` — `rsx!`, `#[component]`, `#[server]`, `auto_routes!`, `#[derive(Model)]`, `#[derive(ApiSchema)]`.
+- `crates/yav-router` — file-system router & single-pass Radix Trie matcher.
+- `crates/yav-server` — `YavApp`, middleware (CSRF, CSP nonces, HSTS), sessions, auth/JWT/Passkeys, PPR, SSE/WS, Studio, async adapters, simulation, verification, structured concurrency.
+- `crates/yav-ui` — UI component library with additive feature groups (`core`, `forms`, `data`, `charts`, `editors`, `saas`, `experimental-3d`, `full`).
+- `crates/yav-icons` — compiled SVG icon families (`classic`, `minimal`, `system`).
+- `crates/yav-build` — `package.yavml`, Tailwind CSS v3/v4 standalone runner with SHA-256 pinning, asset pipeline, hardened bounded cache, optional `ammonia`/`tantivy`/`markdown`/`a11y`.
+- `crates/yav-cli` — `yav` binary (`new`, `dev`, `build`, `check`, `test`, `routes`, `doctor`, `guide`, `rewrite`, `codegen`, `export`, `preview`, `lsp`, `update`).
+
+## Key Documentation
+
+- `docs/getting-started.md`
+- `docs/routing.md`
+- `docs/security.md`
+- `docs/opt-in-integrations.md`
+- `docs/cli.md`
+- `docs/benchmarks.md`

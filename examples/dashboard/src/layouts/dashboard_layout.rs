@@ -45,7 +45,6 @@ pub fn DashboardLayout(props: DashboardLayoutProps) -> Node {
     };
 
     let anti_fouc = r#"(function(){var t=localStorage.getItem('theme');if(t==='dark'||(!t&&window.matchMedia('(prefers-color-scheme: dark)').matches)){document.documentElement.classList.add('dark')}else{document.documentElement.classList.remove('dark')}document.addEventListener('click',function(e){var btn=e.target.closest&&e.target.closest('[data-dashboard-theme-toggle]');if(btn){var d=document.documentElement.classList.toggle('dark');localStorage.setItem('theme',d?'dark':'light');}});})();"#;
-    let tailwind_config = r#"tailwind.config={darkMode:'class',theme:{extend:{fontFamily:{sans:['Inter','system-ui','sans-serif']},colors:{brand:{50:'#fff7ed',100:'#ffedd5',500:'#f97316',600:'#ea580c',700:'#c2410c'}}}}};"#;
 
     rsx! {
         <html lang="en" class="h-full">
@@ -54,11 +53,6 @@ pub fn DashboardLayout(props: DashboardLayoutProps) -> Node {
                 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
                 <title>"Yav SaaS Platform — Rust-first Web Framework"</title>
                 <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-                <link rel="preconnect" href="https://fonts.googleapis.com" />
-                <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="" />
-                <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet" />
-                <script src="https://cdn.tailwindcss.com"></script>
-                <script>{Node::raw(tailwind_config)}</script>
                 <link rel="stylesheet" href="/styles.css" />
                 <script>{Node::raw(anti_fouc)}</script>
             </head>

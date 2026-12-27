@@ -19,10 +19,12 @@ pub mod escape;
 pub mod i18n;
 pub mod local_first;
 mod node;
+pub mod refined;
 mod render;
 pub mod signals;
 pub mod state_machine;
 pub mod theme;
+pub mod url_util;
 pub mod wasm;
 
 #[cfg(feature = "i18n-advanced")]
@@ -37,10 +39,12 @@ pub use escape::*;
 pub use i18n::*;
 pub use local_first::*;
 pub use node::*;
+pub use refined::*;
 pub use render::*;
 pub use signals::*;
 pub use state_machine::*;
 pub use theme::*;
+pub use url_util::*;
 pub use wasm::*;
 
 /// Convenience prelude for common imports
@@ -52,9 +56,11 @@ pub mod prelude {
     pub use crate::i18n::*;
     pub use crate::local_first::*;
     pub use crate::node::*;
+    pub use crate::refined::*;
     pub use crate::render::*;
     pub use crate::signals::*;
     pub use crate::state_machine::*;
     pub use crate::theme::*;
+    pub use crate::url_util::*;
     pub use crate::wasm::*;
 }

@@ -281,17 +281,24 @@ impl LeaderElector {
 
 static LOCK_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn csprng_hex_lock(byte_len: usize) -> String {
+fn try_csprng_hex_lock(byte_len: usize) -> Result<String, String> {
     let mut bytes = vec![0u8; byte_len.max(16)];
-    if getrandom::getrandom(&mut bytes).is_err() {
-        panic!("FATAL: OS CSPRNG getrandom failed while generating distributed lock token");
-    }
+    getrandom::getrandom(&mut bytes).map_err(|_| {
+        "OS CSPRNG getrandom failed while generating distributed lock token".to_string()
+    })?;
     let mut hex = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         use std::fmt::Write;
         let _ = write!(&mut hex, "{b:02x}");
     }
-    hex
+    Ok(hex)
+}
+
+fn csprng_hex_lock(byte_len: usize) -> String {
+    match try_csprng_hex_lock(byte_len) {
+        Ok(token) => token,
+        Err(err) => panic!("FATAL: {err}"),
+    }
 }
 
 #[cfg(test)]

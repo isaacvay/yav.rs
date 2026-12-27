@@ -235,6 +235,280 @@ impl WsChannels {
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Pure-Rust RFC 6455 WebSocket Handshake, Framing & Phoenix-Style Presence
+// ─────────────────────────────────────────────────────────────────────────────
+
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+/// Maximum decoded incoming WebSocket frame size (1 MiB) to guard against OOM DoS.
+pub const MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Pure-Rust FIPS 180-4 SHA-1 used exclusively for RFC 6455 `Sec-WebSocket-Accept` handshake.
+#[must_use]
+pub fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    out[0..4].copy_from_slice(&h0.to_be_bytes());
+    out[4..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..12].copy_from_slice(&h2.to_be_bytes());
+    out[12..16].copy_from_slice(&h3.to_be_bytes());
+    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    out
+}
+
+/// Compute the RFC 6455 `Sec-WebSocket-Accept` header value from `Sec-WebSocket-Key`.
+#[must_use]
+pub fn compute_ws_accept(sec_websocket_key: &str) -> String {
+    use base64::Engine;
+    let combined = format!("{}{}", sec_websocket_key.trim(), WS_GUID);
+    let hash = sha1_digest(combined.as_bytes());
+    base64::engine::general_purpose::STANDARD.encode(hash)
+}
+
+/// RFC 6455 frame opcodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WsOpcode {
+    Text = 0x1,
+    Binary = 0x2,
+    Close = 0x8,
+    Ping = 0x9,
+    Pong = 0xA,
+}
+
+/// A decoded RFC 6455 WebSocket frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsFrame {
+    pub opcode: WsOpcode,
+    pub payload: Vec<u8>,
+}
+
+/// Encode an unmasked server-to-client RFC 6455 frame.
+#[must_use]
+pub fn encode_ws_frame(opcode: WsOpcode, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 10);
+    out.push(0x80 | (opcode as u8));
+    let len = payload.len();
+    if len < 126 {
+        out.push(len as u8);
+    } else if len <= u16::MAX as usize {
+        out.push(126);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        out.push(127);
+        out.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Decode one RFC 6455 frame from a slice, returning `(frame, bytes_consumed)`.
+/// Enforces [`MAX_WS_FRAME_BYTES`] and unmasks client-masked payloads.
+pub fn decode_ws_frame(buf: &[u8]) -> Result<Option<(WsFrame, usize)>, &'static str> {
+    if buf.len() < 2 {
+        return Ok(None);
+    }
+    let opcode = match buf[0] & 0x0F {
+        0x1 => WsOpcode::Text,
+        0x2 => WsOpcode::Binary,
+        0x8 => WsOpcode::Close,
+        0x9 => WsOpcode::Ping,
+        0xA => WsOpcode::Pong,
+        _ => return Err("Unsupported WebSocket opcode"),
+    };
+    let masked = (buf[1] & 0x80) != 0;
+    let len_code = (buf[1] & 0x7F) as usize;
+    let mut pos = 2usize;
+    let payload_len = if len_code < 126 {
+        len_code
+    } else if len_code == 126 {
+        if buf.len() < pos + 2 {
+            return Ok(None);
+        }
+        let v = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
+        pos += 2;
+        v
+    } else {
+        if buf.len() < pos + 8 {
+            return Ok(None);
+        }
+        let v = u64::from_be_bytes([
+            buf[pos],
+            buf[pos + 1],
+            buf[pos + 2],
+            buf[pos + 3],
+            buf[pos + 4],
+            buf[pos + 5],
+            buf[pos + 6],
+            buf[pos + 7],
+        ]);
+        pos += 8;
+        if v > MAX_WS_FRAME_BYTES as u64 {
+            return Err("WebSocket frame exceeds MAX_WS_FRAME_BYTES");
+        }
+        v as usize
+    };
+    if payload_len > MAX_WS_FRAME_BYTES {
+        return Err("WebSocket frame exceeds MAX_WS_FRAME_BYTES");
+    }
+    let mask = if masked {
+        if buf.len() < pos + 4 {
+            return Ok(None);
+        }
+        let m = [buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]];
+        pos += 4;
+        Some(m)
+    } else {
+        None
+    };
+    if buf.len() < pos + payload_len {
+        return Ok(None);
+    }
+    let mut payload = buf[pos..pos + payload_len].to_vec();
+    if let Some(m) = mask {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= m[i & 3];
+        }
+    }
+    Ok(Some((WsFrame { opcode, payload }, pos + payload_len)))
+}
+
+/// Build an RFC 6455 HTTP `101 Switching Protocols` upgrade response after validating
+/// Origin/Bearer headers via [`validate_ws_handshake`].
+pub fn build_ws_upgrade_response(
+    headers: &axum::http::HeaderMap,
+    allowed_origins: &[&str],
+    expected_bearer: Option<&str>,
+) -> Result<axum::response::Response, axum::http::StatusCode> {
+    validate_ws_handshake(headers, allowed_origins, expected_bearer)
+        .map_err(|_| axum::http::StatusCode::FORBIDDEN)?;
+    let key = headers
+        .get("sec-websocket-key")
+        .and_then(|v| v.to_str().ok())
+        .ok_or(axum::http::StatusCode::BAD_REQUEST)?;
+    let accept = compute_ws_accept(key);
+    axum::response::Response::builder()
+        .status(axum::http::StatusCode::SWITCHING_PROTOCOLS)
+        .header(axum::http::header::UPGRADE, "websocket")
+        .header(axum::http::header::CONNECTION, "Upgrade")
+        .header("sec-websocket-accept", accept)
+        .body(axum::body::Body::empty())
+        .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+type PresenceTopics = HashMap<String, HashMap<String, HashMap<String, serde_json::Value>>>;
+
+/// Phoenix-Presence-style active session tracker keyed by `(topic, user_id, conn_id)`.
+#[derive(Clone, Debug, Default)]
+pub struct WsPresence {
+    topics: Arc<RwLock<PresenceTopics>>,
+}
+
+impl WsPresence {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn track(&self, topic: &str, user_id: &str, conn_id: &str, meta: serde_json::Value) {
+        let mut guard = self.topics.write().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(topic.to_string())
+            .or_default()
+            .entry(user_id.to_string())
+            .or_default()
+            .insert(conn_id.to_string(), meta);
+    }
+
+    pub fn untrack(&self, topic: &str, user_id: &str, conn_id: &str) {
+        let mut guard = self.topics.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(users) = guard.get_mut(topic) {
+            if let Some(conns) = users.get_mut(user_id) {
+                conns.remove(conn_id);
+                if conns.is_empty() {
+                    users.remove(user_id);
+                }
+            }
+            if users.is_empty() {
+                guard.remove(topic);
+            }
+        }
+    }
+
+    /// Return all online user IDs and their active tab metadata for `topic`.
+    #[must_use]
+    pub fn list(&self, topic: &str) -> HashMap<String, Vec<serde_json::Value>> {
+        let guard = self.topics.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(topic)
+            .map(|users| {
+                users
+                    .iter()
+                    .map(|(uid, conns)| (uid.clone(), conns.values().cloned().collect()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn online_count(&self, topic: &str) -> usize {
+        let guard = self.topics.read().unwrap_or_else(|e| e.into_inner());
+        guard.get(topic).map(HashMap::len).unwrap_or(0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,5 +580,53 @@ mod tests {
         assert!(validate_ws_handshake(&hdrs, &["https://app.example.com"], Some("s3cr3t")).is_ok());
         assert!(validate_ws_handshake(&hdrs, &["https://evil.example"], Some("s3cr3t")).is_err());
         assert!(validate_ws_handshake(&hdrs, &["https://app.example.com"], Some("wrong")).is_err());
+    }
+
+    #[test]
+    fn test_rfc6455_ws_accept_and_frame_roundtrip() {
+        // Official RFC 6455 Section 4.2.2 test vector
+        assert_eq!(
+            compute_ws_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+
+        let frame = encode_ws_frame(WsOpcode::Text, b"hello yav");
+        let (decoded, consumed) = decode_ws_frame(&frame).unwrap().unwrap();
+        assert_eq!(consumed, frame.len());
+        assert_eq!(decoded.opcode, WsOpcode::Text);
+        assert_eq!(decoded.payload, b"hello yav");
+
+        // Masked client -> server frame
+        let mask = [0x37u8, 0xfa, 0x21, 0x3d];
+        let mut masked = vec![0x81, 0x80 | 5];
+        masked.extend_from_slice(&mask);
+        for (i, &b) in b"Hello".iter().enumerate() {
+            masked.push(b ^ mask[i & 3]);
+        }
+        let (unmasked, _) = decode_ws_frame(&masked).unwrap().unwrap();
+        assert_eq!(unmasked.payload, b"Hello");
+    }
+
+    #[test]
+    fn test_ws_presence_tracking() {
+        let presence = WsPresence::new();
+        presence.track(
+            "room:1",
+            "alice",
+            "tab-a",
+            serde_json::json!({"device": "desktop"}),
+        );
+        presence.track(
+            "room:1",
+            "alice",
+            "tab-b",
+            serde_json::json!({"device": "mobile"}),
+        );
+        assert_eq!(presence.online_count("room:1"), 1);
+        assert_eq!(presence.list("room:1")["alice"].len(), 2);
+        presence.untrack("room:1", "alice", "tab-a");
+        assert_eq!(presence.list("room:1")["alice"].len(), 1);
+        presence.untrack("room:1", "alice", "tab-b");
+        assert_eq!(presence.online_count("room:1"), 0);
     }
 }

@@ -173,12 +173,37 @@ fn detect_ancestors(routes_dir: &Path, rel_file: &Path, candidates: &[&str]) -> 
 
 /// Execute `yav routes`.
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    println!("\n  \x1b[1;38;2;224;89;47m//\x1b[0m \x1b[1myav routes\x1b[0m \x1b[90m— File-System Route Table\x1b[0m\n");
     let routes_dir = Path::new("src").join("routes");
     let rows = inspect_routes(&routes_dir);
 
+    if crate::output::is_json_mode() {
+        let json_rows: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "methods": r.methods,
+                    "pattern": r.pattern,
+                    "file": r.file,
+                    "layouts": r.layouts,
+                    "middlewares": r.middlewares,
+                })
+            })
+            .collect();
+        return crate::output::print_json(&serde_json::json!({ "routes": json_rows }));
+    }
+
+    println!(
+        "\n  {} {} {}\n",
+        crate::output::style("1;38;2;224;89;47", "//"),
+        crate::output::style("1", "yav routes"),
+        crate::output::style("90", "— File-System Route Table")
+    );
+
     if rows.is_empty() {
-        println!("  \x1b[90mNo file-system routes found in src/routes/.\x1b[0m\n");
+        println!(
+            "  {}\n",
+            crate::output::style("90", "No file-system routes found in src/routes/.")
+        );
         return Ok(());
     }
 

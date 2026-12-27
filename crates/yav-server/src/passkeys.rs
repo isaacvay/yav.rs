@@ -821,7 +821,7 @@ mod tests {
     /// Build a canonical RFC 8152 COSE_Key for ES256:
     /// {1: 2, 3: -7, -1: 1, -2: x(32), -3: y(32)}.
     fn cose_key(key: &SigningKey) -> Vec<u8> {
-        let sec1 = key.verifying_key().to_encoded_point(false);
+        let sec1 = key.verifying_key().to_sec1_point(false);
         let sec1 = sec1.as_bytes();
         assert_eq!(sec1.len(), 65);
         assert_eq!(sec1[0], 0x04);

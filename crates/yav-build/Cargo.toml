@@ -23,6 +23,8 @@ toml.workspace = true
 tracing.workspace = true
 
 scraper = { workspace = true, optional = true }
+ammonia = { workspace = true, optional = true }
+tantivy = { workspace = true, optional = true }
 pulldown-cmark = { workspace = true, optional = true }
 syntect = { workspace = true, optional = true }
 
@@ -32,4 +34,6 @@ insta.workspace = true
 [features]
 default = []
 a11y = ["dep:scraper"]
+ammonia = ["dep:ammonia"]
+tantivy-search = ["dep:tantivy"]
 markdown = ["dep:pulldown-cmark", "dep:syntect"]

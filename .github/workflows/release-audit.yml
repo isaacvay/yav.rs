@@ -1,0 +1,106 @@
+name: Release Audit & Checksums
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-cli:
+    name: Build CLI (${{ matrix.artifact }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            bin: yav
+            artifact: yav-linux-x86_64
+          - os: macos-latest
+            bin: yav
+            artifact: yav-macos-arm64
+          - os: windows-latest
+            bin: yav.exe
+            artifact: yav-windows-x86_64.exe
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release CLI binary
+        run: cargo build --release -p yav-cli --locked
+
+      - name: Stage release artifact
+        shell: bash
+        run: |
+          mkdir -p staged-cli
+          cp "target/release/${{ matrix.bin }}" "staged-cli/${{ matrix.artifact }}"
+
+      - name: Upload staged binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.artifact }}
+          path: staged-cli/${{ matrix.artifact }}
+
+  audit-bundle:
+    name: Generate SHA256SUMS, api-diff, and UPGRADE checklist
+    needs: build-cli
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download staged CLI binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          chmod +x release-artifacts/yav-linux-x86_64 release-artifacts/yav-macos-arm64
+          (cd release-artifacts && sha256sum yav-* > SHA256SUMS.txt)
+
+      - name: Generate api-diff.txt and UPGRADE.md summary
+        shell: bash
+        run: |
+          PREV_TAG="$(git tag --sort=-v:refname | sed -n '2p')"
+          if [ -n "$PREV_TAG" ]; then
+            git diff --stat "$PREV_TAG"..HEAD -- 'crates/*/src/**/*.rs' > release-artifacts/api-diff.txt
+            {
+              echo "# Upgrade Notes (${PREV_TAG} -> HEAD)"
+              echo ""
+              echo "Run the idempotent audit before bumping:"
+              echo ""
+              echo '```bash'
+              echo "yav --json rewrite --pass all --check"
+              echo "yav --json check --affected"
+              echo '```'
+              echo ""
+              echo "## Changed source modules"
+              echo '```text'
+              cat release-artifacts/api-diff.txt
+              echo '```'
+            } > release-artifacts/UPGRADE.md
+          else
+            echo "Initial release (no previous tag)." > release-artifacts/api-diff.txt
+            echo "# Upgrade Notes" > release-artifacts/UPGRADE.md
+          fi
+
+      - name: Verify idempotent codemod audit passes
+        run: ./release-artifacts/yav-linux-x86_64 --json rewrite --pass no-cdn-csp --check
+
+      - name: Upload release audit artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: yav-release-audit
+          path: release-artifacts/

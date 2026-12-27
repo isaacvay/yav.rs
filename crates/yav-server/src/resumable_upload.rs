@@ -349,7 +349,7 @@ pub struct UploadProgress {
 impl ChunkedUploader {
     /// Get detailed progress for a specific upload session.
     pub fn get_progress(&self, session_id: &str) -> Option<UploadProgress> {
-        let sessions = self.sessions.read().unwrap();
+        let sessions = self.sessions.read().unwrap_or_else(|e| e.into_inner());
         let sess = sessions.get(session_id)?;
         let filename = sess.metadata.get("filename").cloned().unwrap_or_default();
         let percent = sess.progress_pct();
@@ -382,7 +382,7 @@ impl ChunkedUploader {
 
     /// Get progress for all active sessions.
     pub fn all_progress(&self) -> Vec<UploadProgress> {
-        let sessions = self.sessions.read().unwrap();
+        let sessions = self.sessions.read().unwrap_or_else(|e| e.into_inner());
         sessions
             .keys()
             .filter_map(|id| {

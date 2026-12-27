@@ -53,3 +53,9 @@ migrations/.yav_migrations.json
 crates/yav-icons/lucide/
 crates/yav-icons/mynaui-icons-main/
 crates/yav-icons/phosphor-icons/
+
+# Playwright E2E and cargo-fuzz generated outputs
+e2e/test-results/
+e2e/playwright-report/
+fuzz/corpus/
+fuzz/artifacts/

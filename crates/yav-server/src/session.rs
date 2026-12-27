@@ -16,6 +16,32 @@ use std::{
 /// which is far safer than signing cookies with an empty or predictable key.
 static EPHEMERAL_SECRET: OnceLock<Vec<u8>> = OnceLock::new();
 
+/// Validate runtime session secret configuration and OS CSPRNG availability
+/// at startup (returns `Err` instead of panicking inside request handlers).
+pub fn try_validate_runtime_secrets() -> Result<(), String> {
+    if let Ok(s) = std::env::var("SESSION_SECRET").or_else(|_| std::env::var("YAV_SECRET")) {
+        if !s.is_empty() {
+            if s.len() < 32 {
+                tracing::warn!(
+                    "SESSION_SECRET is shorter than 32 bytes ({} bytes); use at least 32 random bytes.",
+                    s.len()
+                );
+            }
+            return Ok(());
+        }
+    }
+    if is_production_mode() {
+        let mut probe = [0u8; 32];
+        getrandom::getrandom(&mut probe).map_err(|err| {
+            format!(
+                "SESSION_SECRET must be set (>= 32 bytes) when OS CSPRNG is unavailable in production mode: {err}"
+            )
+        })?;
+        EPHEMERAL_SECRET.get_or_init(|| probe.to_vec());
+    }
+    Ok(())
+}
+
 /// Single source of truth for the session secret used by middleware, extractors,
 /// flash cookies, and CSRF helpers. Never returns an empty key or the well-known
 /// development constant in production.

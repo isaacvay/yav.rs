@@ -6,12 +6,6 @@
 use std::{fs, path::Path};
 use yav_build::PackageYav;
 
-/// Generates static sitemap.xml and robots.txt into `[build].public_dir` (default `public/`).
-#[allow(dead_code)]
-pub fn run(base_url: &str) -> Result<(), Box<dyn std::error::Error>> {
-    run_with_options(base_url, false)
-}
-
 /// Generates static sitemap.xml and robots.txt, preserving existing `robots.txt` unless `force` is set.
 pub fn run_with_options(base_url: &str, force: bool) -> Result<(), Box<dyn std::error::Error>> {
     let base = base_url.trim_end_matches('/');

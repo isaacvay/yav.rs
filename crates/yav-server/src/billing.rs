@@ -146,11 +146,17 @@ impl Money {
             return Vec::new();
         }
         let total = total_ratio as i128;
+        let q = self.amount_minor / total;
+        let rem = self.amount_minor % total;
         let mut remainder = self.amount_minor;
         let mut shares: Vec<i128> = ratios
             .iter()
             .map(|&r| {
-                let share = (self.amount_minor * (r as i128)) / total;
+                let ri = r as i128;
+                // Overflow-free proportional share: (q * total + rem) * ri / total = q * ri + (rem * ri) / total
+                let share = q
+                    .saturating_mul(ri)
+                    .saturating_add(rem.saturating_mul(ri) / total);
                 remainder -= share;
                 share
             })

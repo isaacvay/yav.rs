@@ -85,10 +85,15 @@ fn fast_pseudo_rand_f64() -> f64 {
     val.clamp(0.0001, 1.0)
 }
 
-/// In-memory L1 cache store with capacity limit.
+type LruStoreInner<T> = (
+    std::collections::VecDeque<String>,
+    HashMap<String, CacheItem<T>>,
+);
+
+/// In-memory L1 cache store with bounded capacity and LRU eviction.
 #[derive(Debug, Clone)]
 pub struct MemoryL1Store<T> {
-    items: Arc<RwLock<HashMap<String, CacheItem<T>>>>,
+    items: Arc<RwLock<LruStoreInner<T>>>,
     max_capacity: usize,
 }
 
@@ -96,43 +101,57 @@ impl<T: Clone> MemoryL1Store<T> {
     #[must_use]
     pub fn new(max_capacity: usize) -> Self {
         Self {
-            items: Arc::new(RwLock::new(HashMap::new())),
+            items: Arc::new(RwLock::new((
+                std::collections::VecDeque::new(),
+                HashMap::new(),
+            ))),
             max_capacity: max_capacity.max(16),
         }
     }
 
     pub fn get(&self, key: &str) -> Option<CacheItem<T>> {
-        let lock = self.items.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(item) = lock.get(key) {
-            if !item.is_expired() {
-                return Some(item.clone());
-            }
+        let mut lock = self.items.write().unwrap_or_else(|e| e.into_inner());
+        let item = lock.1.get(key).cloned()?;
+        if !item.is_expired() {
+            lock.0.retain(|k| k != key);
+            lock.0.push_back(key.to_string());
+            return Some(item);
         }
+        lock.1.remove(key);
+        lock.0.retain(|k| k != key);
         None
     }
 
     pub fn put(&self, key: impl Into<String>, item: CacheItem<T>) {
+        let k = key.into();
         let mut lock = self.items.write().unwrap_or_else(|e| e.into_inner());
-        if lock.len() >= self.max_capacity {
-            // Evict expired entries or arbitrary key
-            lock.retain(|_, v| !v.is_expired());
-            if lock.len() >= self.max_capacity {
-                if let Some(first_key) = lock.keys().next().cloned() {
-                    lock.remove(&first_key);
+        if !lock.1.contains_key(&k) && lock.1.len() >= self.max_capacity {
+            let (queue, map) = &mut *lock;
+            map.retain(|_, v| !v.is_expired());
+            queue.retain(|existing| map.contains_key(existing));
+            while map.len() >= self.max_capacity {
+                if let Some(oldest) = queue.pop_front() {
+                    map.remove(&oldest);
+                } else {
+                    break;
                 }
             }
         }
-        lock.insert(key.into(), item);
+        lock.0.retain(|existing| existing != &k);
+        lock.0.push_back(k.clone());
+        lock.1.insert(k, item);
     }
 
     pub fn delete(&self, key: &str) -> bool {
         let mut lock = self.items.write().unwrap_or_else(|e| e.into_inner());
-        lock.remove(key).is_some()
+        lock.0.retain(|k| k != key);
+        lock.1.remove(key).is_some()
     }
 
     pub fn clear(&self) {
         let mut lock = self.items.write().unwrap_or_else(|e| e.into_inner());
-        lock.clear();
+        lock.0.clear();
+        lock.1.clear();
     }
 }
 

@@ -16,3 +16,16 @@ categories = ["gui", "web-programming"]
 yav-core.workspace = true
 yav-icons = { workspace = true, features = ["classic"] }
 serde_json.workspace = true
+
+[features]
+# Additive feature groups allowing downstream apps to opt into families while
+# keeping `default = ["full"]` 100% backwards-compatible.
+default = ["full"]
+core = []
+forms = ["core"]
+data = ["core"]
+charts = ["core"]
+editors = ["core"]
+saas = ["core", "forms", "data"]
+experimental-3d = ["core"]
+full = ["core", "forms", "data", "charts", "editors", "saas", "experimental-3d"]

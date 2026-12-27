@@ -51,7 +51,7 @@ anyway. If you are coming from Next.js or Remix, the routing and component
 model will look familiar, but `node_modules` will not appear in your project.
 
 The difference is easier to see side by side. This is a rough map, not a
-benchmark, and the JS ecosystem is far more mature than a 0.2.x Rust project:
+benchmark, and the JS ecosystem is far more mature than a 0.3.0 Rust project:
 
 | | Bare Axum | Typical JS full-stack | Yav |
 |---|---|---|---|
@@ -94,13 +94,13 @@ Everything else in this README is detail on one of those five boxes.
 
 ## Before you start
 
-This is **0.2.x**. Some parts are finished, some are library modules you mount
+This is **0.3.0**. Some parts are finished, some are library modules you mount
 yourself, and some are single-process prototypes whose names oversell them.
 The [documentation](#documentation) describes each module's scope and maturity.
 
 One practical wrinkle: the `0.1.5` archive on crates.io declares
 `rust-version = 1.75`, enables all three icon families and does not expose the
-`full-icons` feature described below. Version `0.2.6` needs **Rust 1.94** and
+`full-icons` feature described below. Version `0.3.0` needs **Rust 1.94** and
 enables only the Classic family by default; use `full-icons` to restore the
 whole catalog.
 

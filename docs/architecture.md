@@ -453,6 +453,19 @@ In-memory broadcast channel allowing async server events, background tasks, or p
   - Native mobile WebView bridge (`mobile/`).
   - High-performance Terminal UI (TUI) runner using Ratatui (`src/bin/tui.rs`).
 
+### 61. v0.3.0 Reliability, Verification & Developer Experience Modules
+- **Refined Domain Types (`yav-core::refined`)**: `NonEmptyString`, `Slug`, `EmailAddr`, `Percentage`, `BoundedI64`, and `SafeRelativePath`, bridged into `FormData::parse_refined`.
+- **Auto-Tracked Reactive Graph (`yav-core::signals`)**: `TrackedSignal` and `create_effect` with automatic dependency tracking.
+- **Hardened Local Cache (`yav-build::cache_store`)**: Unified `YAV_CACHE_DIR` / `YAV_CACHE_MAX_GB`, atomic `create_new` writes, symlink-refusing reads/hashes (`sha256_file_hex`), constant-time SHA-256 verification, and oldest-first pruning — wired into `TailwindManager` (streaming download) and `/_yav/image` disk caching.
+- **Online Ecosystem Integrations (`yav-build` & `yav-server`)**: `html_sanitizer` (`ammonia`), `tantivy_search` (`tantivy`), `redis_fred` (`fred`), `passkeys_webauthn` (`webauthn-rs`), lossy `webp` & `avif` (`ravif`) encoding, `resvg` SVG rasterization & `ab_glyph` TTF text rendering in `og.rs`.
+- **Structured Concurrency (`yav-server::concurrency`)**: `all_bounded`, `try_all_bounded`, `race_ok`, and `with_timeout`, used by `FederationGateway::fetch_and_stitch_slots` and `PprPage::render_complete`.
+- **Deterministic Simulation & Bounded Verification (`yav-server::sim`, `yav-server::verify`)**: `SimClock`, `SimRng`, `SimFs`, fault-injecting adapters, `explore_bounded`, and counterexample shrinking.
+- **Yav Studio (`yav-server::studio`)**: Zero-CDN, CSP-nonce-safe LiveDashboard and read-only DB browser with `SlowQueryLog` and mandatory auth guard via `YavApp::studio_protected`.
+- **Async Adapters (`yav-server::async_adapters`)**: Native async database, cache, storage, LLM, mail, and lock traits plus `AsyncJobQueue` (`durable-jobs`) and `spawn_postgres_notify_bridge` (`postgres`).
+- **RFC 9457 Errors (`yav-server::error`)**: `YavError::into_problem_response` and `into_negotiated_response` emitting `application/problem+json` for JSON clients while keeping HTML error pages as the default.
+- **CLI & Editor Tooling (`yav-cli`)**: `yav lsp --tower` (`tower-lsp-server` with completion, hover, and `textDocument/definition`), `yav rewrite --pass` (including `no-cdn-csp`), `yav guide [topic]`, global `--json` output, and `yav check/test --affected --base <ref>`.
+- **Composable `yav-ui` Feature Groups**: `core`, `forms`, `data`, `charts`, `editors`, `saas`, and `experimental-3d` are now gated with `#[cfg(feature = "...")]` (`default = ["full"]`).
+
 
 
 

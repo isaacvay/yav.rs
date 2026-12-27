@@ -5,12 +5,12 @@
 //!
 //! # Note
 //!
-//! For production image optimization (resize, re-encode to WebP/JPEG/PNG), prefer the
-//! [`image_opt`](crate::image_opt) module which uses the `image` crate with full
-//! codec support including Lanczos3 resampling. This module provides a lightweight
-//! fallback for environments where the `image` dependency is not desired.
+//! For production image optimization (resize, re-encode to AVIF/WebP/JPEG/PNG), prefer the
+//! [`image_opt`](crate::image_opt) module which uses the `image` crate (plus optional
+//! `ravif` for pure-Rust AVIF and `webp` for lossy WebP) with Lanczos3 resampling.
 //!
-//! **AVIF encoding is not currently supported.** Use an external tool or crate for AVIF output.
+//! When the `avif` Cargo feature is enabled, [`encode_avif_rgba`] exposes direct
+//! pure-Rust AVIF encoding powered by `ravif` (`rav1e`).
 //!
 //! [`ImagePipeline`] is the public facade chaining the real primitives below
 //! (sniffing → metadata → downsampling → WebP container framing).
@@ -652,6 +652,34 @@ impl ImagePipeline {
             webp,
         })
     }
+}
+
+/// Encode raw RGBA8 pixels directly into an AVIF bitstream using pure-Rust `ravif`
+/// (`feature = "avif"`).
+#[cfg(feature = "avif")]
+pub fn encode_avif_rgba(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    quality: f32,
+    speed: u8,
+) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 || rgba.len() != width * height * 4 {
+        return Err("Invalid RGBA buffer dimensions for AVIF encoding".to_string());
+    }
+    let pixels: Vec<ravif::RGBA8> = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| ravif::RGBA8::new(c[0], c[1], c[2], c[3]))
+        .collect();
+    let img = ravif::Img::new(pixels.as_slice(), width, height);
+    let encoded = ravif::Encoder::new()
+        .with_quality(quality.clamp(1.0, 100.0))
+        .with_speed(speed.clamp(1, 10))
+        .encode_rgba(img)
+        .map_err(|e| format!("AVIF encoding failed: {e}"))?;
+    Ok(encoded.avif_file)
 }
 
 #[cfg(test)]

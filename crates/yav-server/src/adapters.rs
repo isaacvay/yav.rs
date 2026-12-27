@@ -320,15 +320,23 @@ pub struct MemoryStorageAdapter {
 
 impl Default for MemoryStorageAdapter {
     fn default() -> Self {
-        let mut secret = [0u8; 32];
-        if getrandom::getrandom(&mut secret).is_err() {
-            panic!("FATAL: OS CSPRNG getrandom failed while initializing MemoryStorageAdapter");
+        match Self::try_default() {
+            Ok(adapter) => adapter,
+            Err(err) => panic!("FATAL: {err}"),
         }
-        Self::new(&secret, "https://storage.local")
     }
 }
 
 impl MemoryStorageAdapter {
+    /// Fallible default constructor that returns an error if the OS CSPRNG fails.
+    pub fn try_default() -> Result<Self, String> {
+        let mut secret = [0u8; 32];
+        getrandom::getrandom(&mut secret).map_err(|_| {
+            "OS CSPRNG getrandom failed while initializing MemoryStorageAdapter".to_string()
+        })?;
+        Ok(Self::new(&secret, "https://storage.local"))
+    }
+
     pub fn new(secret: &[u8], base_url: &str) -> Self {
         Self {
             storage: ObjectStorage::new(),

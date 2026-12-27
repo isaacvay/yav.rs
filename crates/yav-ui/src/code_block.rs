@@ -568,3 +568,34 @@ fn is_type_name(word: &str) -> bool {
         ),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yav_core::render_to_string;
+
+    #[test]
+    fn test_code_block_renders_and_escapes_html() {
+        let html = render_to_string(
+            &code_block("<script>alert(1)</script>")
+                .language(CodeLanguage::Rust)
+                .title("main.rs")
+                .render(),
+        );
+        assert!(html.contains("main.rs"));
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(html.contains("&lt;"));
+        assert!(html.contains("&gt;"));
+        assert!(html.contains("script"));
+    }
+
+    #[test]
+    fn test_keyword_and_type_classifiers() {
+        assert!(is_keyword("async", CodeLanguage::Rust));
+        assert!(is_keyword("const", CodeLanguage::TypeScript));
+        assert!(is_type_name("String"));
+        assert!(is_type_name("u64"));
+        assert!(!is_type_name("foo"));
+    }
+}

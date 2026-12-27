@@ -1,0 +1,14 @@
+{
+  "name": "yav-rs-e2e",
+  "version": "0.3.0",
+  "private": true,
+  "description": "End-to-end Playwright test suite for Yav.rs SSR, security headers, forms, and client runtime.",
+  "scripts": {
+    "test": "playwright test",
+    "test:headed": "playwright test --headed",
+    "test:report": "playwright show-report"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.56.0"
+  }
+}

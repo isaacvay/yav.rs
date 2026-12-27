@@ -132,12 +132,41 @@ pub struct LiveQueryStreamParams {
     pub channel: String,
 }
 
+/// Authorization hook checked before streaming events from a live-query channel.
+pub type ChannelAuthorizer =
+    Arc<dyn Fn(&axum::http::HeaderMap, &str) -> bool + Send + Sync + 'static>;
+
+/// Axum SSE handler with explicit channel authorization (`403 Forbidden` when denied).
+///
+/// Always prefer this handler over [`live_query_sse_handler`] for private or tenant-scoped channels.
+pub async fn live_query_sse_handler_authorized(
+    manager: LiveQueryManager,
+    headers: axum::http::HeaderMap,
+    channel: String,
+    authorizer: &ChannelAuthorizer,
+) -> Response {
+    if !authorizer(&headers, &channel) {
+        return axum::response::IntoResponse::into_response((
+            axum::http::StatusCode::FORBIDDEN,
+            "Forbidden: unauthorized live-query channel subscription",
+        ));
+    }
+    live_query_sse_handler_inner(manager, channel).await
+}
+
 /// Axum SSE handler streaming live events to connected browsers (`GET /_yav/live?channel=...`).
+///
+/// **Security note**: For non-public channels (e.g. `user:42`, `tenant:*`), wrap with
+/// auth middleware or call [`live_query_sse_handler_authorized`] instead.
 pub async fn live_query_sse_handler(
     State(manager): State<LiveQueryManager>,
     Query(params): Query<LiveQueryStreamParams>,
 ) -> Response {
-    let mut rx = manager.subscribe(&params.channel);
+    live_query_sse_handler_inner(manager, params.channel).await
+}
+
+async fn live_query_sse_handler_inner(manager: LiveQueryManager, channel: String) -> Response {
+    let mut rx = manager.subscribe(&channel);
     let (tx, stream) = sse_channel(32);
 
     tokio::spawn(async move {
@@ -164,6 +193,66 @@ pub async fn live_query_sse_handler(
     });
 
     sse_response(stream)
+}
+
+/// Spawn a background subscriber forwarding messages from a [`crate::redis::RedisPool`]
+/// Pub/Sub topic list into this [`LiveQueryManager`] for multi-node live invalidation.
+///
+/// Messages formatted as JSON [`LiveEvent`] are forwarded directly; plain strings
+/// trigger `LiveEvent::InvalidateTable { table }` when the channel name starts with
+/// `table:` or are dropped if unparseable.
+pub fn spawn_redis_bridge(
+    manager: LiveQueryManager,
+    pool: crate::redis::RedisPool,
+    channels: Vec<String>,
+) -> tokio::task::JoinHandle<Result<(), String>> {
+    tokio::spawn(async move {
+        let refs: Vec<&str> = channels.iter().map(String::as_str).collect();
+        let mut sub = pool.subscribe(&refs).await?;
+        loop {
+            let (ch, payload) = sub.next_message().await?;
+            if let Ok(event) = serde_json::from_str::<LiveEvent>(&payload) {
+                manager.publish(&ch, event);
+            } else if let Some(table) = ch.strip_prefix("table:") {
+                manager.invalidate_table(table);
+            }
+        }
+    })
+}
+
+/// Spawn a background PostgreSQL `LISTEN/NOTIFY` bridge forwarding database
+/// notifications into this [`LiveQueryManager`] across multiple server replicas.
+#[cfg(feature = "postgres")]
+pub fn spawn_postgres_notify_bridge(
+    manager: LiveQueryManager,
+    database_url: String,
+    channels: Vec<String>,
+) -> tokio::task::JoinHandle<Result<(), String>> {
+    tokio::spawn(async move {
+        let mut listener = sqlx::postgres::PgListener::connect(&database_url)
+            .await
+            .map_err(|e| format!("PgListener connect failed: {e}"))?;
+        let refs: Vec<&str> = channels.iter().map(String::as_str).collect();
+        listener
+            .listen_all(refs)
+            .await
+            .map_err(|e| format!("PgListener listen failed: {e}"))?;
+        loop {
+            let notification = listener
+                .recv()
+                .await
+                .map_err(|e| format!("PgListener recv failed: {e}"))?;
+            let ch = notification.channel();
+            let payload = notification.payload();
+            if let Ok(event) = serde_json::from_str::<LiveEvent>(payload) {
+                manager.publish(ch, event);
+            } else if let Some(table) = ch.strip_prefix("table:") {
+                manager.invalidate_table(table);
+            } else if !payload.is_empty() {
+                manager.invalidate_table(payload);
+            }
+        }
+    })
 }
 
 #[cfg(test)]

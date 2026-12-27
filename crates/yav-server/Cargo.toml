@@ -52,6 +52,16 @@ opentelemetry_sdk = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, optional = true }
 object_store = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
+fred = { workspace = true, optional = true }
+ravif = { workspace = true, optional = true }
+webp = { workspace = true, optional = true }
+webauthn-rs = { workspace = true, optional = true }
+resvg = { workspace = true, optional = true }
+ab_glyph = { workspace = true, optional = true }
 
 [dev-dependencies]
 insta.workspace = true
@@ -62,7 +72,9 @@ proptest.workspace = true
 default = []
 sqlite = ["dep:sqlx", "sqlx/sqlite"]
 postgres = ["dep:sqlx", "sqlx/postgres"]
-durable-jobs = ["dep:sqlx", "sqlx/sqlite"]
+durable-jobs = ["durable-jobs-sqlite"]
+durable-jobs-sqlite = ["dep:sqlx", "sqlx/sqlite"]
+durable-jobs-postgres = ["dep:sqlx", "sqlx/postgres"]
 tagged-cache = ["dep:moka"]
 validation = ["dep:garde"]
 schema-codegen = ["dep:schemars", "dep:ts-rs"]
@@ -72,6 +84,15 @@ oauth = ["dep:oauth2"]
 otel-sdk = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp"]
 object-storage = ["dep:object_store"]
 http-llm = ["dep:uuid"]
+redis-tls = ["dep:tokio-rustls", "dep:rustls", "dep:webpki-roots", "dep:rustls-pki-types"]
+redis-fred = ["dep:fred"]
+avif = ["dep:ravif"]
+webp-lossy = ["dep:webp"]
+webauthn = ["dep:webauthn-rs"]
+svg-raster = ["dep:resvg"]
+ttf-fonts = ["dep:ab_glyph"]
+html5-sanitizer = ["yav-build/a11y", "yav-build/ammonia"]
+markdown = ["yav-build/markdown"]
 all-integrations = [
     "sqlite",
     "postgres",
@@ -85,4 +106,13 @@ all-integrations = [
     "otel-sdk",
     "object-storage",
     "http-llm",
+    "redis-tls",
+    "redis-fred",
+    "avif",
+    "webp-lossy",
+    "webauthn",
+    "svg-raster",
+    "ttf-fonts",
+    "html5-sanitizer",
+    "markdown",
 ]

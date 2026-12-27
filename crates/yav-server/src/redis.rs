@@ -10,13 +10,19 @@
 //! - [`RedisDistributedLock`]: Lease lock with atomic token-checked Lua release.
 //! - [`RedisRateLimiter`]: Atomic sliding-window/fixed-window rate limiter via Lua.
 //!
-//! For TLS (`rediss://`) terminate TLS in a local sidecar or reverse proxy (e.g. stunnel/Envoy).
+//! For native TLS (`rediss://`), enable the `redis-tls` Cargo feature (uses
+//! `tokio-rustls` + `rustls` + `webpki-roots`), or terminate TLS in a local
+//! sidecar or reverse proxy (e.g. stunnel/Envoy).
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+    ReadHalf, WriteHalf,
+};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
@@ -39,6 +45,8 @@ pub struct RedisConfig {
     pub password: Option<String>,
     pub db: u8,
     pub timeout: Duration,
+    /// Enable TLS (`rediss://`, requires feature `redis-tls`).
+    pub tls: bool,
 }
 
 impl std::fmt::Debug for RedisConfig {
@@ -69,24 +77,33 @@ impl Default for RedisConfig {
             password: None,
             db: 0,
             timeout: Duration::from_secs(5),
+            tls: false,
         }
     }
 }
 
 impl RedisConfig {
-    /// Parse a `redis://[:password@]host[:port][/db]` URL.
+    /// Parse a `redis://[:password@]host[:port][/db]` or `rediss://...` URL.
     ///
-    /// Rejects `rediss://` explicitly because this zero-dep TCP client speaks plain RESP2.
+    /// Native TLS (`rediss://`) requires the `redis-tls` Cargo feature.
     pub fn parse_url(url: &str) -> Result<Self, String> {
-        let rest = if let Some(stripped) = url.strip_prefix("redis://") {
-            stripped
-        } else if url.starts_with("rediss://") {
-            return Err(
-                "rediss:// TLS URLs require terminating TLS via a proxy/sidecar for the built-in RESP2 client"
-                    .to_string(),
-            );
+        let (tls, rest) = if let Some(stripped) = url.strip_prefix("redis://") {
+            (false, stripped)
+        } else if let Some(stripped) = url.strip_prefix("rediss://") {
+            #[cfg(not(feature = "redis-tls"))]
+            {
+                let _ = stripped;
+                return Err(
+                    "rediss:// TLS URLs require enabling the `redis-tls` Cargo feature (or terminating TLS via a proxy/sidecar)"
+                        .to_string(),
+                );
+            }
+            #[cfg(feature = "redis-tls")]
+            {
+                (true, stripped)
+            }
         } else {
-            return Err("Redis URL must start with redis://".to_string());
+            return Err("Redis URL must start with redis:// or rediss://".to_string());
         };
 
         let (authority, db_part) = match rest.split_once('/') {
@@ -154,6 +171,7 @@ impl RedisConfig {
             password,
             db,
             timeout: Duration::from_secs(5),
+            tls,
         })
     }
 
@@ -299,9 +317,59 @@ fn read_resp_value_inner<'a, R: AsyncBufReadExt + Unpin + Send>(
     })
 }
 
+enum RedisStream {
+    Tcp(TcpStream),
+    #[cfg(feature = "redis-tls")]
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for RedisStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            #[cfg(feature = "redis-tls")]
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for RedisStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match &mut *self {
+            Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            #[cfg(feature = "redis-tls")]
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Tcp(s) => Pin::new(s).poll_flush(cx),
+            #[cfg(feature = "redis-tls")]
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            #[cfg(feature = "redis-tls")]
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
 struct RedisConn {
-    reader: BufReader<OwnedReadHalf>,
-    writer: OwnedWriteHalf,
+    reader: BufReader<ReadHalf<RedisStream>>,
+    writer: WriteHalf<RedisStream>,
 }
 
 impl RedisConn {
@@ -367,7 +435,41 @@ impl RedisClient {
             .map_err(|_| format!("Timed out connecting to Redis at {addr}"))?
             .map_err(|e| format!("Failed to connect to Redis at {addr}: {e}"))?;
         let _ = stream.set_nodelay(true);
-        let (read_half, write_half) = stream.into_split();
+        let transport = if self.config.tls {
+            #[cfg(feature = "redis-tls")]
+            {
+                let mut root_store = rustls::RootCertStore::empty();
+                root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                #[allow(deprecated)]
+                let provider = Arc::new(rustls::crypto::ring::default_provider());
+                let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .map_err(|e| format!("Failed to build Redis TLS config: {e}"))?
+                    .with_root_certificates(root_store)
+                    .with_no_client_auth();
+                let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+                let server_name = rustls_pki_types::ServerName::try_from(self.config.host.clone())
+                    .map_err(|e| format!("Invalid Redis TLS server name: {e}"))?;
+                let tls_stream = tokio::time::timeout(
+                    self.config.timeout,
+                    connector.connect(server_name, stream),
+                )
+                .await
+                .map_err(|_| "Redis TLS handshake timed out".to_string())?
+                .map_err(|e| format!("Redis TLS handshake failed: {e}"))?;
+                RedisStream::Tls(Box::new(tls_stream))
+            }
+            #[cfg(not(feature = "redis-tls"))]
+            {
+                return Err(
+                    "RedisConfig::tls = true requires enabling the `redis-tls` Cargo feature"
+                        .to_string(),
+                );
+            }
+        } else {
+            RedisStream::Tcp(stream)
+        };
+        let (read_half, write_half) = tokio::io::split(transport);
         let mut conn = RedisConn {
             reader: BufReader::new(read_half),
             writer: write_half,
@@ -790,6 +892,342 @@ return {current, pttl}";
     }
 }
 
+/// Multi-connection asynchronous Redis pool using a bounded semaphore so
+/// concurrent HTTP requests never serialize on a single mutex.
+///
+/// Implements [`crate::async_adapters::AsyncCacheAdapter`] and
+/// [`crate::async_adapters::AsyncLockBackend`].
+#[derive(Clone)]
+pub struct RedisPool {
+    config: Arc<RedisConfig>,
+    idle: Arc<Mutex<Vec<RedisConn>>>,
+    permits: Arc<tokio::sync::Semaphore>,
+    max_size: usize,
+    use_resp3: bool,
+}
+
+impl std::fmt::Debug for RedisPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedisPool")
+            .field("config", &self.config)
+            .field("max_size", &self.max_size)
+            .field("use_resp3", &self.use_resp3)
+            .finish()
+    }
+}
+
+impl RedisPool {
+    /// Create a lazy pool of up to `max_size` concurrent Redis connections.
+    #[must_use]
+    pub fn new(config: RedisConfig, max_size: usize) -> Self {
+        let cap = max_size.max(1);
+        Self {
+            config: Arc::new(config),
+            idle: Arc::new(Mutex::new(Vec::new())),
+            permits: Arc::new(tokio::sync::Semaphore::new(cap)),
+            max_size: cap,
+            use_resp3: false,
+        }
+    }
+
+    /// Enable RESP3 protocol negotiation via `HELLO 3` on newly opened connections.
+    #[must_use]
+    pub fn with_resp3(mut self, enabled: bool) -> Self {
+        self.use_resp3 = enabled;
+        self
+    }
+
+    /// Build a pool from a `redis://` URL.
+    pub fn from_url(url: &str, max_size: usize) -> Result<Self, String> {
+        Ok(Self::new(RedisConfig::parse_url(url)?, max_size))
+    }
+
+    async fn open_one(&self) -> Result<RedisConn, String> {
+        let helper = RedisClient {
+            config: self.config.clone(),
+            conn: Arc::new(Mutex::new(None)),
+        };
+        let mut conn = helper.open_conn().await?;
+        if self.use_resp3 {
+            // Best-effort RESP3 negotiation; fallback silently on older Redis < 6 servers.
+            let _ = tokio::time::timeout(self.config.timeout, conn.send_command(&[b"HELLO", b"3"]))
+                .await;
+        }
+        Ok(conn)
+    }
+
+    /// Execute any Redis command on a pooled connection with automatic single reconnect.
+    pub async fn command(&self, args: &[&[u8]]) -> Result<RespValue, String> {
+        let _permit = self
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| "RedisPool closed".to_string())?;
+        let mut conn_opt = self.idle.lock().await.pop();
+        for attempt in 0..2 {
+            let mut conn = match conn_opt.take() {
+                Some(c) => c,
+                None => self.open_one().await?,
+            };
+            let res = tokio::time::timeout(self.config.timeout, conn.send_command(args))
+                .await
+                .map_err(|_| "Redis command timed out".to_string());
+            match res {
+                Ok(Ok(RespValue::Error(err))) => {
+                    self.idle.lock().await.push(conn);
+                    return Err(format!("Redis error: {err}"));
+                }
+                Ok(Ok(val)) => {
+                    let mut idle = self.idle.lock().await;
+                    if idle.len() < self.max_size {
+                        idle.push(conn);
+                    }
+                    return Ok(val);
+                }
+                Ok(Err(e)) | Err(e) => {
+                    if attempt == 1 {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Err("RedisPool command failed after reconnect".to_string())
+    }
+
+    /// Subscribe to one or more Pub/Sub channels on a dedicated TCP connection.
+    pub async fn subscribe(&self, channels: &[&str]) -> Result<RedisPubSub, String> {
+        let mut conn = self.open_one().await?;
+        let mut cmd: Vec<&[u8]> = Vec::with_capacity(channels.len() + 1);
+        cmd.push(b"SUBSCRIBE");
+        for ch in channels {
+            cmd.push(ch.as_bytes());
+        }
+        let encoded = encode_resp_command(&cmd);
+        conn.writer
+            .write_all(&encoded)
+            .await
+            .map_err(|e| format!("Redis SUBSCRIBE write error: {e}"))?;
+        conn.writer
+            .flush()
+            .await
+            .map_err(|e| format!("Redis SUBSCRIBE flush error: {e}"))?;
+        Ok(RedisPubSub { conn })
+    }
+}
+
+/// Active dedicated Redis Pub/Sub subscriber stream.
+pub struct RedisPubSub {
+    conn: RedisConn,
+}
+
+impl RedisPubSub {
+    /// Wait for the next `(channel, payload)` published message.
+    pub async fn next_message(&mut self) -> Result<(String, String), String> {
+        loop {
+            match read_resp_value(&mut self.conn.reader).await? {
+                RespValue::Array(Some(items)) if items.len() >= 3 => {
+                    let kind = items[0].as_string().unwrap_or_default();
+                    if kind == "message" {
+                        let ch = items[1].as_string().unwrap_or_default();
+                        let payload = items[2].as_string().unwrap_or_default();
+                        return Ok((ch, payload));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl crate::async_adapters::AsyncCacheAdapter for RedisPool {
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> crate::async_adapters::BoxAsync<'a, Result<Option<String>, String>> {
+        Box::pin(async move {
+            match self.command(&[b"GET", key.as_bytes()]).await? {
+                RespValue::BulkString(Some(bytes)) => {
+                    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+                }
+                RespValue::BulkString(None) => Ok(None),
+                other => Err(format!("Unexpected GET response: {other:?}")),
+            }
+        })
+    }
+
+    fn set<'a>(
+        &'a self,
+        key: &'a str,
+        value: &'a str,
+        ttl: Duration,
+        tags: &'a [&'a str],
+    ) -> crate::async_adapters::BoxAsync<'a, Result<(), String>> {
+        Box::pin(async move {
+            let secs = ttl.as_secs();
+            if secs == 0 {
+                self.command(&[b"SET", key.as_bytes(), value.as_bytes()])
+                    .await?;
+            } else {
+                let s = secs.to_string();
+                self.command(&[
+                    b"SET",
+                    key.as_bytes(),
+                    value.as_bytes(),
+                    b"EX",
+                    s.as_bytes(),
+                ])
+                .await?;
+            }
+            for tag in tags {
+                let tkey = format!("tag:{tag}");
+                self.command(&[b"SADD", tkey.as_bytes(), key.as_bytes()])
+                    .await?;
+                if secs > 0 {
+                    let exp = secs.max(60).to_string();
+                    let _ = self
+                        .command(&[b"EXPIRE", tkey.as_bytes(), exp.as_bytes()])
+                        .await;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn invalidate_key<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> crate::async_adapters::BoxAsync<'a, Result<bool, String>> {
+        Box::pin(async move {
+            Ok(self
+                .command(&[b"DEL", key.as_bytes()])
+                .await?
+                .as_i64()
+                .unwrap_or(0)
+                > 0)
+        })
+    }
+
+    fn invalidate_tag<'a>(
+        &'a self,
+        tag: &'a str,
+    ) -> crate::async_adapters::BoxAsync<'a, Result<usize, String>> {
+        Box::pin(async move {
+            let tkey = format!("tag:{tag}");
+            let members = match self.command(&[b"SMEMBERS", tkey.as_bytes()]).await? {
+                RespValue::Array(Some(items)) => items
+                    .into_iter()
+                    .filter_map(|v| v.as_string())
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            };
+            let count = members.len();
+            if !members.is_empty() {
+                let mut cmd: Vec<&[u8]> = Vec::with_capacity(members.len() + 1);
+                cmd.push(b"DEL");
+                for m in &members {
+                    cmd.push(m.as_bytes());
+                }
+                self.command(&cmd).await?;
+            }
+            self.command(&[b"DEL", tkey.as_bytes()]).await?;
+            Ok(count)
+        })
+    }
+}
+
+impl crate::async_adapters::AsyncLockBackend for RedisPool {
+    fn try_acquire<'a>(
+        &'a self,
+        resource: &'a str,
+        owner: &'a str,
+        ttl: Duration,
+    ) -> crate::async_adapters::BoxAsync<
+        'a,
+        Result<Option<crate::distributed_lock::DistributedLock>, String>,
+    > {
+        Box::pin(async move {
+            let ms = ttl.as_millis().max(1) as u64;
+            let ms_str = ms.to_string();
+            let mut rnd = [0u8; 8];
+            let _ = getrandom::getrandom(&mut rnd);
+            let mut token = String::with_capacity(16);
+            for b in rnd {
+                use std::fmt::Write;
+                let _ = write!(&mut token, "{b:02x}");
+            }
+            let ok = matches!(
+                self.command(&[
+                    b"SET",
+                    resource.as_bytes(),
+                    token.as_bytes(),
+                    b"NX",
+                    b"PX",
+                    ms_str.as_bytes(),
+                ])
+                .await?,
+                RespValue::SimpleString(s) if s == "OK"
+            );
+            if ok {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                Ok(Some(crate::distributed_lock::DistributedLock {
+                    resource: resource.to_string(),
+                    owner: owner.to_string(),
+                    token,
+                    expires_at_ms: now_ms.saturating_add(ms),
+                }))
+            } else {
+                Ok(None)
+            }
+        })
+    }
+
+    fn release<'a>(
+        &'a self,
+        resource: &'a str,
+        token: &'a str,
+    ) -> crate::async_adapters::BoxAsync<'a, Result<bool, String>> {
+        Box::pin(async move {
+            let res = self
+                .command(&[
+                    b"EVAL",
+                    RedisDistributedLock::RELEASE_LUA.as_bytes(),
+                    b"1",
+                    resource.as_bytes(),
+                    token.as_bytes(),
+                ])
+                .await?;
+            Ok(res.as_i64().unwrap_or(0) > 0)
+        })
+    }
+
+    fn renew<'a>(
+        &'a self,
+        resource: &'a str,
+        token: &'a str,
+        ttl: Duration,
+    ) -> crate::async_adapters::BoxAsync<'a, Result<bool, String>> {
+        const RENEW_LUA: &str =
+            "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) else return 0 end";
+        Box::pin(async move {
+            let ms = ttl.as_millis().max(1).to_string();
+            let res = self
+                .command(&[
+                    b"EVAL",
+                    RENEW_LUA.as_bytes(),
+                    b"1",
+                    resource.as_bytes(),
+                    token.as_bytes(),
+                    ms.as_bytes(),
+                ])
+                .await?;
+            Ok(res.as_i64().unwrap_or(0) > 0)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -809,7 +1247,16 @@ mod tests {
         assert_eq!(ipv6.host, "::1");
         assert_eq!(ipv6.port, 6379);
 
+        #[cfg(not(feature = "redis-tls"))]
         assert!(RedisConfig::parse_url("rediss://cache.example.com").is_err());
+        #[cfg(feature = "redis-tls")]
+        {
+            let tls_cfg = RedisConfig::parse_url("rediss://cache.example.com:6380/1").unwrap();
+            assert!(tls_cfg.tls);
+            assert_eq!(tls_cfg.host, "cache.example.com");
+            assert_eq!(tls_cfg.port, 6380);
+            assert_eq!(tls_cfg.db, 1);
+        }
         assert!(RedisConfig::parse_url("http://localhost:6379").is_err());
     }
 

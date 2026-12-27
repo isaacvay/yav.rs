@@ -264,8 +264,17 @@ async function navigate(url, push = true) {
     }
     if (currentMain && newMain) {
       currentMain.replaceWith(newMain);
+    } else if (window.__yavMorph && doc.body) {
+      // Preserve live listeners, focus, and scroll state via DOM morphing instead of wiping body.innerHTML.
+      Array.from(doc.documentElement.attributes).forEach((at) => {
+        if (at.name !== 'style' && !at.name.toLowerCase().startsWith('on')) {
+          document.documentElement.setAttribute(at.name, at.value);
+        }
+      });
+      window.__yavMorph(document.body, doc.body);
     } else {
-      document.body.innerHTML = doc.body.innerHTML;
+      window.location.href = url;
+      return;
     }
   };
 

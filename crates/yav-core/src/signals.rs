@@ -516,4 +516,104 @@ mod tests {
         assert!(html.contains(r#"yav:state="{&quot;count&quot;:0,&quot;open&quot;:true,&quot;label&quot;:&quot;Items&quot;}""#));
         assert!(html.contains(r#"yav:text="count""#));
     }
+
+    #[test]
+    fn test_tracked_signal_and_create_effect_auto_subscribe() {
+        let count = TrackedSignal::new(1);
+        let doubled = Arc::new(Mutex::new(0));
+        let c_ref = count.clone();
+        let d_ref = Arc::clone(&doubled);
+        create_effect(move || {
+            let v = c_ref.get_tracked();
+            *d_ref.lock().unwrap() = v * 2;
+        });
+        assert_eq!(*doubled.lock().unwrap(), 2);
+        count.set(7);
+        assert_eq!(*doubled.lock().unwrap(), 14);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Auto-Tracked Reactive Dependency Graph (Effect / TrackedSignal)
+// ─────────────────────────────────────────────────────────────────────────────
+
+type TrackedEffectFn = Arc<dyn Fn() + Send + Sync + 'static>;
+
+std::thread_local! {
+    static CURRENT_EFFECT: std::cell::RefCell<Option<TrackedEffectFn>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A reactive node that automatically records itself as a dependency whenever
+/// [`TrackedSignal::get_tracked`] is called inside [`create_effect`].
+pub struct TrackedSignal<T> {
+    inner: Signal<T>,
+    effect_subs: Arc<Mutex<Vec<TrackedEffectFn>>>,
+}
+
+impl<T> Clone for TrackedSignal<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            effect_subs: Arc::clone(&self.effect_subs),
+        }
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> TrackedSignal<T> {
+    #[must_use]
+    pub fn new(initial: T) -> Self {
+        Self {
+            inner: Signal::new(initial),
+            effect_subs: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Read the value without registering a reactive dependency.
+    pub fn get_untracked(&self) -> T {
+        self.inner.get()
+    }
+
+    /// Read the value and register the currently running [`create_effect`] as a subscriber.
+    pub fn get_tracked(&self) -> T {
+        let val = self.inner.get();
+        CURRENT_EFFECT.with(|cell| {
+            if let Some(ref eff) = *cell.borrow() {
+                if let Ok(mut subs) = self.effect_subs.lock() {
+                    let eff_ptr = Arc::as_ptr(eff) as *const ();
+                    if !subs
+                        .iter()
+                        .any(|existing| (Arc::as_ptr(existing) as *const ()) == eff_ptr)
+                    {
+                        subs.push(Arc::clone(eff));
+                    }
+                }
+            }
+        });
+        val
+    }
+
+    /// Update the value and re-run every automatically tracked effect.
+    pub fn set(&self, new_value: T) {
+        self.inner.set(new_value);
+        let runners: Vec<TrackedEffectFn> = self
+            .effect_subs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for eff in runners {
+            eff();
+        }
+    }
+}
+
+/// Run `effect` immediately and re-run it automatically whenever any
+/// [`TrackedSignal::get_tracked`] read during its execution changes.
+pub fn create_effect(effect: impl Fn() + Send + Sync + 'static) {
+    let eff_arc: TrackedEffectFn = Arc::new(effect);
+    let prev = CURRENT_EFFECT.with(|cell| cell.replace(Some(Arc::clone(&eff_arc))));
+    eff_arc();
+    CURRENT_EFFECT.with(|cell| {
+        *cell.borrow_mut() = prev;
+    });
 }

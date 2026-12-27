@@ -48,12 +48,24 @@ oauth = ["yav-server/oauth"]
 otel-sdk = ["yav-server/otel-sdk"]
 object-storage = ["yav-server/object-storage"]
 http-llm = ["yav-server/http-llm"]
+redis-tls = ["yav-server/redis-tls"]
+redis-fred = ["yav-server/redis-fred"]
+avif = ["yav-server/avif"]
+webp-lossy = ["yav-server/webp-lossy"]
+webauthn = ["yav-server/webauthn"]
+svg-raster = ["yav-server/svg-raster"]
+ttf-fonts = ["yav-server/ttf-fonts"]
+html5-sanitizer = ["yav-server/html5-sanitizer"]
 a11y = ["yav-build/a11y"]
-markdown = ["yav-build/markdown"]
+ammonia = ["yav-build/ammonia"]
+tantivy-search = ["yav-build/tantivy-search"]
+markdown = ["yav-build/markdown", "yav-server/markdown"]
 i18n-advanced = ["yav-core/i18n-advanced"]
 all-integrations = [
     "yav-server/all-integrations",
     "a11y",
+    "ammonia",
+    "tantivy-search",
     "markdown",
     "i18n-advanced",
     "icon-minify",

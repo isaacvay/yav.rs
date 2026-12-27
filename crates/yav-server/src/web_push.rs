@@ -328,7 +328,8 @@ pub fn encrypt_payload(
     }
 
     // 3. Generate ephemeral P-256 key pair
-    let ephemeral_secret = EphemeralSecret::random(&mut OsRng);
+    use p256::elliptic_curve::Generate;
+    let ephemeral_secret = EphemeralSecret::generate();
     let ephemeral_public = ephemeral_secret.public_key();
     let ephemeral_public_bytes = ephemeral_public.to_sec1_bytes();
 
@@ -700,12 +701,12 @@ pub async fn send_notification(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use p256::{ecdsa::VerifyingKey, EncodedPoint};
+    use p256::{ecdsa::VerifyingKey, elliptic_curve::Generate, Sec1Point};
 
     fn generate_test_vapid_keypair() -> (String, String) {
-        let signing_key = SigningKey::random(&mut OsRng);
+        let signing_key = SigningKey::generate();
         let verifying_key = VerifyingKey::from(&signing_key);
-        let public_point = EncodedPoint::from(&verifying_key);
+        let public_point = Sec1Point::from(&verifying_key);
         // p256 defaults to uncompressed (65 bytes including 0x04 tag)
         let public_bytes = public_point.to_bytes();
 
@@ -717,9 +718,9 @@ mod tests {
     }
 
     fn generate_test_subscription_keys() -> (String, String) {
-        let signing_key = SigningKey::random(&mut OsRng);
+        let signing_key = SigningKey::generate();
         let verifying_key = VerifyingKey::from(&signing_key);
-        let public_point = EncodedPoint::from(&verifying_key);
+        let public_point = Sec1Point::from(&verifying_key);
         let public_bytes = public_point.to_bytes();
 
         let mut auth = [0u8; 16];

@@ -72,11 +72,13 @@ pub struct PprPage {
     pub slots: Vec<PprSlot>,
 }
 
-/// Global cache for pre-rendered static shells.
-static SHELL_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+type ShellCacheMap = (std::collections::VecDeque<String>, HashMap<String, String>);
 
-fn shell_cache() -> &'static Mutex<HashMap<String, String>> {
-    SHELL_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+/// Global LRU cache for pre-rendered static shells.
+static SHELL_CACHE: OnceLock<Mutex<ShellCacheMap>> = OnceLock::new();
+
+fn shell_cache() -> &'static Mutex<ShellCacheMap> {
+    SHELL_CACHE.get_or_init(|| Mutex::new((std::collections::VecDeque::new(), HashMap::new())))
 }
 
 fn escape_template_closing_tag(html: &str) -> String {
@@ -123,8 +125,10 @@ impl PprPage {
     pub fn get_or_build_shell(&self) -> (String, bool) {
         let full_key = format!("{}\0{}", self.cache_key, self.title);
         let mut lock = shell_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = lock.get(&full_key) {
-            return (cached.clone(), true);
+        if let Some(cached) = lock.1.get(&full_key).cloned() {
+            lock.0.retain(|k| k != &full_key);
+            lock.0.push_back(full_key);
+            return (cached, true);
         }
         let body_html = render_to_string(&self.shell);
         let full_shell = format!(
@@ -132,12 +136,13 @@ impl PprPage {
             yav_core::escape_html(&self.title),
             body_html
         );
-        if lock.len() >= 1024 {
-            if let Some(first) = lock.keys().next().cloned() {
-                lock.remove(&first);
+        if lock.0.len() >= 1024 {
+            if let Some(oldest) = lock.0.pop_front() {
+                lock.1.remove(&oldest);
             }
         }
-        lock.insert(full_key, full_shell.clone());
+        lock.0.push_back(full_key.clone());
+        lock.1.insert(full_key, full_shell.clone());
         (full_shell, false)
     }
 
@@ -147,9 +152,14 @@ impl PprPage {
         match cache_key {
             Some(k) => {
                 let prefix = format!("{k}\0");
-                lock.retain(|key, _| key != k && !key.starts_with(&prefix));
+                lock.0.retain(|key| key != k && !key.starts_with(&prefix));
+                lock.1
+                    .retain(|key, _| key != k && !key.starts_with(&prefix));
             }
-            None => lock.clear(),
+            None => {
+                lock.0.clear();
+                lock.1.clear();
+            }
         }
     }
 
@@ -169,15 +179,16 @@ impl PprPage {
 
         let slot_ids: Vec<String> = self.slots.iter().map(|s| s.id.clone()).collect();
         let resolvers: Vec<_> = self.slots.into_iter().map(|s| s.resolver).collect();
-        let resolved_nodes = futures_util::future::join_all(resolvers).await;
+        let max_concurrency = slot_ids.len().clamp(1, 16);
+        let resolved_nodes = crate::concurrency::all_bounded(resolvers, max_concurrency).await;
         for (id, resolved_node) in slot_ids.into_iter().zip(resolved_nodes) {
             let resolved_html = render_to_string(&resolved_node);
             let safe_template_html = escape_template_closing_tag(&resolved_html);
-            let escaped_json = crate::streaming::escape_js_string_literal(&resolved_html);
             let safe_id = yav_core::escape_attribute(&id);
             let safe_js_id = yav_core::escape_js_str(&id);
+            // Single-payload PPR swap: move parsed nodes directly from `<template>` without duplicating HTML in JS.
             out.push_str(&format!(
-                "\n<template data-ppr-target=\"yav-ppr-{safe_id}\">{safe_template_html}</template><script nonce=\"{safe_nonce}\">(function(){{var t=document.getElementById('yav-ppr-{safe_js_id}');if(t)t.innerHTML={escaped_json};}})();</script>"
+                "\n<template id=\"yav-tpl-{safe_id}\" data-ppr-target=\"yav-ppr-{safe_id}\">{safe_template_html}</template><script nonce=\"{safe_nonce}\">(function(){{var t=document.getElementById('yav-ppr-{safe_js_id}'),p=document.getElementById('yav-tpl-{safe_js_id}');if(t&&p){{t.replaceChildren(p.content.cloneNode(true));p.remove();}}}})();</script>"
             ));
         }
         out.push_str("\n</body>\n</html>");
@@ -218,11 +229,10 @@ impl PprPage {
             while let Some((id, resolved_node)) = tasks.next().await {
                 let resolved_html = render_to_string(&resolved_node);
                 let safe_template_html = escape_template_closing_tag(&resolved_html);
-                let escaped_json = crate::streaming::escape_js_string_literal(&resolved_html);
                 let safe_id = yav_core::escape_attribute(&id);
                 let safe_js_id = yav_core::escape_js_str(&id);
                 let chunk = format!(
-                    "\n<template data-ppr-target=\"yav-ppr-{safe_id}\">{safe_template_html}</template><script nonce=\"{safe_nonce}\">(function(){{var t=document.getElementById('yav-ppr-{safe_js_id}');if(t)t.innerHTML={escaped_json};}})();</script>"
+                    "\n<template id=\"yav-tpl-{safe_id}\" data-ppr-target=\"yav-ppr-{safe_id}\">{safe_template_html}</template><script nonce=\"{safe_nonce}\">(function(){{var t=document.getElementById('yav-ppr-{safe_js_id}'),p=document.getElementById('yav-tpl-{safe_js_id}');if(t&&p){{t.replaceChildren(p.content.cloneNode(true));p.remove();}}}})();</script>"
                 );
                 if tx.send(chunk).await.is_err() {
                     break;
@@ -231,25 +241,21 @@ impl PprPage {
         });
 
         let stream = futures_util::stream::unfold(
-            (Some(shell_html), rx, false, nonce.clone()),
-            |(mut init_shell, mut rx_chan, done, nonce)| async move {
+            (Some(shell_html), rx, false),
+            |(mut init_shell, mut rx_chan, done)| async move {
                 if done {
                     return None;
                 }
                 if let Some(shell) = init_shell.take() {
-                    let shell = crate::handler::inject_csp_nonce_into_scripts(&shell, &nonce);
                     return Some((
                         Ok::<_, std::convert::Infallible>(shell),
-                        (None, rx_chan, false, nonce),
+                        (None, rx_chan, false),
                     ));
                 }
                 if let Some(chunk) = rx_chan.recv().await {
-                    return Some((Ok(chunk), (None, rx_chan, false, nonce)));
+                    return Some((Ok(chunk), (None, rx_chan, false)));
                 }
-                Some((
-                    Ok("\n</body>\n</html>".to_string()),
-                    (None, rx_chan, true, nonce),
-                ))
+                Some((Ok("\n</body>\n</html>".to_string()), (None, rx_chan, true)))
             },
         );
 
@@ -296,11 +302,16 @@ struct CachedComponentEntry {
     tags: HashSet<String>,
 }
 
-/// Fine-grained component-level HTML cache with TTL, tag invalidation, and
-/// async single-flight request coalescing.
+type ComponentCacheMap = (
+    std::collections::VecDeque<String>,
+    HashMap<String, CachedComponentEntry>,
+);
+
+/// Fine-grained component-level HTML cache with TTL, true LRU eviction,
+/// tag invalidation, and async single-flight request coalescing.
 #[derive(Debug, Clone)]
 pub struct ComponentCache {
-    entries: Arc<Mutex<HashMap<String, CachedComponentEntry>>>,
+    entries: Arc<Mutex<ComponentCacheMap>>,
     in_flight: Arc<Mutex<HashMap<String, Arc<tokio::sync::watch::Sender<bool>>>>>,
     max_capacity: usize,
 }
@@ -322,22 +333,28 @@ impl ComponentCache {
     #[must_use]
     pub fn with_capacity(max_capacity: usize) -> Self {
         Self {
-            entries: Arc::new(Mutex::new(HashMap::new())),
+            entries: Arc::new(Mutex::new((
+                std::collections::VecDeque::new(),
+                HashMap::new(),
+            ))),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             max_capacity: max_capacity.max(16),
         }
     }
 
-    /// Render a component tree or return its cached HTML if fresh.
+    /// Render a component tree or return its cached HTML if fresh (updating LRU recency).
     pub fn get_or_render<F>(&self, key: &str, ttl: Duration, tags: &[&str], render_fn: F) -> Node
     where
         F: FnOnce() -> Node,
     {
         {
-            let lock = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = lock.get(key) {
+            let mut lock = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = lock.1.get(key) {
                 if entry.created_at.elapsed() < entry.ttl {
-                    return Node::raw(entry.html.clone());
+                    let html = entry.html.clone();
+                    lock.0.retain(|k| k != key);
+                    lock.0.push_back(key.to_string());
+                    return Node::raw(html);
                 }
             }
         }
@@ -347,20 +364,22 @@ impl ComponentCache {
         let tag_set: HashSet<String> = tags.iter().map(|t| (*t).to_string()).collect();
 
         let mut lock = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if lock.len() >= self.max_capacity {
-            lock.retain(|_, entry| entry.created_at.elapsed() < entry.ttl);
-            if lock.len() >= self.max_capacity {
-                if let Some(oldest_key) = lock
-                    .iter()
-                    .min_by_key(|(_, e)| e.created_at)
-                    .map(|(k, _)| k.clone())
-                {
-                    lock.remove(&oldest_key);
+        let (order, map) = &mut *lock;
+        if !map.contains_key(key) && map.len() >= self.max_capacity {
+            map.retain(|_, entry| entry.created_at.elapsed() < entry.ttl);
+            order.retain(|k| map.contains_key(k));
+            while map.len() >= self.max_capacity {
+                if let Some(oldest_key) = order.pop_front() {
+                    map.remove(&oldest_key);
+                } else {
+                    break;
                 }
             }
         }
 
-        lock.insert(
+        order.retain(|k| k != key);
+        order.push_back(key.to_string());
+        map.insert(
             key.to_string(),
             CachedComponentEntry {
                 html: html.clone(),
@@ -403,10 +422,14 @@ impl ComponentCache {
         // Wait at most a few rounds in case a leader is cancelled without populating cache.
         for _ in 0..8 {
             {
-                let lock = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = lock.get(key) {
+                let mut lock = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                let (order, map) = &mut *lock;
+                if let Some(entry) = map.get(key) {
                     if entry.created_at.elapsed() < entry.ttl {
-                        return Node::raw(entry.html.clone());
+                        let html = entry.html.clone();
+                        order.retain(|k| k != key);
+                        order.push_back(key.to_string());
+                        return Node::raw(html);
                     }
                 }
             }
@@ -443,19 +466,21 @@ impl ComponentCache {
                     let tag_set: HashSet<String> = tags.iter().map(|t| (*t).to_string()).collect();
 
                     let mut lock = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-                    if lock.len() >= self.max_capacity {
-                        lock.retain(|_, entry| entry.created_at.elapsed() < entry.ttl);
-                        if lock.len() >= self.max_capacity {
-                            if let Some(oldest_key) = lock
-                                .iter()
-                                .min_by_key(|(_, e)| e.created_at)
-                                .map(|(k, _)| k.clone())
-                            {
-                                lock.remove(&oldest_key);
+                    let (order, map) = &mut *lock;
+                    if map.len() >= self.max_capacity {
+                        map.retain(|_, entry| entry.created_at.elapsed() < entry.ttl);
+                        order.retain(|k| map.contains_key(k));
+                        while map.len() >= self.max_capacity {
+                            if let Some(oldest_key) = order.pop_front() {
+                                map.remove(&oldest_key);
+                            } else {
+                                break;
                             }
                         }
                     }
-                    lock.insert(
+                    order.retain(|k| k != key);
+                    order.push_back(key.to_string());
+                    map.insert(
                         key.to_string(),
                         CachedComponentEntry {
                             html: html.clone(),
@@ -477,15 +502,18 @@ impl ComponentCache {
     /// Invalidate all cached components associated with a given tag.
     pub fn revalidate_tag(&self, tag: &str) -> usize {
         let mut lock = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let before = lock.len();
-        lock.retain(|_, entry| !entry.tags.contains(tag));
-        before - lock.len()
+        let (order, map) = &mut *lock;
+        let before = map.len();
+        map.retain(|_, entry| !entry.tags.contains(tag));
+        order.retain(|k| map.contains_key(k));
+        before - map.len()
     }
 
     /// Clear all cached components.
     pub fn clear(&self) {
         let mut lock = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        lock.clear();
+        lock.0.clear();
+        lock.1.clear();
     }
 }
 
@@ -677,20 +705,19 @@ mod tests {
 
         let html = page.render_complete().await;
 
-        // The inline swap script carries the CSP nonce (render_complete must
-        // not diverge from into_streaming_response on this).
+        // The inline swap script carries the CSP nonce and never embeds slot HTML directly;
+        // it clones the inert `<template id="yav-tpl-...">` node instead (single-payload PPR).
         assert!(html.contains("nonce=\""));
-        // `<` inside the JS string literal is escaped as \\u003c, so the
-        // attacker's `</script>` can never terminate the <script> element.
-        assert!(html.contains(r"\u003c"));
-        assert!(html.contains(r"\u003c\/script\u003e"));
+        assert!(html.contains("<template id=\"yav-tpl-slot\""));
+        assert!(html.contains("t.replaceChildren(p.content.cloneNode(true))"));
 
-        // Isolate the inline <script> body: it must contain no raw breakout.
+        // Isolate the inline <script> body: it must contain no attacker markup or breakout.
         let start = html.find("<script").unwrap();
         let gt = html[start..].find('>').unwrap() + start;
         let end = html[gt..].find("</script>").unwrap() + gt;
         let body = &html[gt + 1..end];
         assert!(!body.contains("</script>"));
+        assert!(!body.contains("onerror"));
     }
 
     #[tokio::test]
@@ -711,13 +738,14 @@ mod tests {
             .unwrap();
         let html = String::from_utf8(bytes.to_vec()).unwrap();
 
-        assert!(html.contains(r"\u003c"));
-        assert!(html.contains(r"\u003c\/script\u003e"));
+        assert!(html.contains("<template id=\"yav-tpl-slot\""));
+        assert!(html.contains("t.replaceChildren(p.content.cloneNode(true))"));
         let start = html.find("<script").unwrap();
         let gt = html[start..].find('>').unwrap() + start;
         let end = html[gt..].find("</script>").unwrap() + gt;
         let body = &html[gt + 1..end];
         assert!(!body.contains("</script>"));
+        assert!(!body.contains("onerror"));
     }
 
     #[tokio::test]

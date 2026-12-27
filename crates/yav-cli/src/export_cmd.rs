@@ -103,17 +103,6 @@ enum SsrExportStatus {
     LaunchFailed(String),
 }
 
-/// Backwards-compatible entrypoint (`yav export --output <dir> --base-url <url>`).
-#[allow(dead_code)]
-pub async fn run(output_dir: &str, base_url: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let opts = ExportCliOptions {
-        output: Some(output_dir.to_string()),
-        base_url: base_url.to_string(),
-        ..Default::default()
-    };
-    run_with_options(&opts).await
-}
-
 /// Executes static site export with full CLI options.
 pub async fn run_with_options(opts: &ExportCliOptions) -> Result<(), Box<dyn std::error::Error>> {
     println!("\n  \x1b[1;36myav export\x1b[0m \x1b[90m— Static Site & SEO Generator\x1b[0m\n");
@@ -741,7 +730,7 @@ fn emit_hosting_configs(
         format!("'self' {}", inline_hashes.join(" "))
     };
     let csp = format!(
-        "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; script-src {script_src}; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: https:; manifest-src 'self'"
+        "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; script-src {script_src}; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: https:; manifest-src 'self'"
     );
 
     if matches!(

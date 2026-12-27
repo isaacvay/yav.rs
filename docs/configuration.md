@@ -106,7 +106,7 @@ Tailwind CSS standalone CLI integration (no Node.js required).
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `enabled` | Boolean | `true` | Enable automated Tailwind compilation |
-| `version` | String | `"3.4.17"` | Official Tailwind standalone CLI binary version |
+| `version` | String | `"3.4.17"` | Official Tailwind standalone CLI binary version (CSS-first Tailwind v4 `@import "tailwindcss"` / `@theme` is detected automatically via `is_tailwind_v4_css`) |
 | `input` | String | `"src/styles/app.css"` | Source CSS file with `@tailwind` directives |
 | `output` | String | `"public/styles.css"` | Generated and purged CSS output file |
 

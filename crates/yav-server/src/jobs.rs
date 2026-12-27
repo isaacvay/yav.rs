@@ -122,7 +122,19 @@ impl JobQueue {
         let name_str = name.into();
         let max_tries = max_attempts.max(1);
         {
+            const MAX_TRACKED_JOBS: usize = 50_000;
             let mut guard = self.jobs.write().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= MAX_TRACKED_JOBS {
+                if let Some(evict) = guard
+                    .iter()
+                    .find(|(_, j)| {
+                        matches!(j.status, JobStatus::Completed | JobStatus::Failed { .. })
+                    })
+                    .map(|(k, _)| *k)
+                {
+                    guard.remove(&evict);
+                }
+            }
             guard.insert(
                 id,
                 JobInfo {

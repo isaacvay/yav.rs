@@ -611,3 +611,26 @@ fn is_valid_static_attr(name: &str) -> bool {
             c.is_ascii_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '>' | '/' | '=')
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_static_tag_and_attr_validators() {
+        assert!(is_valid_static_tag("div"));
+        assert!(is_valid_static_tag("custom-card"));
+        assert!(!is_valid_static_tag("1bad"));
+        assert!(is_valid_static_attr("data-yav-toggle"));
+        assert!(!is_valid_static_attr("bad=attr"));
+        assert!(!is_valid_static_attr(""));
+    }
+
+    #[test]
+    fn test_escape_html_compile_time_escapes_special_chars() {
+        assert_eq!(
+            escape_html_compile_time(r#"<a href="x">'&'</a>"#),
+            "&lt;a href=&quot;x&quot;&gt;&#x27;&amp;&#x27;&lt;/a&gt;"
+        );
+    }
+}

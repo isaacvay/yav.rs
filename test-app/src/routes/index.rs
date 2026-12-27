@@ -324,22 +324,7 @@ pub async fn index(_req: Request) -> yav::server::HtmlPage {
 
     let head_extra = r#"<link rel="icon" type="image/svg+xml" href="/public/favicon.svg">
 <link rel="alternate icon" type="image/x-icon" href="/favicon.ico">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-<script src="https://cdn.tailwindcss.com"></script>
 <script>
-  tailwind.config = {
-    darkMode: 'class',
-    theme: {
-      extend: {
-        fontFamily: {
-          sans: ['Inter', 'system-ui', '-apple-system', 'sans-serif'],
-          mono: ['JetBrains Mono', 'monospace'],
-        },
-      },
-    },
-  };
   document.addEventListener('click', function(e) {
     var tabBtn = e.target.closest && e.target.closest('[data-workbench-tab]');
     if (tabBtn) {

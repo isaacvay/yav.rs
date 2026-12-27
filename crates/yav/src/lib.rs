@@ -31,7 +31,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! yav = "0.2.6"
+//! yav = "0.3.0"
 //! tokio = { version = "1", features = ["full"] }
 //! ```
 //!
@@ -674,6 +674,21 @@ pub use yav_icons as icons;
 /// Build pipeline, asset fingerprinting, full-text search index, minifier, and Tailwind CSS integration.
 pub use yav_build as build;
 
+/// Hardened local cache helpers (`YAV_CACHE_DIR`, `YAV_CACHE_MAX_GB`, atomic writes, constant-time SHA-256).
+pub use yav_build::cache_store;
+
+/// Compile-time validated / refined domain primitives (`NonEmptyString`, `Slug`, `EmailAddr`, `Percentage`, `BoundedI64`, `SafeRelativePath`).
+pub use yav_core::refined;
+
+/// Structured concurrency combinators (`all_bounded`, `try_all_bounded`, `race_ok`, `with_timeout`).
+pub use yav_server::concurrency;
+
+/// Deterministic simulation and fault-injection adapters for testing.
+pub use yav_server::sim;
+
+/// Bounded flow model checking and counterexample shrinking.
+pub use yav_server::verify;
+
 /// Full-text BM25 search indexer with `<mark>` snippet extraction.
 pub use yav_build::search;
 
@@ -743,16 +758,17 @@ pub use yav_build::i18n_lint;
 pub mod prelude {
     // Core Virtual DOM, Escaping, Context, I18n, Signals, Statecharts, Saga & CRDT Collaboration
     pub use yav_core::{
-        create_memo, create_signal, document_shell, document_shell_with_lang, escape_attribute,
-        escape_html, escape_url, extract_head_templates, pre_render_node, provide_context,
-        render_to_buf, render_to_string, render_to_tui_lines, render_to_tui_text, use_context,
-        use_context_or_default, use_state, ArticleMeta, Attribute, AttributeValue, Children,
-        CollaboratorPresence, Component, ComponentVariants, Computed, ContextMap, CrdtClock,
-        DesignTokens, Element, Head, HeadProps, I18n, IntoAttributeValue, IntoNode, IntoPropValue,
-        JsonLd, Layout, LexoRank, LwwMap, LwwRegister, Node, PageMeta, PresenceRoom, ReadSignal,
-        SagaOutcome, SagaWorkflow, ScopedStyle, Signal, SignalScope, StateMachine, TuiEmphasis,
-        TuiLine, WriteSignal, THEME_TOGGLE_SCRIPT, YAV_MICRO_ACTIONS_SCRIPT,
-        YAV_SIGNALS_RUNTIME_SCRIPT,
+        create_effect, create_memo, create_signal, document_shell, document_shell_with_lang,
+        escape_attribute, escape_html, escape_url, extract_head_templates, pre_render_node,
+        provide_context, render_to_buf, render_to_string, render_to_tui_lines, render_to_tui_text,
+        use_context, use_context_or_default, use_state, ArticleMeta, Attribute, AttributeValue,
+        BoundedI64, Children, CollaboratorPresence, Component, ComponentVariants, Computed,
+        ContextMap, CrdtClock, DesignTokens, Element, EmailAddr, Head, HeadProps, I18n,
+        IntoAttributeValue, IntoNode, IntoPropValue, JsonLd, Layout, LexoRank, LwwMap, LwwRegister,
+        Node, NonEmptyString, PageMeta, Percentage, PresenceRoom, ReadSignal, RefinementError,
+        SafeRelativePath, SagaOutcome, SagaWorkflow, ScopedStyle, Signal, SignalScope, Slug,
+        StateMachine, TrackedSignal, TuiEmphasis, TuiLine, WriteSignal, THEME_TOGGLE_SCRIPT,
+        YAV_MICRO_ACTIONS_SCRIPT, YAV_SIGNALS_RUNTIME_SCRIPT,
     };
 
     // Procedural Macros (including #[derive(FromFormData)], #[derive(ApiSchema)], #[derive(Model)], #[transactional], #[server])
@@ -1603,9 +1619,10 @@ mod fullstack_ecosystem_tests {
         let notif = WebPushNotification::new("Package Dispatched", "Delivery today").ttl(3600);
         assert!(notif.to_json().contains("Package Dispatched"));
         // Generate a real P-256 keypair for the test
-        let signing_key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+        use p256::elliptic_curve::Generate;
+        let signing_key = p256::ecdsa::SigningKey::generate();
         let verifying_key = p256::ecdsa::VerifyingKey::from(&signing_key);
-        let pub_bytes = p256::EncodedPoint::from(&verifying_key).to_bytes();
+        let pub_bytes = p256::Sec1Point::from(&verifying_key).to_bytes();
         let priv_bytes = signing_key.to_bytes();
         let pub_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&*pub_bytes);
         let priv_b64 =

@@ -210,8 +210,7 @@ window.applyTurboStream = function(html) {
         target.replaceWith(content);
         break;
       case 'update':
-        target.innerHTML = '';
-        target.appendChild(content);
+        target.replaceChildren(content);
         break;
       case 'morph':
         if (window.__yavMorph) {
@@ -219,8 +218,7 @@ window.applyTurboStream = function(html) {
           wrapper.appendChild(content);
           window.__yavMorph(target, wrapper.firstElementChild || wrapper);
         } else {
-          target.innerHTML = '';
-          target.appendChild(content);
+          target.replaceChildren(content);
         }
         break;
     }

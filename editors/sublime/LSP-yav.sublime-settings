@@ -1,0 +1,9 @@
+{
+  "clients": {
+    "yav-lsp": {
+      "enabled": true,
+      "command": ["yav", "lsp"],
+      "selector": "source.rust | text.html.yav | text.html.rsx"
+    }
+  }
+}

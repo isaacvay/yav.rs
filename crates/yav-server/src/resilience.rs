@@ -133,6 +133,7 @@ impl CircuitBreaker {
                 self.consecutive_failures.store(0, Ordering::Relaxed);
             }
             BreakerState::HalfOpen => {
+                // Keep `fetch_update` for MSRV 1.94 compatibility (`try_update` stabilized later).
                 let _ = self.half_open_in_flight.fetch_update(
                     Ordering::SeqCst,
                     Ordering::Relaxed,

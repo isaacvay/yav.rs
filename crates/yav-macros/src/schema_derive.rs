@@ -228,3 +228,26 @@ pub fn derive_api_schema_impl(input: DeriveInput) -> Result<TokenStream> {
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_analyze_type_maps_primitives_options_and_vecs() {
+        let ty_opt: Type = syn::parse_str("Option<Vec<String>>").unwrap();
+        let (oa, ts, is_opt) = analyze_type(&ty_opt);
+        assert!(is_opt);
+        assert_eq!(oa, r#"{"type":"array","items":{"type":"string"}}"#);
+        assert_eq!(ts, "string[]");
+
+        let ty_map: Type = syn::parse_str("HashMap<String, bool>").unwrap();
+        let (oa2, ts2, is_opt2) = analyze_type(&ty_map);
+        assert!(!is_opt2);
+        assert_eq!(
+            oa2,
+            r#"{"type":"object","additionalProperties":{"type":"boolean"}}"#
+        );
+        assert_eq!(ts2, "Record<string, boolean>");
+    }
+}

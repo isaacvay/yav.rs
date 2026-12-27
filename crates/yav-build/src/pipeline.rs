@@ -36,6 +36,31 @@ pub fn scan_used_icons(dir: &Path) -> Vec<String> {
     found.into_iter().collect()
 }
 
+fn strip_rust_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
 fn scan_icons_recursive(dir: &Path, out: &mut std::collections::BTreeSet<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -46,7 +71,8 @@ fn scan_icons_recursive(dir: &Path, out: &mut std::collections::BTreeSet<String>
             scan_icons_recursive(&p, out);
         } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
             if matches!(ext, "rs" | "rsx" | "yav") {
-                if let Ok(content) = std::fs::read_to_string(&p) {
+                if let Ok(raw_content) = std::fs::read_to_string(&p) {
+                    let content = strip_rust_comments(&raw_content);
                     for marker in ["Icon::new(\"", "render_icon(\"", "icon=\"", "icon_name=\""] {
                         let mut rest = content.as_str();
                         while let Some(pos) = rest.find(marker) {

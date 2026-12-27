@@ -68,7 +68,12 @@ pub const CLIENT_RELOAD_SCRIPT: &str = r#"(function() {
     
     var footer = document.createElement("div");
     footer.style.cssText = "margin-top:16px;color:#68645c;font-size:11px;display:flex;justify-content:space-between;letter-spacing:0.04em;";
-    footer.innerHTML = "<span>Fix the error in your editor and save to hot-reload.</span><span>YAV.RS // DEV OVERLAY</span>";
+    var footerHint = document.createElement("span");
+    footerHint.textContent = "Fix the error in your editor and save to hot-reload.";
+    var footerTag = document.createElement("span");
+    footerTag.textContent = "YAV.RS // DEV OVERLAY";
+    footer.appendChild(footerHint);
+    footer.appendChild(footerTag);
     
     card.appendChild(header);
     card.appendChild(body);
@@ -370,15 +375,6 @@ impl ReloadServer {
     #[allow(dead_code)]
     pub fn port(&self) -> u16 {
         self.port
-    }
-
-    /// Generates an HTML script tag pointing to this reload server.
-    #[allow(dead_code)]
-    pub fn script_tag(&self) -> String {
-        format!(
-            r#"<script src="http://127.0.0.1:{}/reload.js"></script>"#,
-            self.port
-        )
     }
 
     async fn run_listener(

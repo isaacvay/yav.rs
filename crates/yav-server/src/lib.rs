@@ -44,10 +44,14 @@ pub mod action;
 pub mod adapters;
 pub mod ai;
 pub mod app;
+mod app_export;
+pub mod async_adapters;
 pub mod auth;
 pub mod barcode;
 pub mod billing;
 pub mod cache;
+pub mod concurrency;
+pub mod content;
 pub mod db;
 pub mod distributed_cache;
 pub mod distributed_lock;
@@ -72,16 +76,21 @@ pub mod mcp;
 pub mod metrics_dashboard;
 pub mod middleware;
 pub mod og;
+mod og_glyphs;
 pub mod openapi;
 pub mod otel;
 pub mod outbox;
 pub mod passkeys;
+#[cfg(feature = "webauthn")]
+pub mod passkeys_webauthn;
 pub mod pdf_signer;
 pub mod plugin;
 pub mod ppr;
 pub mod rate_limit;
 pub mod rebac;
 pub mod redis;
+#[cfg(feature = "redis-fred")]
+pub mod redis_fred;
 pub mod replica_pool;
 pub mod resilience;
 pub mod resumable_upload;
@@ -90,14 +99,17 @@ pub mod security_audit;
 pub mod seo;
 pub mod session;
 pub mod shield;
+pub mod sim;
 pub mod sse;
 pub mod static_files;
 pub mod storage;
 pub mod streaming;
+pub mod studio;
 pub mod suspense;
 pub mod telemetry;
 pub mod testing;
 pub mod turbo_stream;
+pub mod verify;
 pub mod web_push;
 pub mod ws;
 
@@ -128,9 +140,10 @@ pub use app::{
 
 // Authentication, JWT, OAuth2/PKCE, Password Hashing & TOTP 2FA
 pub use auth::{
-    base64url_decode, base64url_encode, constant_time_eq, validate_oidc_id_token, AuthConfig,
-    AuthStrategy, AuthUser, JwtClaims, JwtManager, JwtValidation, OAuthConfig, OAuthProvider,
-    OidcDiscovery, OidcIdTokenClaims, OidcJwk, OidcJwkSet, OidcValidation, PasswordHasher, Totp,
+    base64url_decode, base64url_encode, constant_time_eq, try_generate_crypto_salt_16,
+    validate_oidc_id_token, AuthConfig, AuthStrategy, AuthUser, Es256JwtSigner, JwtClaims,
+    JwtManager, JwtValidation, OAuthConfig, OAuthProvider, OidcDiscovery, OidcIdTokenClaims,
+    OidcJwk, OidcJwkSet, OidcValidation, PasswordHasher, RecommendedPasswordHasher, Totp,
     UserRateLimiter,
 };
 
@@ -165,17 +178,57 @@ pub use email::{extract_plain_text_from_node, EmailMessage, Mailer};
 
 // Dynamic Image Optimization Endpoint (`/_yav/image`)
 pub use image_opt::{
-    generate_blur_placeholder_from_bytes, generate_blur_svg_data_uri,
+    compute_compact_color_hash, generate_blur_placeholder_from_bytes, generate_blur_svg_data_uri,
     generate_blur_svg_document_from_bytes, image_optimizer_handler, optimize_image_bytes,
-    optimized_image_url, resolve_safe_asset_path, ImageOptParams, ImageOptRequest,
-    ImageOptimizerConfig, OutputFormat,
+    optimized_image_url, render_compact_color_hash_css, resolve_safe_asset_path, ImageDiskCacheDir,
+    ImageOptParams, ImageOptRequest, ImageOptimizerConfig, OutputFormat,
 };
 
 // Background Job Queue & Cron Scheduler
 pub use jobs::{JobId, JobInfo, JobQueue, JobStatus, PersistentJobQueue, PersistentJobRecord};
+#[cfg(feature = "durable-jobs")]
+pub use roadmap::jobs::AsyncJobQueue;
 
 // WebSockets & Real-time Fragment Broadcasting
-pub use ws::{ws_node_frame, ws_swap_frame, WsBroadcast, WsChannels};
+pub use ws::{
+    build_ws_upgrade_response, compute_ws_accept, decode_ws_frame, encode_ws_frame,
+    validate_ws_handshake, ws_node_frame, ws_swap_frame, WsBroadcast, WsChannels, WsFrame,
+    WsOpcode, WsPresence,
+};
+
+// Structured concurrency helpers (cancellation-on-drop fan-out and racing)
+pub use concurrency::{all_bounded, race_ok, try_all_bounded, with_timeout};
+
+// Deterministic simulation & fault-injection adapters
+pub use sim::{
+    Clock, FaultInjectingCache, FaultInjectingDatabase, FaultInjectingStorage, FaultPlan, SimClock,
+    SimFs, SimRng, SystemClock,
+};
+
+// Bounded flow model checking & counterexample shrinking
+pub use verify::{
+    check_random_sequences, explore_bounded, shrink_sequence, ExploreConfig, FlowModel, Verdict,
+    VerificationReport,
+};
+
+// Native async typed infrastructure adapters (v0.3+)
+pub use async_adapters::{
+    run_migrations_async, AsyncCacheAdapter, AsyncDatabaseAdapter, AsyncLlmAdapter,
+    AsyncLockBackend, AsyncMailAdapter, AsyncStorageAdapter, AsyncTxSession, BoxAsync, SqlRow,
+    SqlValue,
+};
+
+// Typed Content Collections & RSS 2.0
+pub use content::{
+    estimate_reading_time_mins, extract_toc, filter_entries, generate_rss_feed, load_collection,
+    paginate_entries, parse_content_entry, slugify_heading, ContentEntry, TocHeading,
+};
+
+// Integrated LiveDashboard & Read-Only DB Studio
+pub use studio::{
+    is_safe_table_identifier, render_studio_html, studio_router, studio_router_with_slow_queries,
+    SlowQueryEntry, SlowQueryLog, StudioQuery, StudioSnapshot,
+};
 
 // Error types
 pub use error::{render_error_page, YavError};
@@ -246,6 +299,10 @@ pub use streaming::{streaming_html, StreamingHtml};
 pub use suspense::Suspense;
 
 // OpenGraph dynamic SVG & PNG image generation
+#[cfg(feature = "ttf-fonts")]
+pub use og::draw_text_ttf;
+#[cfg(feature = "svg-raster")]
+pub use og::render_svg_to_png;
 pub use og::{
     generate_og_png, generate_og_svg, og_image_handler, og_image_png_url, og_image_url,
     OgImageParams,
@@ -265,6 +322,10 @@ pub use passkeys::{
     yav_passkey_script, PasskeyAuthOptions, PasskeyCredential, PasskeyManager,
     PasskeyRegistrationOptions,
 };
+#[cfg(feature = "webauthn")]
+pub use passkeys_webauthn::WebAuthnRelyingParty;
+#[cfg(feature = "redis-fred")]
+pub use redis_fred::FredRedisAdapter;
 
 // OpenTelemetry (OTLP) Distributed Tracing & W3C traceparent
 pub use otel::{global_tracer, otel_tracing_middleware, OtelTracer, SpanRecord, TraceParent};
@@ -279,8 +340,11 @@ pub use mcp::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, McpPrompt, McpResou
 pub use export_docs::{csv_response, pdf_response, CsvBuilder, PdfDocument, PdfTableRow};
 
 // Real-Time Live Queries & CDC Server-Push
+#[cfg(feature = "postgres")]
+pub use live_query::spawn_postgres_notify_bridge;
 pub use live_query::{
-    global_live_queries, live_query_sse_handler, LiveEvent, LiveQueryManager, LiveQueryStreamParams,
+    global_live_queries, live_query_sse_handler, spawn_redis_bridge, LiveEvent, LiveQueryManager,
+    LiveQueryStreamParams,
 };
 
 // Cryptographic Proof-of-Work Anti-Bot & Honeypot
@@ -392,6 +456,7 @@ pub mod prelude {
         Currency, IdempotencyStore, IdempotentRecord, Money, UsageMeter, WebhookVerifier,
     };
     pub use crate::cache::{CacheEntry, CachePolicy, CacheStats, SsrCache};
+    pub use crate::concurrency::{all_bounded, race_ok, try_all_bounded, with_timeout};
     pub use crate::db::{
         DbBackend, EmbeddedStore, FromDbValue, Migration, Migrator, Order, PoolConfig, QueryBuilder,
     };
@@ -490,6 +555,10 @@ pub mod prelude {
     };
     pub use crate::session::{SameSite, Session, SessionConfig, SessionSecret};
     pub use crate::shield::{pow_client_script, Honeypot, PowChallenge, PowShield};
+    pub use crate::sim::{
+        Clock, FaultInjectingCache, FaultInjectingDatabase, FaultInjectingStorage, FaultPlan,
+        SimClock, SimFs, SimRng, SystemClock,
+    };
     pub use crate::sse::{sse_channel, sse_response, SseMsg};
     pub use crate::static_files::{mime_type_for_path, resolve_static_path, serve_static_file};
     pub use crate::storage::{ObjectMeta, ObjectStorage, PresignedUrlSigner};
@@ -502,6 +571,10 @@ pub mod prelude {
     pub use crate::testing::{DomAssert, DomTag, TestClient, TestResponse};
     pub use crate::turbo_stream::{
         TurboAction, TurboMessage, TurboStream, YAV_TURBO_STREAM_SCRIPT,
+    };
+    pub use crate::verify::{
+        check_random_sequences, explore_bounded, shrink_sequence, ExploreConfig, FlowModel,
+        Verdict, VerificationReport,
     };
     pub use crate::web_push::{PushSubscription, VapidSigner, WebPushNotification};
     pub use crate::ws::{ws_node_frame, ws_swap_frame, WsBroadcast, WsChannels};

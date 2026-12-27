@@ -1,0 +1,40 @@
+[package]
+name = "yav-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+yav-core = { path = "../crates/yav-core" }
+yav-router = { path = "../crates/yav-router" }
+yav-build = { path = "../crates/yav-build", features = ["a11y", "ammonia"] }
+yav-server = { path = "../crates/yav-server" }
+
+[[bin]]
+name = "sanitize_html"
+path = "fuzz_targets/sanitize_html.rs"
+doc = false
+
+[[bin]]
+name = "url_decode"
+path = "fuzz_targets/url_decode.rs"
+doc = false
+
+[[bin]]
+name = "ws_frame"
+path = "fuzz_targets/ws_frame.rs"
+doc = false
+
+[[bin]]
+name = "router_match"
+path = "fuzz_targets/router_match.rs"
+doc = false
+
+[[bin]]
+name = "static_path"
+path = "fuzz_targets/static_path.rs"
+doc = false

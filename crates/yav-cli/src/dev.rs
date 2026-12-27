@@ -5,12 +5,11 @@
 //!
 //! ## Incremental HMR
 //!
-//! When a `.rs` file changes, `yav dev` determines the **affected crate** from the
-//! file path and runs `cargo check -p <crate>` before a full rebuild, drastically
-//! reducing round-trip time for single-crate changes. If the targeted check passes,
-//! only `cargo build` runs (which is typically very fast thanks to incremental
-//! compilation). The reload script uses **DOM morphing** instead of a full page
-//! reload, preserving scroll position, focus state, and form inputs.
+//! When a `.rs` file changes, `yav dev` runs a single incremental `cargo build`
+//! (avoiding redundant `cargo check` + `cargo build` + `cargo run` passes) and
+//! sends a graceful shutdown signal before restarting the server binary. The
+//! reload script uses **DOM morphing** instead of a full page reload, preserving
+//! scroll position, focus state, and form inputs.
 
 use crate::reload::ReloadServer;
 
@@ -153,7 +152,22 @@ async fn kill_server_child(mut child: tokio::process::Child) {
                 .args(["-TERM", "-P", &pid.to_string()])
                 .output()
                 .await;
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let timeout_ms: u64 = std::env::var("YAV_DEV_SHUTDOWN_TIMEOUT_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2_000)
+                .clamp(100, 30_000);
+            let deadline =
+                tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+            loop {
+                if let Ok(Some(_)) = child.try_wait() {
+                    return;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
             let _ = tokio::process::Command::new("kill")
                 .args(["-9", &format!("-{}", pid)])
                 .output()

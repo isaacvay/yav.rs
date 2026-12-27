@@ -115,12 +115,6 @@ pub const AVAILABLE_TEMPLATES: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Executes the `yav add <name>` command (compatibility wrapper).
-#[allow(dead_code)]
-pub fn run(component_name: &str) -> Result<(), Box<dyn std::error::Error>> {
-    run_with_force(component_name, false)
-}
-
 /// Executes the `yav add <name> [--force]` command.
 pub fn run_with_force(component_name: &str, force: bool) -> Result<(), Box<dyn std::error::Error>> {
     let name_lower = component_name.to_lowercase();
@@ -191,4 +185,20 @@ pub fn run_with_force(component_name: &str, force: bool) -> Result<(), Box<dyn s
     println!("\x1b[90m  Usage: use crate::components::{};\x1b[0m", stem);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_available_templates_non_empty_and_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for (name, file, content) in AVAILABLE_TEMPLATES {
+            assert!(!name.is_empty());
+            assert!(file.ends_with(".rs"));
+            assert!(!content.is_empty());
+            assert!(seen.insert(*name), "duplicate template name: {name}");
+        }
+    }
 }

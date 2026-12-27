@@ -35,14 +35,44 @@ pub enum TestMode {
 fn parse_test_flags(args: &[String]) -> (TestMode, Vec<String>) {
     let mut mode = TestMode::Unit;
     let mut cargo_args = Vec::new();
+    let mut affected = false;
+    let mut base_ref: Option<String> = None;
 
-    for arg in args {
-        match arg.as_str() {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
             "--e2e" => mode = TestMode::E2e,
             "--visual" => mode = TestMode::Visual,
             "--coverage" => mode = TestMode::Coverage,
             "--snapshot" => mode = TestMode::Snapshot,
-            other => cargo_args.push(other.to_string()),
+            "--affected" => affected = true,
+            "--base" => {
+                if let Some(next) = args.get(i + 1) {
+                    base_ref = Some(next.clone());
+                    i += 1;
+                }
+            }
+            other => {
+                if let Some(val) = other.strip_prefix("--base=") {
+                    base_ref = Some(val.to_string());
+                } else {
+                    cargo_args.push(other.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if affected {
+        let changed =
+            crate::affected::detect_changed_files(std::path::Path::new("."), base_ref.as_deref());
+        let plan = crate::affected::compute_affected_plan(&changed);
+        let pkg_args = crate::affected::cargo_package_args(&plan);
+        if !pkg_args.is_empty() {
+            let mut combined = pkg_args;
+            combined.extend(cargo_args);
+            cargo_args = combined;
         }
     }
 
@@ -265,5 +295,13 @@ mod tests {
         let (mode, rest) = parse_test_flags(&args);
         assert_eq!(mode, TestMode::Coverage);
         assert_eq!(rest, vec!["-p", "yav-core"]);
+    }
+
+    #[test]
+    fn test_parse_test_flags_affected_base_consumed() {
+        let args: Vec<String> = vec!["--affected".into(), "--base".into(), "HEAD~1".into()];
+        let (mode, rest) = parse_test_flags(&args);
+        assert_eq!(mode, TestMode::Unit);
+        assert!(!rest.iter().any(|a| a == "--base" || a == "HEAD~1"));
     }
 }

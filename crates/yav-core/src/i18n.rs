@@ -104,9 +104,19 @@ fn locale_separators(locale: &str) -> (char, char) {
 }
 
 /// Format a floating-point number with locale-appropriate grouping and decimal separators.
+///
+/// Supports Swiss apostrophe grouping (`de-CH`, `fr-CH`, `it-CH`) and Indian
+/// lakh/crore 2-2-3 grouping (`en-IN`, `hi`).
 #[must_use]
 pub fn format_number(locale: &str, value: f64, decimals: usize) -> String {
-    let (thousands_sep, decimal_sep) = locale_separators(locale);
+    let norm = locale.to_ascii_lowercase().replace('_', "-");
+    let base = norm.split('-').next().unwrap_or(norm.as_str());
+    let (thousands_sep, decimal_sep) = if norm.ends_with("-ch") {
+        ('\'', '.')
+    } else {
+        locale_separators(locale)
+    };
+    let is_indian = norm == "en-in" || base == "hi";
     let sign = if value.is_sign_negative() && value != 0.0 {
         "-"
     } else {
@@ -117,9 +127,18 @@ pub fn format_number(locale: &str, value: f64, decimals: usize) -> String {
         Some((i, f)) => (i, Some(f)),
         None => (abs_str.as_str(), None),
     };
-    let mut grouped = String::with_capacity(int_part.len() + int_part.len() / 3);
+    let mut grouped = String::with_capacity(int_part.len() + int_part.len() / 2);
+    let len = int_part.len();
     for (idx, ch) in int_part.chars().enumerate() {
-        if idx > 0 && (int_part.len() - idx).is_multiple_of(3) {
+        let remaining = len - idx;
+        let insert_sep = if idx == 0 {
+            false
+        } else if is_indian && len > 3 {
+            remaining == 3 || (remaining > 3 && (remaining - 3).is_multiple_of(2))
+        } else {
+            remaining.is_multiple_of(3)
+        };
+        if insert_sep {
             grouped.push(thousands_sep);
         }
         grouped.push(ch);
@@ -130,12 +149,50 @@ pub fn format_number(locale: &str, value: f64, decimals: usize) -> String {
     }
 }
 
+/// Resolve the English/French/Spanish ordinal suffix category for `count`.
+#[must_use]
+pub fn format_ordinal(locale: &str, count: u64) -> String {
+    let base = locale
+        .split(['-', '_'])
+        .next()
+        .unwrap_or(locale)
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "fr" => {
+            if count == 1 {
+                "1er".to_string()
+            } else {
+                format!("{count}e")
+            }
+        }
+        "es" | "it" | "pt" => format!("{count}.º"),
+        _ => {
+            let mod100 = count % 100;
+            let suffix = if (11..=13).contains(&mod100) {
+                "th"
+            } else {
+                match count % 10 {
+                    1 => "st",
+                    2 => "nd",
+                    3 => "rd",
+                    _ => "th",
+                }
+            };
+            format!("{count}{suffix}")
+        }
+    }
+}
+
 /// Format a currency amount according to `locale` conventions and ISO 4217 `currency` code.
+///
+/// Honors 0-decimal currencies (`JPY`, `KRW`, `VND`), 2-decimal currencies, and
+/// 3-decimal ISO 4217 currencies (`BHD`, `KWD`, `OMR`, `TND`, `JOD`).
 #[must_use]
 pub fn format_currency(locale: &str, amount: f64, currency: &str) -> String {
     let code = currency.to_ascii_uppercase();
     let decimals = match code.as_str() {
-        "JPY" | "KRW" => 0,
+        "JPY" | "KRW" | "VND" => 0,
+        "BHD" | "KWD" | "OMR" | "TND" | "JOD" => 3,
         _ => 2,
     };
     let formatted = format_number(locale, amount, decimals);
@@ -925,5 +982,16 @@ mod tests {
         assert_eq!(format_date_iso("fr-FR", "2026-12-21"), "21/12/2026");
         assert_eq!(format_date_iso("de-DE", "2026-12-21"), "21.12.2026");
         assert_eq!(format_date_iso("en-US", "2026-12-21"), "Dec 21, 2026");
+    }
+
+    #[test]
+    fn test_v03_locale_grouping_ordinals_and_3dec_currencies() {
+        assert_eq!(format_number("de-CH", 1234567.89, 2), "1'234'567.89");
+        assert_eq!(format_number("en-IN", 12345678.5, 1), "1,23,45,678.5");
+        assert_eq!(format_currency("en-US", 12.345, "BHD"), "12.345 BHD");
+        assert_eq!(format_ordinal("en", 1), "1st");
+        assert_eq!(format_ordinal("en", 12), "12th");
+        assert_eq!(format_ordinal("fr", 1), "1er");
+        assert_eq!(format_ordinal("fr", 3), "3e");
     }
 }

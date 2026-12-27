@@ -370,12 +370,19 @@ impl FileSystemRouter {
     }
 
     /// Populate a [`RouteTable`] with the discovered routes for a given HTTP method.
+    ///
+    /// Registers both the parameterized route and its omitted-segment base route
+    /// for optional catch-all (`[[...slug]]`) and optional param (`[[id]]`) routes.
     pub fn populate_table(&self, table: &mut RouteTable, method: &str) {
         for r in &self.discovered {
             let handler = r.file_path.to_string_lossy();
             table.add(Route::new(method, &r.path_pattern, handler.as_ref()));
             if r.is_optional_catch_all {
-                if let Some(pos) = r.path_pattern.rfind("/*") {
+                let opt_pos = r
+                    .path_pattern
+                    .rfind("/*")
+                    .or_else(|| r.path_pattern.rfind("/:"));
+                if let Some(pos) = opt_pos {
                     let base = if pos == 0 {
                         "/"
                     } else {

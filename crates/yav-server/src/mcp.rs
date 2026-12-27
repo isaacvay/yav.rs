@@ -124,23 +124,33 @@ impl McpServer {
         let params = req.params.clone().unwrap_or_else(|| json!({}));
 
         match req.method.as_str() {
-            "initialize" => JsonRpcResponse {
-                jsonrpc: "2.0".to_string(),
-                id,
-                result: Some(json!({
-                    "protocolVersion": "2024-11-05",
-                    "serverInfo": {
-                        "name": self.name,
-                        "version": self.version
-                    },
-                    "capabilities": {
-                        "tools": { "listChanged": false },
-                        "resources": { "subscribe": false, "listChanged": false },
-                        "prompts": { "listChanged": false }
-                    }
-                })),
-                error: None,
-            },
+            "initialize" => {
+                let requested = params
+                    .get("protocolVersion")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("2025-06-18");
+                let negotiated = match requested {
+                    "2024-11-05" | "2025-03-26" | "2025-06-18" => requested,
+                    _ => "2025-06-18",
+                };
+                JsonRpcResponse {
+                    jsonrpc: "2.0".to_string(),
+                    id,
+                    result: Some(json!({
+                        "protocolVersion": negotiated,
+                        "serverInfo": {
+                            "name": self.name,
+                            "version": self.version
+                        },
+                        "capabilities": {
+                            "tools": { "listChanged": false },
+                            "resources": { "subscribe": false, "listChanged": false },
+                            "prompts": { "listChanged": false }
+                        }
+                    })),
+                    error: None,
+                }
+            }
             "tools/list" => {
                 let specs = self.tools.list_tools();
                 let mcp_tools: Vec<Value> = specs
@@ -428,14 +438,50 @@ impl McpServer {
                     Ok(b) => b,
                     Err(_) => return StatusCode::BAD_REQUEST.into_response(),
                 };
+                // Support both single JSON-RPC 2.0 requests and Streamable HTTP batch arrays.
+                if let Ok(batch) = serde_json::from_slice::<Vec<JsonRpcRequest>>(&bytes) {
+                    if batch.is_empty() {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    }
+                    let responses: Vec<JsonRpcResponse> = batch
+                        .iter()
+                        .filter_map(|r| {
+                            if r.id.is_none() {
+                                let _ = srv.handle_rpc(r);
+                                None
+                            } else {
+                                Some(srv.handle_rpc(r))
+                            }
+                        })
+                        .collect();
+                    if responses.is_empty() {
+                        return StatusCode::ACCEPTED.into_response();
+                    }
+                    return Json(responses).into_response();
+                }
                 match serde_json::from_slice::<JsonRpcRequest>(&bytes) {
                     Ok(rpc_req) => {
+                        let is_init = rpc_req.method == "initialize";
                         let is_notification = rpc_req.id.is_none();
                         let resp = srv.handle_rpc(&rpc_req);
                         if is_notification {
                             StatusCode::ACCEPTED.into_response()
                         } else {
-                            Json(resp).into_response()
+                            let mut http_resp = Json(resp).into_response();
+                            if is_init {
+                                let mut rnd = [0u8; 16];
+                                if getrandom::getrandom(&mut rnd).is_ok() {
+                                    let mut sid = String::with_capacity(32);
+                                    for b in rnd {
+                                        use std::fmt::Write;
+                                        let _ = write!(&mut sid, "{b:02x}");
+                                    }
+                                    if let Ok(hv) = axum::http::HeaderValue::from_str(&sid) {
+                                        http_resp.headers_mut().insert("mcp-session-id", hv);
+                                    }
+                                }
+                            }
+                            http_resp
                         }
                     }
                     Err(_) => StatusCode::BAD_REQUEST.into_response(),

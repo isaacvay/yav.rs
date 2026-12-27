@@ -90,10 +90,30 @@ pub struct OutboxStats {
 }
 
 /// Central Transactional Outbox engine managing reliable message dispatch.
+///
+/// NOTE: The default constructor keeps records in memory (for tests/single-node dev).
+/// Call [`Self::prune_delivered`] periodically in memory mode, or persist via
+/// SQL (`yav_outbox`) using [`OUTBOX_TABLE_SQL`] inside your DB transaction for
+/// production dual-write atomicity.
 #[derive(Debug, Clone, Default)]
 pub struct TransactionalOutbox {
     messages: Arc<RwLock<Vec<OutboxMessage>>>,
 }
+
+/// Portable SQL DDL for a persistent transactional outbox table.
+pub const OUTBOX_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS yav_outbox (\
+    id TEXT PRIMARY KEY, \
+    event_type TEXT NOT NULL, \
+    aggregate_type TEXT NOT NULL, \
+    aggregate_id TEXT NOT NULL, \
+    payload TEXT NOT NULL, \
+    status TEXT NOT NULL DEFAULT 'pending', \
+    attempts INTEGER NOT NULL DEFAULT 0, \
+    max_attempts INTEGER NOT NULL DEFAULT 5, \
+    created_at BIGINT NOT NULL, \
+    next_attempt_at BIGINT NOT NULL, \
+    last_error TEXT\
+)";
 
 impl TransactionalOutbox {
     /// Create a new in-memory transactional outbox.
@@ -101,6 +121,29 @@ impl TransactionalOutbox {
         Self {
             messages: Arc::new(RwLock::new(Vec::new())),
         }
+    }
+
+    /// Remove delivered messages older than `keep_latest` entries to bound RAM usage.
+    pub fn prune_delivered(&self, keep_latest: usize) -> usize {
+        let mut lock = self.messages.write().unwrap_or_else(|e| e.into_inner());
+        let delivered_count = lock
+            .iter()
+            .filter(|m| m.status == OutboxStatus::Delivered)
+            .count();
+        if delivered_count <= keep_latest {
+            return 0;
+        }
+        let mut to_drop = delivered_count - keep_latest;
+        let before = lock.len();
+        lock.retain(|m| {
+            if to_drop > 0 && m.status == OutboxStatus::Delivered {
+                to_drop -= 1;
+                false
+            } else {
+                true
+            }
+        });
+        before - lock.len()
     }
 
     /// Record a domain event inside the outbox (call this inside your DB transaction).

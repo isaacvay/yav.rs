@@ -76,19 +76,36 @@ impl DomainEvent {
     }
 }
 
-/// Thread-safe in-memory event store with optimistic concurrency verification.
-#[derive(Debug, Clone, Default)]
+/// Thread-safe in-memory event store with optimistic concurrency verification
+/// and optional retention cap (`with_max_events`).
+///
+/// For durable multi-node event sourcing, persist events through your
+/// `AsyncDatabaseAdapter` / SQL `yav_events` table.
+#[derive(Debug, Clone)]
 pub struct EventStore {
     streams: Arc<RwLock<HashMap<String, Vec<DomainEvent>>>>,
     global_log: Arc<RwLock<Vec<DomainEvent>>>,
+    max_global_events: usize,
+}
+
+impl Default for EventStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl EventStore {
     #[must_use]
     pub fn new() -> Self {
+        Self::with_max_events(100_000)
+    }
+
+    #[must_use]
+    pub fn with_max_events(max_global_events: usize) -> Self {
         Self {
             streams: Arc::new(RwLock::new(HashMap::new())),
             global_log: Arc::new(RwLock::new(Vec::new())),
+            max_global_events: max_global_events.max(16),
         }
     }
 
@@ -119,6 +136,10 @@ impl EventStore {
         stream.push(event.clone());
 
         let mut global = self.global_log.write().unwrap_or_else(|e| e.into_inner());
+        if global.len() >= self.max_global_events {
+            let drain_count = global.len() - self.max_global_events + 1;
+            global.drain(0..drain_count);
+        }
         global.push(event.clone());
 
         Ok(event)

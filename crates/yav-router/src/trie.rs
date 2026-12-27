@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use crate::matcher::{compare_route_priority, match_route, parse_query_string};
+use crate::matcher::{compare_route_priority, parse_query_string};
 use crate::route::{Route, RouteMatch, RouteSegment};
 
 /// A node in the Radix Route Trie.
@@ -46,19 +46,15 @@ impl RouteTrie {
                     curr = curr.static_children.entry(s.clone()).or_default();
                 }
                 RouteSegment::Dynamic(param) => {
-                    if curr.dynamic_child.is_none() {
-                        curr.dynamic_child =
-                            Some((param.clone(), Box::new(RouteTrieNode::default())));
-                    }
-                    let (_, ref mut next_node) = curr.dynamic_child.as_mut().unwrap();
+                    let (_, next_node) = curr
+                        .dynamic_child
+                        .get_or_insert_with(|| (param.clone(), Box::new(RouteTrieNode::default())));
                     curr = next_node;
                 }
                 RouteSegment::CatchAll(param) => {
-                    if curr.catch_all_child.is_none() {
-                        curr.catch_all_child =
-                            Some((param.clone(), Box::new(RouteTrieNode::default())));
-                    }
-                    let (_, ref mut next_node) = curr.catch_all_child.as_mut().unwrap();
+                    let (_, next_node) = curr
+                        .catch_all_child
+                        .get_or_insert_with(|| (param.clone(), Box::new(RouteTrieNode::default())));
                     curr = next_node;
                 }
             }
@@ -67,7 +63,8 @@ impl RouteTrie {
         curr.routes.push(route);
     }
 
-    /// Resolve an incoming HTTP method and URL in $O(L)$ trie traversal.
+    /// Resolve an incoming HTTP method and URL in a single $O(L)$ trie traversal
+    /// without re-splitting paths or calling `match_route`.
     #[must_use]
     pub fn resolve(&self, method: &str, raw_url: &str) -> Option<RouteMatch> {
         let url_without_hash = raw_url.split('#').next().unwrap_or(raw_url);
@@ -78,16 +75,37 @@ impl RouteTrie {
         let req_segments: Vec<&str> = path_part.split('/').filter(|s| !s.is_empty()).collect();
 
         let best_route = self.match_node(&self.root, &req_segments, 0, method)?;
-        let match_result = match_route(best_route, method, raw_url)?;
-        let query = query_str
-            .map(parse_query_string)
-            .unwrap_or(match_result.query);
 
-        Some(RouteMatch::new(
-            best_route.clone(),
-            match_result.params,
-            query,
-        ))
+        // Bind parameter names directly from `best_route.segments` so sibling dynamic
+        // routes sharing a trie node (e.g. `/users/:id` and `/users/:user_id/posts/:post_id`)
+        // always receive their own declared parameter names.
+        let mut params = HashMap::new();
+        for (idx, seg) in best_route.segments.iter().enumerate() {
+            match seg {
+                RouteSegment::Dynamic(name) => {
+                    if let Some(raw_seg) = req_segments.get(idx) {
+                        params.insert(
+                            name.clone(),
+                            crate::matcher::percent_decode_path_segment(raw_seg),
+                        );
+                    }
+                }
+                RouteSegment::CatchAll(name) => {
+                    let rest = req_segments[idx.min(req_segments.len())..]
+                        .iter()
+                        .map(|s| crate::matcher::percent_decode_path_segment(s))
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    params.insert(name.clone(), rest);
+                    break;
+                }
+                RouteSegment::Static(_) => {}
+            }
+        }
+
+        let query = query_str.map(parse_query_string).unwrap_or_default();
+
+        Some(RouteMatch::new(best_route.clone(), params, query))
     }
 
     fn match_node<'a>(
@@ -111,7 +129,7 @@ impl RouteTrie {
             };
         };
 
-        // 1. If at end of segments, check terminal routes on this node
+        // 1. Terminal routes at exact path depth
         if index == segments.len() {
             for r in &node.routes {
                 if r.matches_method(method) {
@@ -124,14 +142,14 @@ impl RouteTrie {
             let decoded = crate::matcher::percent_decode_path_segment(segments[index]);
             let seg = decoded.as_str();
 
-            // 2. Try static branch (Priority: Highest)
+            // 2. Static branch (highest priority)
             if let Some(static_child) = node.static_children.get(seg) {
                 if let Some(r) = self.match_node(static_child, segments, index + 1, method) {
                     consider(r);
                 }
             }
 
-            // 3. Try dynamic branch (Priority: Medium)
+            // 3. Dynamic branch (medium priority)
             if let Some((_, ref dynamic_child)) = node.dynamic_child {
                 if let Some(r) = self.match_node(dynamic_child, segments, index + 1, method) {
                     consider(r);
@@ -139,7 +157,7 @@ impl RouteTrie {
             }
         }
 
-        // 4. Catch-all branch is terminal (no exponential backtracking over suffixes)
+        // 4. Catch-all terminal branch
         if let Some((_, ref catch_all_node)) = node.catch_all_child {
             for r in &catch_all_node.routes {
                 if r.matches_method(method) {

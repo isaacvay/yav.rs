@@ -148,24 +148,26 @@ body {
     yav_core::document_shell(&doc_title, head_extra, &body, "")
 }
 
-impl IntoResponse for YavError {
-    fn into_response(self) -> Response {
-        let (status, title, message) = match &self {
+impl YavError {
+    fn status_title_and_detail(&self) -> (StatusCode, &'static str, &'static str, String) {
+        match self {
             YavError::NotFound => (
                 StatusCode::NOT_FOUND,
+                "https://yav.rs/errors/not-found",
                 "Page Not Found",
-                "The requested resource could not be found on this server.",
+                "The requested resource could not be found on this server.".to_string(),
             ),
             YavError::Internal(msg) => {
                 tracing::error!(%msg, "Internal Server Error");
                 // Never leak internal error detail to clients in production.
                 let display_msg = if crate::session::is_production_mode() {
-                    "An internal server error occurred. Please try again later."
+                    "An internal server error occurred. Please try again later.".to_string()
                 } else {
-                    msg.as_str()
+                    msg.clone()
                 };
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
+                    "https://yav.rs/errors/internal",
                     "Internal Server Error",
                     display_msg,
                 )
@@ -175,15 +177,71 @@ impl IntoResponse for YavError {
                 // In production, do not leak internal detail (file paths, SQL, etc.)
                 // that might have been wrapped in a BadRequest by lower layers.
                 let display_msg = if crate::session::is_production_mode() {
-                    "The request could not be processed."
+                    "The request could not be processed.".to_string()
                 } else {
-                    msg.as_str()
+                    msg.clone()
                 };
-                (StatusCode::BAD_REQUEST, "Bad Request", display_msg)
+                (
+                    StatusCode::BAD_REQUEST,
+                    "https://yav.rs/errors/bad-request",
+                    "Bad Request",
+                    display_msg,
+                )
             }
-        };
+        }
+    }
 
-        let html = render_error_page(status, title, message);
+    /// Render this error as an RFC 9457 Problem Details JSON response (`application/problem+json`).
+    #[must_use]
+    pub fn into_problem_response(self, request_id: Option<&str>) -> Response {
+        let (status, type_uri, title, detail) = self.status_title_and_detail();
+        let mut body = serde_json::json!({
+            "type": type_uri,
+            "title": title,
+            "status": status.as_u16(),
+            "detail": detail,
+        });
+        if let (Some(rid), Some(obj)) = (request_id, body.as_object_mut()) {
+            obj.insert(
+                "request_id".to_string(),
+                serde_json::Value::String(rid.to_string()),
+            );
+        }
+        (
+            status,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "application/problem+json; charset=utf-8",
+            )],
+            body.to_string(),
+        )
+            .into_response()
+    }
+
+    /// Return RFC 9457 `application/problem+json` when `Accept` prefers JSON,
+    /// otherwise fall back to the HTML error page.
+    #[must_use]
+    pub fn into_negotiated_response(
+        self,
+        accept: Option<&str>,
+        request_id: Option<&str>,
+    ) -> Response {
+        let wants_json = accept.is_some_and(|h| {
+            let lower = h.to_ascii_lowercase();
+            lower.contains("application/problem+json") || lower.contains("application/json")
+        });
+        if wants_json {
+            self.into_problem_response(request_id)
+        } else {
+            self.into_response()
+        }
+    }
+}
+
+impl IntoResponse for YavError {
+    fn into_response(self) -> Response {
+        let (status, _type_uri, title, message) = self.status_title_and_detail();
+        let html = render_error_page(status, title, &message);
         (
             status,
             [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
@@ -275,5 +333,42 @@ mod tests {
         let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "file missing");
         let from_io: YavError = io_err.into();
         assert!(matches!(from_io, YavError::Internal(_)));
+    }
+
+    #[tokio::test]
+    async fn problem_json_and_content_negotiation() {
+        let resp = YavError::BadRequest("bad field".into()).into_problem_response(Some("req-42"));
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/problem+json; charset=utf-8")
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["status"], 400);
+        assert_eq!(json["request_id"], "req-42");
+
+        let html_resp =
+            YavError::NotFound.into_negotiated_response(Some("text/html"), Some("req-1"));
+        assert_eq!(
+            html_resp
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        let json_resp =
+            YavError::NotFound.into_negotiated_response(Some("application/json"), Some("req-2"));
+        assert_eq!(
+            json_resp
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/problem+json; charset=utf-8")
+        );
     }
 }

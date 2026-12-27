@@ -212,19 +212,13 @@ pub fn yav_component_impl(input: YavComponentInput) -> Result<TokenStream> {
         .replace("<slot/>", "{props.children.clone()}")
         .replace("<slot></slot>", "{props.children.clone()}");
 
-    // Frontmatter parsing & transpilation
+    // Normalize CRLF -> LF before frontmatter transpilation so Windows `.yav` files work cleanly.
     let (preamble, props_type) = if let Some((fm, fm_line)) = frontmatter_with_line {
-        let mut transpiled_fm = transpile_frontmatter(fm);
+        let normalized_fm = fm.replace("\r\n", "\n");
+        let mut transpiled_fm = transpile_frontmatter(&normalized_fm);
         let has_props = transpiled_fm.contains("struct Props");
         if has_props && has_slot && !transpiled_fm.contains("pub children:") {
-            transpiled_fm = transpiled_fm.replace(
-                "pub struct Props {\n",
-                "pub struct Props {\n    pub children: Vec<::yav::prelude::Node>,\n",
-            );
-            transpiled_fm = transpiled_fm.replace(
-                "        Self {\n",
-                "        Self {\n            children: Vec::new(),\n",
-            );
+            transpiled_fm = inject_slot_children_field(&transpiled_fm);
         }
         let fm_tokens: TokenStream =
             transpiled_fm.parse().map_err(|e: proc_macro2::LexError| {
@@ -527,6 +521,27 @@ fn convert_import_statement(line: &str) -> Option<String> {
     } else {
         Some(format!("use {rust_source}::{symbols};"))
     }
+}
+
+/// Insert `pub children: Vec<::yav::prelude::Node>` into `struct Props { ... }`
+/// and `children: Vec::new()` into `Self { ... }` regardless of indentation or line endings.
+fn inject_slot_children_field(code: &str) -> String {
+    let mut out = code.replace("\r\n", "\n");
+    if let Some(props_idx) = out.find("struct Props") {
+        if let Some(brace_rel) = out[props_idx..].find('{') {
+            let insert_at = props_idx + brace_rel + 1;
+            out.insert_str(insert_at, "\n    pub children: Vec<::yav::prelude::Node>,");
+        }
+    }
+    if let Some(impl_idx) = out.find("impl Default for Props") {
+        if let Some(self_rel) = out[impl_idx..].find("Self") {
+            if let Some(brace_rel) = out[impl_idx + self_rel..].find('{') {
+                let insert_at = impl_idx + self_rel + brace_rel + 1;
+                out.insert_str(insert_at, "\n            children: Vec::new(),");
+            }
+        }
+    }
+    out
 }
 
 /// Extracts an optional `<style scoped>...</style>` block from a `.yav` template

@@ -613,6 +613,21 @@ pub fn derive_model_impl(input: DeriveInput) -> Result<TokenStream> {
                 rows.into_iter().map(|r| Self::from_row_map(&r)).collect()
             }
 
+            /// Returns a parameterized keyset/cursor pagination SQL query (`WHERE pk > $1 ORDER BY pk ASC LIMIT $2`).
+            pub fn paginate_cursor_sql() -> ::std::string::String {
+                format!("SELECT * FROM {} WHERE {} > $1 ORDER BY {} ASC LIMIT $2", #table_name, #pk, #pk)
+            }
+
+            /// Returns a parameterized soft-delete SQL statement setting `deleted_at = $2`.
+            pub fn soft_delete_sql() -> ::std::string::String {
+                format!("UPDATE {} SET deleted_at = $2 WHERE {} = $1", #table_name, #pk)
+            }
+
+            /// Returns a query selecting only active (non-soft-deleted) rows (`WHERE deleted_at IS NULL`).
+            pub fn find_active_sql() -> ::std::string::String {
+                format!("SELECT * FROM {} WHERE deleted_at IS NULL", #table_name)
+            }
+
             /// Execute `SELECT COUNT(*) AS cnt` against a [`DatabaseAdapter`](::yav::server::adapters::DatabaseAdapter).
             pub fn count(
                 db: &dyn ::yav::server::adapters::DatabaseAdapter,

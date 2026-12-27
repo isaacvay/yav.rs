@@ -111,6 +111,8 @@ host = "127.0.0.1"
 
 [tailwind]
 enabled = true
+# Default v3.4.17 supports every platform including Windows ARM64.
+# On Linux x64/arm64, macOS x64/arm64, and Windows x64 you can pin "4.3.5" (SHA-256 verified).
 version = "3.4.17"
 input = "src/styles/app.css"
 output = "public/styles.css"
@@ -204,9 +206,6 @@ pub fn AppLayout(props: AppLayoutProps) -> Node {
                 <meta name="theme-color" content="#0b0b0c" />
                 <link rel="icon" type="image/svg+xml" href="/public/favicon.svg" />
                 <link rel="alternate icon" type="image/x-icon" href="/favicon.ico" />
-                <link rel="preconnect" href="https://fonts.googleapis.com" />
-                <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-                <link href="https://fonts.googleapis.com/css2?family=Geist:wght@300..800&family=Geist+Mono:wght@400..700&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet" />
             </Head>
 
             <div class="bp-grid" aria-hidden="true"></div>
@@ -456,7 +455,9 @@ pub async fn not_found(_req: Request) -> yav::server::HtmlPage {
     std::fs::write(target_dir.join("src/components/mod.rs"), components_mod)?;
 
     // 10. Generate src/styles/app.css (Editorial Blueprint Design System)
-    let app_css = r#"@import url('https://fonts.googleapis.com/css2?family=Geist:wght@300..800&family=Geist+Mono:wght@400..700&family=Instrument+Serif:ital@0;1&display=swap');
+    let app_css = r#"/* Self-hosted fonts can be placed under /public/fonts/ and loaded via local @font-face rules
+ * so the default strict CSP (style-src 'self' 'unsafe-inline'; font-src 'self' data:) remains intact.
+ */
 
 @tailwind base;
 @tailwind components;

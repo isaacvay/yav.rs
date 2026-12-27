@@ -16,7 +16,7 @@ bundle for validation and CI, not a recommended production default.
 
 ```toml
 [dependencies]
-yav = { version = "0.2.6", features = ["sqlite", "validation", "smtp"] }
+yav = { version = "0.3.0", features = ["sqlite", "validation", "smtp"] }
 ```
 
 ```bash
@@ -46,16 +46,29 @@ enabled; the `roadmap` module itself is always present and may be empty.
 | `otel-sdk` | `roadmap::otel` | `otlp_exporter`, `tracer_provider`, `install_propagator` | OTLP/HTTP span exporter, batch tracer provider with `service.name`, and the W3C Trace Context propagator. |
 | `object-storage` | `roadmap::storage` | `ObjectStoreAdapter::new` | Wraps a caller-supplied `object_store::ObjectStore` for `put`/`get`/`delete`. |
 | `http-llm` | `roadmap::llm` | `HttpLlmAdapter::new`, `from_env` | Calls an OpenAI-compatible `/v1/chat/completions` or `/v1/embeddings` endpoint through the existing `reqwest` dependency. Requires `YAV_LLM_API_KEY` (`YAV_LLM_BASE_URL` optional). |
+| `redis-tls` | `redis` | `RedisConfig::parse_url("rediss://...")`, `RedisPool` | Native `tokio-rustls` + `webpki-roots` TLS support for `RedisClient`, `RedisPool`, and `RedisPubSub`. |
+| `redis-fred` | `redis_fred` | `FredRedisAdapter` | Pooled `fred 10.1` Redis client with `rustls-ring`, cluster/sentinel, RESP3, and `AsyncCacheAdapter` / `AsyncLockBackend`. |
+| `avif` | `image_opt`, `image_pipeline` | `OutputFormat::Avif`, `encode_avif_rgba` | Pure-Rust AVIF encoding powered by `ravif 0.13` (`rav1e`) with automatic `Accept: image/avif` negotiation. |
+| `webp-lossy` | `image_opt` | `OutputFormat::WebP` | Lossy WebP encoding via `webp 0.3` (`libwebp`) when `quality < 100`, lossless at `quality == 100`. |
+| `webauthn` | `passkeys_webauthn` | `WebAuthnRelyingParty` | Full W3C WebAuthn Level 2/3 attestation, discoverable/resident keys, and conditional UI via `webauthn-rs 0.6`. |
+| `svg-raster` | `og` | `render_svg_to_png` | Full SVG-to-PNG rasterization via `resvg 0.51` (`usvg` + `tiny-skia` + system `fontdb`). |
+| `ttf-fonts` | `og` | `draw_text_ttf` | Anti-aliased TrueType/OpenType text rendering onto RGBA buffers via `ab_glyph 0.2`. |
+| `html5-sanitizer` | `federation` | `sanitize_upstream_fragment` | Delegates fragment sanitization to `yav_build::sanitize_html5` (`ammonia 4.2` + `html5ever`/`scraper` fallback). |
+| `markdown` | `content` | `parse_content_entry`, `load_collection` | Renders Content Collections with `pulldown-cmark` GFM instead of the zero-dep fallback renderer. |
+| `durable-jobs-sqlite` / `durable-jobs-postgres` | `roadmap::jobs` | `AsyncJobQueue`, `SqliteJobQueue`, `PgJobQueue` | Split backend features so PostgreSQL deployments no longer pull `sqlx/sqlite`; `AsyncJobQueue` uses native `BIGINT`/`INTEGER` columns and direct B-tree indexing. |
 
 ## Build, core, icons and CLI features
 
 | Feature | Crate | Main entry points | What it actually does |
 |---|---|---|---|
-| `a11y` | `yav-build` | `lint_html`, `lint_report_html` | Static HTML checks for `img-alt`, `button-name`, `input-label`, `link-name`, `html-lang`. |
+| `a11y` | `yav-build` | `lint_html`, `lint_report_html`, `sanitize_html5` | Static HTML checks for `img-alt`, `button-name`, `input-label`, `link-name`, `html-lang`, plus iterative HTML5 sanitizer fallback. |
+| `ammonia` | `yav-build` | `sanitize_html5` | Switches `sanitize_html5` to the `ammonia 4.2` browser-grade HTML sanitizer. |
+| `tantivy-search` | `yav-build` | `TantivySearchIndex` | Full-text BM25 inverted search engine (in-memory or on-disk) powered by `tantivy 0.27`. |
 | `markdown` | `yav-build` | `render_markdown`, `highlight_code` | GFM rendering through `pulldown-cmark` with raw HTML disabled, plus `syntect` highlighting. |
 | `i18n-advanced` | `yav-core` | `FluentCatalog::{new, format}`, `choose_plural` | Fluent message catalogs with typed arguments; minimal plural rules for en/fr/de/es. |
 | `icon-minify` | `yav-icons` | `allowed_icon_names`, `is_allowed` | Deterministic build-time allowlist hook exposed by `build.rs`. |
 | `dx-inspect` | `yav-cli` | `dx::workspace_summary` | Prints a `cargo metadata` workspace summary at CLI startup. |
+| `lsp-tower` | `yav-cli` | `yav lsp --tower` | Async `tower-lsp-server 0.23` (`tower 0.5`) LSP transport reusing core completions and diagnostics. |
 
 ## Boundaries that still apply
 
@@ -80,8 +93,10 @@ enabled; the `roadmap` module itself is always present and may be empty.
   application code and scan `#[derive(Serialize/Deserialize/ApiSchema/TS/JsonSchema)]`
   structs into `types.d.ts` and `openapi.json` via `yav generate`.
 - **`a11y` is a static rule set**, not an automated WCAG audit or a keyboard
-  test runner. `i18n-advanced` covers four locales' plural rules, not all CLDR
-  languages.
+  test runner. `i18n-advanced` wraps `fluent-bundle`, while the built-in
+  `yav_core::i18n` covers CLDR cardinal plural rules (`en`, `de`, `es`, `it`,
+  `pt`, `nl`, `fr`, `ja`, `zh`, `ko`, `pl`, `ru`, `uk`, `ar`), Swiss/Indian
+  number grouping, 3-decimal ISO currencies, and ordinal suffixes.
 - **`http-llm` needs network access and a key.** With no key it returns an
   error; there is no mock model.
 
@@ -101,11 +116,10 @@ The following capabilities ship directly inside the workspace without adding unc
 - **Observability & OpenAPI**: Atomic Prometheus histogram buckets (`yav_otel_span_duration_milliseconds_bucket`, `_sum`, `_count`), `OtelTracer::p95_ms`, `prometheus_handler`, `OpenApiSpec::from_routes`, and zero-CDN CSP-nonce interactive `openapi_explorer_html`.
 - **Search, i18n, WebSocket & CLI**: Inverted-index Okapi BM25 ranking with HTML-escaped snippets (`FuzzySearchIndex::search_bm25`), CLDR cardinal plural rules + locale number/currency/ISO-date formatting (`cldr_plural_category`, `plural_cldr`, `format_number`, `format_currency`, `format_date_iso`), tree-shaken `YAV_WS_RUNTIME_SCRIPT` with exponential backoff/jitter reconnect + heartbeat, `validate_ws_handshake` Origin/Bearer guard, and `yav dev --check-only`.
 
-## External Crate Upgrades Requiring Online Registry Resolution
+## Remaining Transitive Upstream Dependency Notes
 
-These optional crate swaps are not present in the offline Cargo cache / `Cargo.lock`, so they cannot be wired into `Cargo.toml` without registry access:
+All v0.3.0 opt-in crates (`ammonia 4.2`, `fred 10.1`, `ravif 0.13`, `webp 0.3`, `webauthn-rs 0.6`, `resvg 0.51`, `ab_glyph 0.2`, `tantivy 0.27`, `tower-lsp-server 0.23`), the `p256 0.14` (`crypto-bigint 0.7`) upgrade, Tailwind CSS `v4.3.5` SHA-256 pins, Playwright E2E (`e2e/`), and `cargo-fuzz` targets (`fuzz/`) are now integrated in the workspace. Two transitive dependencies remain pinned solely by upstream crates:
 
-- `ammonia` (HTML sanitization), `cms` / `x509-cert` (external CMS/X.509 crates replacing the built-in pure-Rust DER/CMS engine), `webauthn-rs` (full FIDO2/Passkey attestation verification), `axum-extra` (typed cookie jar), `tower-governor` / `governor`.
-- `resvg` / `usvg` / `fontdb` / `ab_glyph` (full OpenType/SVG rasterization for OG images), `printpdf` / `krilla` (rich PDF layout/font subsetting), `oxipng`, `brotli` / `tower-http/compression-br`, `lightningcss`, `blake3`.
-- `fancy-regex` (pure-Rust regex backend for `syntect`), `tokio-tungstenite` / `axum/ws` (server WebSocket upgrade handler), `redis` (official TLS/cluster Redis driver), `croner`, `tantivy`, `tracing-opentelemetry` / `metrics-exporter-prometheus`, `utoipa` / `aide`, `icu_plurals`, `dashmap` / `lru`, `wiremock`.
-- `object_store` backend sub-features (`aws`, `gcp`, `azure`, `fs`, `http`) remain opted in by the downstream application crate.
+- **`bincode 1.3.3`**: pulled optionally by `syntect 5.3.0` (`dump-load`) when the `markdown` feature is enabled; `syntect 5.3.0` is the latest release on crates.io and does not yet support `bincode 2`.
+- **`chrono 0.4.46`**: dev-dependency only, pulled transitively by `expect-json 1.11` → `axum-test 21.1`.
+- **`object_store` backend sub-features** (`aws`, `gcp`, `azure`, `fs`, `http`) remain opted in by the downstream application crate.

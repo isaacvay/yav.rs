@@ -42,6 +42,12 @@ jobs:
       - name: Check workspace compilation (locked, all targets)
         run: cargo check --workspace --all-targets --locked
 
+      - name: Check yav-ui minimal core feature build
+        run: cargo check -p yav-ui --no-default-features --features core --locked
+
+      - name: Check yav-server default feature build
+        run: cargo check -p yav-server --locked
+
       - name: Check examples compilation
         run: cargo check --manifest-path examples/dashboard/Cargo.toml --locked
 
@@ -80,6 +86,13 @@ jobs:
 
       - name: Run default-features facade tests
         run: cargo test -p yav --locked
+
+      - name: Enforce strict zero-CDN CSP codemod check
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cargo run -p yav-cli --locked -- --json rewrite --pass no-cdn-csp --check --path examples
+          cargo run -p yav-cli --locked -- --json rewrite --pass no-cdn-csp --check --path test-app
 
       # `--lib` avoids Cargo's known bin/lib `target/doc/yav/index.html`
       # collision (yav-cli has a `yav` binary, yav has a `yav` library).

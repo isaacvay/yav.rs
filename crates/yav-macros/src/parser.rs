@@ -172,7 +172,10 @@ pub fn parse_rsx(input: TokenStream) -> Result<RsxNode> {
 
     Ok(match nodes.len() {
         0 => RsxNode::Fragment(vec![]),
-        1 => nodes.into_iter().next().unwrap(),
+        1 => nodes
+            .into_iter()
+            .next()
+            .ok_or_else(|| syn::Error::new(Span::call_site(), "internal error: empty rsx nodes"))?,
         _ => RsxNode::Fragment(nodes),
     })
 }
@@ -212,18 +215,28 @@ fn parse_node(reader: &mut TokenReader) -> Result<RsxNode> {
 
         // `{ expr }` — expression block
         Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => {
-            let g = match reader.next().unwrap() {
-                TokenTree::Group(g) => g,
-                _ => unreachable!(),
+            let g = match reader.next() {
+                Some(TokenTree::Group(g)) => g,
+                _ => {
+                    return Err(syn::Error::new(
+                        Span::call_site(),
+                        "expected `{ ... }` expression block in rsx!",
+                    ));
+                }
             };
             Ok(RsxNode::Expr(g.stream(), g.span()))
         }
 
         // String/number literal
         Some(TokenTree::Literal(_)) => {
-            let lit = match reader.next().unwrap() {
-                TokenTree::Literal(l) => l,
-                _ => unreachable!(),
+            let lit = match reader.next() {
+                Some(TokenTree::Literal(l)) => l,
+                _ => {
+                    return Err(syn::Error::new(
+                        Span::call_site(),
+                        "expected literal token in rsx!",
+                    ));
+                }
             };
             let span = lit.span();
             match syn::Lit::new(lit.clone()) {
@@ -326,14 +339,21 @@ fn parse_if(reader: &mut TokenReader) -> Result<RsxNode> {
     let then_stream = loop {
         match reader.peek() {
             Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => {
-                let group = match reader.next().unwrap() {
-                    TokenTree::Group(g) => g,
-                    _ => unreachable!(),
+                let group = match reader.next() {
+                    Some(TokenTree::Group(g)) => g,
+                    _ => {
+                        return Err(syn::Error::new(
+                            if_ident.span(),
+                            "expected `{ ... }` branch body after `if` condition",
+                        ));
+                    }
                 };
                 break group.stream();
             }
             Some(_) => {
-                cond_tokens.push(reader.next().unwrap());
+                if let Some(tt) = reader.next() {
+                    cond_tokens.push(tt);
+                }
             }
             None => {
                 return Err(syn::Error::new(
@@ -387,14 +407,21 @@ fn parse_for(reader: &mut TokenReader) -> Result<RsxNode> {
     let body_stream = loop {
         match reader.peek() {
             Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => {
-                let group = match reader.next().unwrap() {
-                    TokenTree::Group(g) => g,
-                    _ => unreachable!(),
+                let group = match reader.next() {
+                    Some(TokenTree::Group(g)) => g,
+                    _ => {
+                        return Err(syn::Error::new(
+                            for_ident.span(),
+                            "expected `{ ... }` loop body after `for ... in ...`",
+                        ));
+                    }
                 };
                 break group.stream();
             }
             Some(_) => {
-                header_tokens.push(reader.next().unwrap());
+                if let Some(tt) = reader.next() {
+                    header_tokens.push(tt);
+                }
             }
             None => {
                 return Err(syn::Error::new(
@@ -430,7 +457,7 @@ fn parse_raw_text(reader: &mut TokenReader) -> Result<RsxNode> {
                 break;
             }
             _ => {
-                let token = reader.next().unwrap();
+                let Some(token) = reader.next() else { break };
                 if first_span.is_none() {
                     first_span = Some(token.span());
                 }
@@ -446,7 +473,7 @@ fn parse_raw_text(reader: &mut TokenReader) -> Result<RsxNode> {
         ));
     }
 
-    let span = first_span.unwrap();
+    let span = first_span.unwrap_or_else(Span::call_site);
     let mut text = String::new();
     for token in words {
         let token_str = token.to_string();
@@ -634,7 +661,9 @@ fn parse_attr_name(reader: &mut TokenReader) -> Result<(String, Span)> {
                     }
                     Some(TokenTree::Literal(_)) if sep == '-' || sep == '.' || sep == '/' => {
                         reader.next();
-                        let lit = reader.next().unwrap();
+                        let lit = reader.next().ok_or_else(|| {
+                            syn::Error::new(span, "expected literal token in attribute name")
+                        })?;
                         name.push(sep);
                         name.push_str(&lit.to_string());
                     }
@@ -651,9 +680,14 @@ fn parse_attr_name(reader: &mut TokenReader) -> Result<(String, Span)> {
 fn parse_attr_value(reader: &mut TokenReader) -> Result<RsxAttrValue> {
     match reader.peek() {
         Some(TokenTree::Literal(_)) => {
-            let lit = match reader.next().unwrap() {
-                TokenTree::Literal(l) => l,
-                _ => unreachable!(),
+            let lit = match reader.next() {
+                Some(TokenTree::Literal(l)) => l,
+                _ => {
+                    return Err(syn::Error::new(
+                        Span::call_site(),
+                        "expected literal attribute value",
+                    ));
+                }
             };
             let span = lit.span();
             match syn::Lit::new(lit.clone()) {
@@ -665,9 +699,14 @@ fn parse_attr_value(reader: &mut TokenReader) -> Result<RsxAttrValue> {
             }
         }
         Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => {
-            let g = match reader.next().unwrap() {
-                TokenTree::Group(g) => g,
-                _ => unreachable!(),
+            let g = match reader.next() {
+                Some(TokenTree::Group(g)) => g,
+                _ => {
+                    return Err(syn::Error::new(
+                        Span::call_site(),
+                        "expected `{ ... }` attribute value",
+                    ));
+                }
             };
             Ok(RsxAttrValue::Expr(g.stream(), g.span()))
         }
@@ -746,7 +785,9 @@ fn parse_raw_body(reader: &mut TokenReader, expected_tag: &str) -> Result<RsxNod
                 }
             }
         }
-        tokens.push(reader.next().unwrap());
+        if let Some(tt) = reader.next() {
+            tokens.push(tt);
+        }
     }
 
     if tokens.len() == 1 {

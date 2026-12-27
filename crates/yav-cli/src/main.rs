@@ -6,6 +6,7 @@
 //! production builds (`yav build`), project validation (`yav check`), and test execution (`yav test`).
 
 mod add;
+mod affected;
 mod analyze;
 mod bench_cmd;
 mod build;
@@ -21,12 +22,18 @@ mod dx;
 mod export_cmd;
 mod ext;
 mod generate;
+mod guide_cmd;
 mod icon_cmd;
+mod lsp;
+#[cfg(feature = "lsp-tower")]
+mod lsp_tower;
 mod migrate_cmd;
 mod new;
+mod output;
 mod preview_cmd;
 mod pwa;
 mod reload;
+mod rewrite_cmd;
 mod routes_cmd;
 mod run_cmd;
 mod sitemap_cmd;
@@ -50,6 +57,10 @@ struct Cli {
     /// Print version information (-v, -V, or --version)
     #[arg(short = 'v', short_alias = 'V', long = "version", action = clap::ArgAction::Version)]
     _version: Option<bool>,
+
+    /// Emit machine-readable JSON output on supported commands (disables ANSI colors)
+    #[arg(long, global = true)]
+    json: bool,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -80,7 +91,7 @@ enum Commands {
         #[command(subcommand)]
         target: generate::GenerateTarget,
     },
-    /// Explore and search the built-in Lucide icon catalog
+    /// Explore and search the built-in icon catalog (Classic/Lucide, Minimal/MynaUI, System/Phosphor)
     Icon {
         #[command(subcommand)]
         action: icon_cmd::IconAction,
@@ -147,13 +158,20 @@ enum Commands {
         /// Fail if static/public routes contain raw `<script` or client-JS directives
         #[arg(long)]
         zero_js: bool,
+        /// Scope `cargo check` only to crates impacted by current git changes
+        #[arg(long)]
+        affected: bool,
+        /// Optional git base ref for `--affected` (e.g. `origin/main`)
+        #[arg(long)]
+        base: Option<String>,
     },
     /// Manage monorepo workspaces (`init`, `list`, `build`, `check`)
     Workspace {
         #[command(subcommand)]
         action: workspace_cmd::WorkspaceAction,
     },
-    /// Analyze & scaffold migration from Next.js, Leptos, or Actix-web
+    /// Analyze & scaffold migration from Next.js, Leptos, or Actix-web (alias: import)
+    #[command(alias = "import")]
     Migrate(migrate_cmd::MigrateArgs),
     /// Run tests with optional filters and cargo test arguments
     Test {
@@ -236,6 +254,19 @@ enum Commands {
     },
     /// Inspect discovered file-system routes, HTTP methods, layouts, and middlewares
     Routes,
+    /// Show offline Yav.rs guides embedded in the CLI binary
+    Guide {
+        /// Optional topic (`overview`, `routing`, `server`, `ui`, `security`, `testing`, `cli`, `integrations`)
+        topic: Option<String>,
+    },
+    /// Run idempotent source audit and rewrite passes (`no-cdn-csp`, `safe-dom`, `escape-url-strict`, `all`)
+    Rewrite(rewrite_cmd::RewriteArgs),
+    /// Run the built-in JSON-RPC 2.0 LSP server for `.yav` and `.rs` `rsx!` files over stdio
+    Lsp {
+        /// Use the `tower-lsp-server` async backend (requires `--features lsp-tower`)
+        #[arg(long)]
+        tower: bool,
+    },
 }
 
 /// Derive a separate OpenAPI output path when `--ts --openapi --output X` is used.
@@ -261,6 +292,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let cli = Cli::parse();
+    output::set_json_mode(cli.json);
 
     let command = match cli.command {
         Some(cmd) => cmd,
@@ -343,8 +375,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Build(args) => {
             build::run(&args).await?;
         }
-        Commands::Check { zero_js } => {
-            check::run(zero_js).await?;
+        Commands::Check {
+            zero_js,
+            affected,
+            base,
+        } => {
+            check::run_with_options(zero_js, affected, base.as_deref()).await?;
         }
         Commands::Workspace { action } => {
             workspace_cmd::run(&action).await?;
@@ -402,6 +438,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Routes => {
             routes_cmd::run()?;
+        }
+        Commands::Guide { topic } => {
+            guide_cmd::run(topic.as_deref())?;
+        }
+        Commands::Rewrite(args) => {
+            rewrite_cmd::run(&args)?;
+        }
+        Commands::Lsp { tower } => {
+            if tower {
+                #[cfg(feature = "lsp-tower")]
+                {
+                    lsp_tower::run_tower_lsp().await;
+                }
+                #[cfg(not(feature = "lsp-tower"))]
+                {
+                    return Err(
+                        "yav lsp --tower requires rebuilding yav-cli with `--features lsp-tower`"
+                            .into(),
+                    );
+                }
+            } else {
+                lsp::run()?;
+            }
         }
     }
 

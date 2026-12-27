@@ -715,7 +715,7 @@ fn build_self_signed_x509_v3(
     use p256::ecdsa::signature::Signer;
 
     let vk = signing_key.verifying_key();
-    let encoded_pt = vk.to_encoded_point(false);
+    let encoded_pt = vk.to_sec1_point(false);
     let pk_uncompressed = encoded_pt.as_bytes();
 
     // Deterministic positive 16-byte serial number derived from SPKI + CN + time
@@ -1078,7 +1078,7 @@ impl PadesSigner {
         let parsed_cert = parse_x509_p256_cert(signer_cert_der)?;
         let cert_vk = VerifyingKey::from_sec1_bytes(parsed_cert.spki_point)
             .map_err(|e| format!("Invalid X.509 certificate public key: {e}"))?;
-        if cert_vk.to_encoded_point(false) != vk.to_encoded_point(false) {
+        if cert_vk.to_sec1_point(false) != vk.to_sec1_point(false) {
             return Err("Certificate public key does not match private key".to_string());
         }
 
@@ -1294,7 +1294,7 @@ impl PadesSigner {
             .map_err(|e| format!("Invalid expected P-256 public key: {e}"))?;
         let cert_vk = VerifyingKey::from_sec1_bytes(parsed_cert.spki_point)
             .map_err(|e| format!("Invalid signer certificate public key: {e}"))?;
-        if cert_vk.to_encoded_point(false) != expected_vk.to_encoded_point(false) {
+        if cert_vk.to_sec1_point(false) != expected_vk.to_sec1_point(false) {
             return Err("Certificate public key does not match expected key".to_string());
         }
         if parsed_cert.issuer_raw == parsed_cert.subject_raw {

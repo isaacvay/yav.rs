@@ -90,6 +90,53 @@ fn should_update_version(current: &str, latest: &str) -> bool {
     parse_semver(latest).is_some() && is_newer_version(current, latest)
 }
 
+/// Verify downloaded release artifact bytes against an expected SHA-256 hex digest.
+///
+/// Kept ready for precompiled release-binary updates alongside `release-audit.yml`;
+/// `install_cli_update` currently builds from source via `cargo install --locked`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn verify_download_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
+    if yav_build::verify_sha256_hex(bytes, expected_hex) {
+        Ok(())
+    } else {
+        Err(format!(
+            "SHA-256 checksum mismatch: expected {}, got {}",
+            expected_hex.trim().to_ascii_lowercase(),
+            yav_build::sha256_hex(bytes)
+        ))
+    }
+}
+
+/// Verify a downloaded release artifact against a `SHA256SUMS.txt` manifest
+/// (`<hex>  <filename>` or `<hex> *<filename>` lines).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn verify_sha256sums_manifest(
+    manifest: &str,
+    artifact_name: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let expected = manifest.lines().find_map(|line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return None;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*');
+        if name == artifact_name {
+            Some(hash)
+        } else {
+            None
+        }
+    });
+    let Some(expected_hex) = expected else {
+        return Err(format!(
+            "Artifact '{artifact_name}' not found in SHA256SUMS manifest"
+        ));
+    };
+    verify_download_sha256(bytes, expected_hex)
+}
+
 /// Extract the latest version string from a crates.io `/api/v1/crates/<name>` JSON response.
 pub fn extract_crates_io_version(json_str: &str) -> Option<String> {
     let val: serde_json::Value = serde_json::from_str(json_str).ok()?;
@@ -321,7 +368,7 @@ pub fn update_manifest_yav_versions(
 /// Checks a parsed `Cargo.toml` for an actual Yav dependency instead of relying
 /// on a substring search that would also match comments or unrelated names.
 fn cargo_toml_declares_yav(content: &str) -> bool {
-    let Ok(value) = content.parse::<toml::Value>() else {
+    let Ok(value) = toml::from_str::<toml::Value>(content) else {
         return false;
     };
     fn has_yav(table: &toml::Table) -> bool {
@@ -821,5 +868,17 @@ path = "../yav-core"
         assert!(cargo_toml_declares_yav(
             "[target.'cfg(unix)'.dependencies]\nyav-router = \"0.1.6\"\n"
         ));
+    }
+
+    #[test]
+    fn test_verify_sha256sums_manifest() {
+        let payload = b"yav-release-binary";
+        let digest = yav_build::sha256_hex(payload);
+        let manifest = format!("{digest}  yav-linux-x86_64.tar.gz\n");
+        assert!(verify_sha256sums_manifest(&manifest, "yav-linux-x86_64.tar.gz", payload).is_ok());
+        assert!(
+            verify_sha256sums_manifest(&manifest, "yav-linux-x86_64.tar.gz", b"tampered").is_err()
+        );
+        assert!(verify_sha256sums_manifest(&manifest, "missing.tar.gz", payload).is_err());
     }
 }

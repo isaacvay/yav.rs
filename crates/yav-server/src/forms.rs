@@ -323,27 +323,7 @@ fn header_param(value: &str, wanted: &str) -> Option<String> {
 }
 
 fn percent_decode_str(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = |b: u8| match b {
-                b'0'..=b'9' => Some(b - b'0'),
-                b'a'..=b'f' => Some(b - b'a' + 10),
-                b'A'..=b'F' => Some(b - b'A' + 10),
-                _ => None,
-            };
-            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    yav_core::url_util::percent_decode_literal_plus_lossy(input)
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -503,6 +483,24 @@ impl FormData {
     /// Parse a field into any type implementing [`std::str::FromStr`].
     pub fn get_parsed<T: std::str::FromStr>(&self, key: &str) -> Option<T> {
         self.get(key).and_then(|v| v.trim().parse::<T>().ok())
+    }
+
+    /// Parse a field into a refined domain type (e.g. [`yav_core::refined::EmailAddr`],
+    /// [`yav_core::refined::Slug`], [`yav_core::refined::Percentage`], or any
+    /// `FromStr` type with a `Display` error), recording validation failures into `errors`.
+    pub fn parse_refined<T>(&self, key: &str, errors: &mut FormErrors) -> Option<T>
+    where
+        T: std::str::FromStr,
+        T::Err: std::fmt::Display,
+    {
+        let raw = self.get_or_empty(key).trim();
+        match raw.parse::<T>() {
+            Ok(val) => Some(val),
+            Err(err) => {
+                errors.add(key, err.to_string());
+                None
+            }
+        }
     }
 
     /// Parse and validate form fields into a typed struct implementing [`FromFormData`].
@@ -866,17 +864,24 @@ impl CsrfToken {
         Self(token)
     }
 
-    fn random_seed() -> String {
+    /// Fallible variant of [`Self::random_seed`] returning an error if the OS CSPRNG fails.
+    pub fn try_random_seed() -> Result<String, String> {
         let mut random_bytes = [0u8; 32];
-        if getrandom::getrandom(&mut random_bytes).is_ok() {
-            let mut hex = String::with_capacity(64);
-            for b in random_bytes {
-                use std::fmt::Write;
-                let _ = write!(&mut hex, "{:02x}", b);
-            }
-            hex
-        } else {
-            panic!("FATAL: OS CSPRNG getrandom failed while generating CSRF token seed");
+        getrandom::getrandom(&mut random_bytes).map_err(|_| {
+            "OS CSPRNG getrandom failed while generating CSRF token seed".to_string()
+        })?;
+        let mut hex = String::with_capacity(64);
+        for b in random_bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{:02x}", b);
+        }
+        Ok(hex)
+    }
+
+    fn random_seed() -> String {
+        match Self::try_random_seed() {
+            Ok(seed) => seed,
+            Err(err) => panic!("FATAL: {err}"),
         }
     }
 

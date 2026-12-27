@@ -181,9 +181,20 @@ fn strip_rust_comments(src: &str) -> String {
     out
 }
 
-/// Executes the `yav check` command.
-pub async fn run(zero_js: bool) -> Result<(), Box<dyn std::error::Error>> {
-    println!("\n  \x1b[1;36myav check\x1b[0m \x1b[90m— Project Verification\x1b[0m\n");
+/// Executes `yav check` with optional `--affected` scoping and `--json` output.
+pub async fn run_with_options(
+    zero_js: bool,
+    affected_only: bool,
+    base_ref: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let json = crate::output::is_json_mode();
+    if !json {
+        println!(
+            "\n  {} {}\n",
+            crate::output::style("1;36", "yav check"),
+            crate::output::style("90", "— Project Verification")
+        );
+    }
 
     let root = Path::new(".");
     let mut val = validate_project_structure(root);
@@ -193,28 +204,98 @@ pub async fn run(zero_js: bool) -> Result<(), Box<dyn std::error::Error>> {
         val.warnings.extend(zjs.warnings);
     }
 
-    for warn in &val.warnings {
-        println!("\x1b[33m! Warning: {warn}\x1b[0m");
-    }
+    let affected_plan = if affected_only {
+        let changed = crate::affected::detect_changed_files(root, base_ref);
+        Some(crate::affected::compute_affected_plan(&changed))
+    } else {
+        None
+    };
 
-    for err in &val.errors {
-        eprintln!("\x1b[31m✖ Error: {err}\x1b[0m");
+    if !json {
+        for warn in &val.warnings {
+            println!(
+                "{}",
+                crate::output::style("33", &format!("! Warning: {warn}"))
+            );
+        }
+        for err in &val.errors {
+            eprintln!("{}", crate::output::style("31", &format!("✖ Error: {err}")));
+        }
     }
 
     if !val.is_ok() {
+        if json {
+            crate::output::print_json(&serde_json::json!({
+                "ok": false,
+                "errors": val.errors,
+                "warnings": val.warnings,
+                "affected": affected_plan,
+            }))?;
+        }
         return Err("Project validation failed with errors".into());
     }
 
-    println!("\x1b[32m✔ Project structure and configuration are valid\x1b[0m");
-    println!("\x1b[34mRunning cargo check...\x1b[0m\n");
+    let mut cargo_args: Vec<String> = vec!["check".to_string()];
+    if let Some(ref plan) = affected_plan {
+        let pkg_args = crate::affected::cargo_package_args(plan);
+        if !plan.fallback_to_workspace && !plan.changed_files.is_empty() && pkg_args.is_empty() {
+            if json {
+                crate::output::print_json(&serde_json::json!({
+                    "ok": true,
+                    "skipped_cargo_check": true,
+                    "errors": val.errors,
+                    "warnings": val.warnings,
+                    "affected": plan,
+                }))?;
+            } else {
+                println!(
+                    "{}",
+                    crate::output::style(
+                        "32",
+                        "✔ No Rust workspace crates impacted by current changes."
+                    )
+                );
+            }
+            return Ok(());
+        }
+        cargo_args.extend(pkg_args);
+    }
+
+    if !json {
+        println!(
+            "{}",
+            crate::output::style("32", "✔ Project structure and configuration are valid")
+        );
+        println!(
+            "{}\n",
+            crate::output::style("34", &format!("Running cargo {}...", cargo_args.join(" ")))
+        );
+    }
 
     let status = tokio::process::Command::new("cargo")
-        .arg("check")
+        .args(&cargo_args)
         .status()
         .await?;
 
-    if status.success() {
-        println!("\n\x1b[1;32m✔ All project checks passed successfully!\x1b[0m");
+    let ok = status.success();
+    if json {
+        crate::output::print_json(&serde_json::json!({
+            "ok": ok,
+            "cargo_args": cargo_args,
+            "exit_code": status.code(),
+            "errors": val.errors,
+            "warnings": val.warnings,
+            "affected": affected_plan,
+        }))?;
+    }
+
+    if ok {
+        if !json {
+            println!(
+                "\n{}",
+                crate::output::style("1;32", "✔ All project checks passed successfully!")
+            );
+        }
         Ok(())
     } else {
         Err(format!(

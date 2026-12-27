@@ -109,3 +109,24 @@ pub fn run(action: &IconAction) -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_icon_actions_search_and_info() {
+        assert!(run(&IconAction::Search {
+            query: "home".to_string()
+        })
+        .is_ok());
+        assert!(run(&IconAction::Info {
+            name: "home".to_string()
+        })
+        .is_ok());
+        assert!(run(&IconAction::List {
+            category: Some("nonexistent-category-xyz".to_string())
+        })
+        .is_ok());
+    }
+}

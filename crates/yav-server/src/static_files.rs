@@ -49,15 +49,6 @@ pub fn mime_type_for_path(path: &Path) -> &'static str {
     }
 }
 
-fn hex_digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// Decode `%XX` escapes in a URL path before any security check.
 ///
 /// `Uri::path()` exposes the *encoded* path. Without decoding, `%2e%2e/secret`,
@@ -67,25 +58,7 @@ fn hex_digit(byte: u8) -> Option<u8> {
 ///
 /// Returns `None` when decoding produces invalid UTF-8 or control characters.
 pub fn decode_url_path(path: &str) -> Option<String> {
-    let bytes = path.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_digit(bytes[i + 1]), hex_digit(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    let decoded = String::from_utf8(out).ok()?;
-    if decoded.chars().any(char::is_control) {
-        return None;
-    }
-    Some(decoded)
+    yav_core::url_util::decode_url_path_safe(path)
 }
 
 /// Returns `true` when a path component is a hidden file/directory that must
@@ -302,6 +275,22 @@ async fn is_safe_precompressed_path(base_dir: &Path, candidate: &Path) -> bool {
     }
 }
 
+/// Returns `true` if `If-None-Match` matches `etag` (handles weak ETags `W/"..."`, comma lists, and `*`).
+pub fn etag_matches_if_none_match(if_none_match: &str, etag: &str) -> bool {
+    let target = etag.strip_prefix("W/").unwrap_or(etag).trim();
+    for part in if_none_match.split(',') {
+        let candidate = part.trim();
+        if candidate == "*" {
+            return true;
+        }
+        let norm = candidate.strip_prefix("W/").unwrap_or(candidate).trim();
+        if norm == target {
+            return true;
+        }
+    }
+    false
+}
+
 /// Asynchronously serve a static file with optional HTTP `Range` header and `Accept-Encoding` pre-compressed support.
 ///
 /// If the client accepts `br` or `gzip` encoding and a corresponding `.br` or `.gz` pre-compressed file exists,
@@ -311,6 +300,18 @@ pub async fn serve_static_file_with_encoding(
     request_path: &str,
     range_header: Option<&str>,
     accept_encoding: Option<&str>,
+) -> Result<Response, YavError> {
+    serve_static_file_full(base_dir, request_path, range_header, accept_encoding, None).await
+}
+
+/// Asynchronously serve a static file with `Range`, pre-compressed `Accept-Encoding`, and
+/// `If-None-Match` (`304 Not Modified`) support.
+pub async fn serve_static_file_full(
+    base_dir: &Path,
+    request_path: &str,
+    range_header: Option<&str>,
+    accept_encoding: Option<&str>,
+    if_none_match: Option<&str>,
 ) -> Result<Response, YavError> {
     let file_path = resolve_static_path(base_dir, request_path)?;
 
@@ -381,18 +382,10 @@ pub async fn serve_static_file_with_encoding(
         .file_name()
         .and_then(|n| n.to_str())
         .map(|name| {
-            let parts: Vec<&str> = name.split('.').collect();
-            if parts.len() >= 3 {
-                let candidate = parts[parts.len() - 2];
-                if (6..=32).contains(&candidate.len())
-                    && candidate.chars().all(|c| c.is_ascii_hexdigit())
-                {
-                    return true;
-                }
-            }
-            if let Some(stem) = name.rsplit_once('.').map(|(s, _)| s) {
-                if let Some((_, hash)) = stem.rsplit_once('-') {
-                    if (6..=32).contains(&hash.len()) && hash.chars().all(|c| c.is_ascii_hexdigit())
+            // Zero-allocation check for `name.<6..32 hex>.ext` or `name-<6..32 hex>.ext`
+            if let Some((stem, _ext)) = name.rsplit_once('.') {
+                if let Some((_, hash)) = stem.rsplit_once(['.', '-']) {
+                    if (6..=32).contains(&hash.len()) && hash.bytes().all(|b| b.is_ascii_hexdigit())
                     {
                         return true;
                     }
@@ -407,6 +400,25 @@ pub async fn serve_static_file_with_encoding(
     } else {
         "public, max-age=3600"
     };
+
+    // Short-circuit conditional GET with 304 Not Modified before reading file bytes.
+    if range_header.is_none() {
+        if let Some(inm) = if_none_match {
+            if etag_matches_if_none_match(inm, &file_etag) {
+                let mut builder = Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(header::ETAG, file_etag)
+                    .header(header::CACHE_CONTROL, cache_control)
+                    .header(header::VARY, "Accept-Encoding");
+                if let Some(enc) = content_encoding {
+                    builder = builder.header(header::CONTENT_ENCODING, enc);
+                }
+                return builder
+                    .body(Body::empty())
+                    .map_err(|e| YavError::Internal(format!("Failed to build 304 response: {e}")));
+            }
+        }
+    }
 
     let range_bounds = range_header.and_then(|r| parse_range_header(r, total_len));
 
@@ -528,7 +540,10 @@ pub fn static_router(base_dir: PathBuf) -> axum::Router {
                 let encoding = headers
                     .get(header::ACCEPT_ENCODING)
                     .and_then(|v| v.to_str().ok());
-                match serve_static_file_with_encoding(&base, path, range, encoding).await {
+                let if_none_match = headers
+                    .get(header::IF_NONE_MATCH)
+                    .and_then(|v| v.to_str().ok());
+                match serve_static_file_full(&base, path, range, encoding, if_none_match).await {
                     Ok(mut resp) => {
                         if method == Method::HEAD {
                             *resp.body_mut() = Body::empty();

@@ -210,12 +210,6 @@ pub fn analyze_project(root: &Path) -> Result<AnalysisReport, Box<dyn std::error
     Ok(report)
 }
 
-/// Runs the `yav analyze` command with default options.
-#[allow(dead_code)]
-pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    run_with_args(&AnalyzeArgs::default())
-}
-
 /// Runs the `yav analyze` command with parsed [`AnalyzeArgs`].
 pub fn run_with_args(args: &AnalyzeArgs) -> Result<(), Box<dyn std::error::Error>> {
     let root = PathBuf::from(".");
@@ -353,7 +347,7 @@ pub fn parse_cargo_lock(root: &Path) -> Vec<LockedPackage> {
     let Ok(raw) = fs::read_to_string(lock_path) else {
         return Vec::new();
     };
-    let Ok(val) = raw.parse::<toml::Value>() else {
+    let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
         return Vec::new();
     };
     let Some(pkgs) = val.get("package").and_then(|v| v.as_array()) else {
