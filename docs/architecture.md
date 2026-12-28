@@ -8,24 +8,27 @@ Yav is organized as a Rust workspace with clear crate boundaries. Each crate has
 
 ```
 yav (umbrella re-exports)
-├── yav-core (foundation: Node, Element, Signals, StateMachine, CRDTs, Local-First Sync, Wasm Islands, LexoRank, DOM morphing)
-├── yav-macros (proc macros: rsx!, #[component], #[server], #[derive(FromFormData, ApiSchema)], auto_routes!, typed_routes!)
-├── yav-router (file-based routing, O(L) Radix RouteTrie, parallel slots @slot, intercepting routes (.), optional catch-all [[...slug]])
+├── yav-core (12 pub mod + 6 runtime/*.js files: Node, Element, Signals, TrackedSignal, StateMachine, CRDTs, Local-First Sync, Wasm Islands, LexoRank, Refined Types, URL Utils, DOM morphing)
+├── yav-macros (proc macros: rsx!, #[component], #[server], #[derive(FromFormData, ApiSchema, Model)], #[transactional], auto_routes!, typed_routes!)
+├── yav-router (5 pub mod: file-based routing, O(L) Radix RouteTrie, parallel slots @slot, intercepting routes (.), optional catch-all [[...slug]])
 │   └── yav-core
-├── yav-server (Axum HTTP server, SSR, SsrCache ISR, PPR & component cache, passkeys/WebAuthn, OTel tracing, Resilience/CircuitBreaker, Outbox, GeoReplicas, Image Pipeline, PDF Signer, E2E TestClient, MCP server, auth, billing, AI SDK, jobs, adapters, Tus resumable uploads, TurboStream, Event Sourcing, ReBAC, WebPush, Mock API server, i18n linter)
+├── yav-server (68 pub mod: Axum HTTP server, SSR, SsrCache ISR, PPR & component cache, async adapters, simulation/verification, structured concurrency, Studio, Content Collections, passkeys/WebAuthn, OTel tracing, Resilience, Outbox, GeoReplicas, Image Pipeline, PAdES CMS/PKCS#7 PDF Signer, TestClient, MCP, auth, billing, AI SDK, jobs, Tus uploads, TurboStream, Event Sourcing, ReBAC, WebPush, Redis RESP2/RESP3/fred)
 │   ├── yav-core
+│   ├── yav-build
 │   └── yav-router
-├── yav-icons (13,000+ embedded icons: Lucide Classic, MynaUI Minimal, Phosphor System)
+├── yav-icons (3 pub mod: ~1,900 Classic icons by default, ~13,600 variants with full-icons: Lucide Classic, MynaUI Minimal, Phosphor System)
 │   └── yav-core
-├── yav-ui (117+ UI components across 58 modules: Charts, DataGrid, KanbanBoard, FlowCanvas, OrgChart, AudioWaveform, LogViewer, Whiteboard, AiFilterBar, VirtualList, RichTextEditor, AiChat, DevTools, Calendar/Scheduler, Spreadsheet, DiffViewer, MediaPlayer, Image, VectorMap, GanttChart, PdfViewer, SpotlightTour, MediaRecorder, ModelViewer3D, CodePlayground, JsonTreeViewer, HexGrid, SignaturePad, Timeline, ImageCompareSlider, CookieConsent, plus 14 SaaS components in yav-ui::saas)
+├── yav-ui (57 pub mod, 123 builder fns gated across core/forms/data/charts/editors/saas/experimental-3d; default = ["full"])
 │   ├── yav-core
 │   └── yav-icons
-├── yav-build (package.yavml manifest, Tailwind CLI, asset pipeline, HTML/CSS minifier, search index, PWA generator)
-└── yav-cli (CLI developer toolbelt: new, dev, build, export, codegen, db with SQLite/Postgres runners, routes, doctor, analyze, pwa, deploy)
+├── yav-build (17 pub mod: package.yavml manifest, Tailwind v3/v4 CLI with SHA-256 pins, cache_store, asset pipeline, minifier, search/tantivy, html_sanitizer/ammonia, a11y, mock_server, i18n_lint, PWA generator)
+└── yav-cli (29 subcommands + global --json: new, dev, build, export, preview, codegen, db, routes, doctor, analyze, guide, rewrite, lsp [--tower], bench, docs, workspace, migrate/import, test, run, pwa, deploy, ext, update)
     ├── yav-core
     ├── yav-server
     ├── yav-build
-    └── yav-router
+    ├── yav-router
+    ├── yav-ui
+    └── yav-icons
 ```
 
 ## Rendering Pipeline
@@ -274,12 +277,10 @@ In-memory broadcast channel allowing async server events, background tasks, or p
   ```
 - **Read-Your-Own-Writes Consistency**: Automatically pins a user session to the primary writer for a configurable time window (e.g. 5 seconds) after any `POST`/`PUT`/`DELETE` mutation, preventing stale read artifacts.
 
-### 32. Pure-Rust WebP Output & Image Pipeline (`yav-server::image_pipeline`)
-- Zero native C/C++ dependencies: image transcoding, metadata inspection, and downsampling implemented entirely in pure Rust.
-- **AVIF encoding is not supported**: AVIF *input* can be sniffed and its metadata parsed, but every output of `ImagePipeline` is a WebP container. Use an external encoder for AVIF output.
-- **Magic Byte Sniffing**: Reliably detects PNG, JPEG, GIF, WebP, and AVIF byte headers.
-- **Pure-Rust WebP VP8 Container Encoder**: Direct RIFF WebP container packing and VP8 intra-frame encoding with bilinear downsampling for responsive `srcset` generation.
-- Integrated into `GET /_yav/image` with path traversal guards and immutable cache headers.
+### 32. Pure-Rust Image Pipeline & Opt-In AVIF / Lossy WebP (`yav-server::image_pipeline`, `image_opt`)
+- Default build decodes PNG/JPEG/WebP, sniffs PNG/JPEG/GIF/WebP/AVIF metadata, resizes with Lanczos3/bilinear, and encodes lossless WebP/JPEG/PNG in pure Rust.
+- **Opt-in modern codecs**: enable `avif` (`ravif 0.13` / `rav1e`) for pure-Rust AVIF encoding with automatic `Accept: image/avif` negotiation, and `webp-lossy` (`webp 0.3`) for lossy WebP when `quality < 100`.
+- **Disk caching**: `YavApp::image_disk_cache(dir)` persists variants via `yav_build::cache_store` (atomic `create_new` writes, symlink rejection, oldest-first pruning).
 
 ### 33. Zero-Dependency Vector PDF Signer & Watermarking (`yav-server::pdf_signer`)
 - Stamping digital signatures and visual watermarks directly onto PDF 1.4 byte structures:
@@ -289,7 +290,7 @@ In-memory broadcast channel allowing async server events, background tasks, or p
       .with_reason("Contract Approval")
       .sign_document(&pdf_bytes, &private_hmac_key)?;
   ```
-- Embeds tamper-evident SHA-256 content hashes, RFC 3339 timestamps, and diagonal vector watermark overlays (`CONFIDENTIAL`, `DRAFT`) with zero external C dependencies.
+- Embeds tamper-evident SHA-256 content hashes, RFC 3339 timestamps, and diagonal vector watermark overlays (`CONFIDENTIAL`, `DRAFT`) with zero external C dependencies. See section 50 below for detached RFC 5652 CMS/PKCS#7 PAdES-B signing with X.509 v3 certificates (`PadesSigner`).
 
 ### 34. Multi-Tier Distributed Cache & XFetch Stampede Mitigation (`yav-server::distributed_cache`)
 - Combines ultra-fast in-memory L1 cache (`MemoryL1Store`) with pluggable distributed L2 cache (Redis, Memcached).
@@ -396,9 +397,9 @@ In-memory broadcast channel allowing async server events, background tasks, or p
   - `#[transactional]` wraps functions/handlers accepting a `&dyn DatabaseAdapter` (`SqliteDatabaseAdapter`, `PostgresDatabaseAdapter`, or request context `Arc<dyn DatabaseAdapter>`) in a pinned single-connection transaction (`begin_tx` / `commit` / RAII `rollback`).
 
 ### 50. Cryptographic PDF Digital Signatures (`yav-server::pdf_signer`)
-- Pure-Rust ECDSA P-256 PDF signature stamping over byte-range tables (`/ByteRange [offset length ...]`):
-  - Generates `/Type /Sig` and `/Filter /Adobe.PPKLite` dictionaries with raw DER ECDSA P-256 signatures in `/Contents` and `/YavPubKey` for self-contained verification via `PadesSigner::verify`.
-  - *Scope note*: emits raw ECDSA P-256 signatures rather than full ASN.1 PKCS#7 / CMS X.509 certificate chains (external third-party viewers such as Adobe Acrobat require PKCS#7/X.509 PKI trust chains).
+- Pure-Rust RFC 5652 CMS/PKCS#7 PAdES-B PDF signing over `/ByteRange`:
+  - `PadesSigner::sign_pdf_with_certificate` and `verify_pdf_with_chain` emit and verify detached `SignedData` (`/SubFilter /ETSI.CAdES.detached`, `SigningCertificateV2`) with embedded X.509 v3 P-256 certificates (self-signed or caller-supplied CA chain).
+  - Includes RFC 3161 TSA helpers (`build_rfc3161_timestamp_req` / `parse_rfc3161_timestamp_resp`) alongside legacy HMAC-SHA256 `PdfSigner`.
 
 ### 51. Enterprise OIDC & Unified Authentication Middleware (`yav-server::auth`)
 - Modern plug-and-play authentication layer:

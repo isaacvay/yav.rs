@@ -11,7 +11,7 @@ It allows you to declare project identity, HTTP server settings, Tailwind CSS co
 ```toml
 [package]
 name = "my-awesome-app"
-version = "0.2.6"
+version = "0.3.1"
 description = "A blazing-fast web application built with Yav"
 authors = ["Jane Doe <jane@example.com>"]
 license = "MIT"
@@ -106,7 +106,7 @@ Tailwind CSS standalone CLI integration (no Node.js required).
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `enabled` | Boolean | `true` | Enable automated Tailwind compilation |
-| `version` | String | `"3.4.17"` | Official Tailwind standalone CLI binary version (CSS-first Tailwind v4 `@import "tailwindcss"` / `@theme` is detected automatically via `is_tailwind_v4_css`) |
+| `version` | String | `"3.4.17"` | Official Tailwind standalone CLI binary version. `3.4.17` supports every platform including Windows ARM64; `4.3.5` is SHA-256 pinned for Linux x64/arm64, macOS x64/arm64, and Windows x64 (CSS-first `@import "tailwindcss"` / `@theme` detected via `is_tailwind_v4_css`). |
 | `input` | String | `"src/styles/app.css"` | Source CSS file with `@tailwind` directives |
 | `output` | String | `"public/styles.css"` | Generated and purged CSS output file |
 
@@ -174,9 +174,26 @@ Static asset settings:
 ```toml
 [assets]
 favicon = "public/favicon.ico"
-fonts = ["https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700"]
+# Self-host fonts under /public/fonts/ to keep the strict default zero-CDN CSP intact.
+fonts = []
 static_dirs = ["public/images", "public/fonts"]
 ```
+
+---
+
+## Environment Variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PORT` / `HOST` | from `package.yavml` (`3000` / `127.0.0.1`) | Override bind address and port |
+| `YAV_ENV` | unset | Set to `production` to mask internal HTTP error details and enable `Secure` / HSTS defaults |
+| `SESSION_SECRET` / `YAV_SECRET` | ephemeral CSPRNG | Secret key for AES-256-GCM sessions and HMAC flash cookies (required in multi-instance production) |
+| `SESSION_SECRET_PREVIOUS` | unset | Previous session secret for zero-downtime key rotation (`SecretKeyring`) |
+| `DATABASE_URL` | unset | SQLite or PostgreSQL connection string read by `yav db` and adapters |
+| `YAV_CACHE_DIR` | OS cache dir | Override local build/Tailwind/image cache root (`yav_build::cache_store`) |
+| `YAV_CACHE_MAX_GB` | `2` | Maximum local cache size in GiB before oldest-first pruning (`0`/`off`/`none` disables) |
+| `YAV_ICON_ALLOWLIST` | unset | Comma-separated icon allowlist for compile-time pruning (`icon-minify` feature) |
+| `NO_COLOR` / `CI` / `TERM=dumb` | unset | Disable ANSI color escapes in `yav-cli` |
 
 ---
 

@@ -31,7 +31,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! yav = "0.3.0"
+//! yav = "0.3.1"
 //! tokio = { version = "1", features = ["full"] }
 //! ```
 //!

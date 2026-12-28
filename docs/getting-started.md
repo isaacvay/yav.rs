@@ -26,14 +26,17 @@ and replaces the executable atomically; restart your shell afterwards. Use
 ## Create a New Project
 
 ```bash
-yav new my-app
+yav new my-app --template minimal --check
 cd my-app
 ```
+
+Available starter templates: `minimal` (default), `saas`, `ai-rag`, and `docs`. Every starter template omits external CDN links so the default strict CSP works out of the box with zero console errors. Pass `--check` to run `cargo check` immediately after scaffolding.
 
 This generates a ready-to-run project:
 
 ```
 my-app/
+├── AGENTS.md           # Conventions, pitfalls, and CLI guide for AI coding agents
 ├── Cargo.toml          # Rust dependencies
 ├── package.yavml       # Yav central manifest (package, server, tailwind, scripts)
 ├── src/
@@ -104,7 +107,7 @@ This compiles in release mode, minifies CSS, and prepares assets for deployment.
 ```toml
 [package]
 name = "my-app"
-version = "0.3.0"
+version = "0.3.1"
 description = "A fast Yav web app"
 license = "MIT"
 
@@ -165,3 +168,7 @@ favicon = "public/favicon.ico"
 - [Configuration Reference (package.yavml)](configuration.md)
 - [Styling with Tailwind](styling.md)
 - [CLI Reference](cli.md)
+- [Opt-in Integrations](opt-in-integrations.md)
+- [Reproducible Benchmarks Methodology](benchmarks.md)
+- Offline CLI guide: run `yav guide` (or `yav --json guide overview`)
+- Coding agents: [`llms.txt`](../llms.txt) and [`skills/yav/SKILL.md`](../skills/yav/SKILL.md)

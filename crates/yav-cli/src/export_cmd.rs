@@ -105,7 +105,10 @@ enum SsrExportStatus {
 
 /// Executes static site export with full CLI options.
 pub async fn run_with_options(opts: &ExportCliOptions) -> Result<(), Box<dyn std::error::Error>> {
-    println!("\n  \x1b[1;36myav export\x1b[0m \x1b[90m— Static Site & SEO Generator\x1b[0m\n");
+    let json_mode = crate::output::is_json_mode();
+    if !json_mode {
+        println!("\n  \x1b[1;36myav export\x1b[0m \x1b[90m— Static Site & SEO Generator\x1b[0m\n");
+    }
 
     let start_time = Instant::now();
     let manifest = PackageYav::discover_in(Path::new(".")).unwrap_or_default();
@@ -133,38 +136,46 @@ pub async fn run_with_options(opts: &ExportCliOptions) -> Result<(), Box<dyn std
         fs::create_dir_all(out_path)?;
     }
 
-    println!(
-        "  Target output directory : \x1b[1m{}\x1b[0m",
-        out_path.display()
-    );
-    println!("  Canonical base URL      : {}", opts.base_url);
-    println!(
-        "  Pipeline flags          : minify={} fingerprint={} release={} jobs={}",
-        minify,
-        fingerprint,
-        opts.release,
-        opts.jobs.clamp(1, 64)
-    );
+    if !json_mode {
+        println!(
+            "  Target output directory : \x1b[1m{}\x1b[0m",
+            out_path.display()
+        );
+        println!("  Canonical base URL      : {}", opts.base_url);
+        println!(
+            "  Pipeline flags          : minify={} fingerprint={} release={} jobs={}",
+            minify,
+            fingerprint,
+            opts.release,
+            opts.jobs.clamp(1, 64)
+        );
+    }
 
     // 1. JIT Tailwind compilation if enabled in package.yavml
     if manifest.tailwind.enabled {
         let input_css = Path::new(&manifest.tailwind.input);
         let output_css = Path::new(&manifest.tailwind.output);
         if input_css.is_file() {
-            println!(
-                "  Compiling Tailwind CSS JIT (v{})...",
-                manifest.tailwind.version
-            );
+            if !json_mode {
+                println!(
+                    "  Compiling Tailwind CSS JIT (v{})...",
+                    manifest.tailwind.version
+                );
+            }
             let mgr = TailwindManager::new(&manifest.tailwind.version);
             let content_paths = vec![Path::new("src").to_path_buf(), public_dir.to_path_buf()];
             match mgr
                 .run_build(input_css, output_css, &content_paths, minify)
                 .await
             {
-                Ok(()) => println!(
-                    "    \x1b[32m[OK]\x1b[0m Compiled Tailwind CSS ➜ {}",
-                    output_css.display()
-                ),
+                Ok(()) => {
+                    if !json_mode {
+                        println!(
+                            "    \x1b[32m[OK]\x1b[0m Compiled Tailwind CSS ➜ {}",
+                            output_css.display()
+                        );
+                    }
+                }
                 Err(e) => {
                     eprintln!("    \x1b[33m! Warning: Tailwind JIT compilation failed: {e}\x1b[0m")
                 }
@@ -192,7 +203,9 @@ pub async fn run_with_options(opts: &ExportCliOptions) -> Result<(), Box<dyn std
     }
 
     if !source_asset_dirs.is_empty() {
-        println!("  Processing static assets (fingerprint={fingerprint}, minify={minify})...");
+        if !json_mode {
+            println!("  Processing static assets (fingerprint={fingerprint}, minify={minify})...");
+        }
         for dir in &source_asset_dirs {
             let sub_manifest =
                 AssetPipeline::copy_dir_with_options(dir, out_path, fingerprint, minify)?;
@@ -207,10 +220,12 @@ pub async fn run_with_options(opts: &ExportCliOptions) -> Result<(), Box<dyn std
         if !merged_manifest.is_empty() {
             merged_manifest.save(out_path.join("asset-manifest.json"))?;
         }
-        println!(
-            "    \x1b[32m[OK]\x1b[0m Processed {} static asset(s) + companion .gz",
-            merged_manifest.len()
-        );
+        if !json_mode {
+            println!(
+                "    \x1b[32m[OK]\x1b[0m Processed {} static asset(s) + companion .gz",
+                merged_manifest.len()
+            );
+        }
     }
 
     // 3. Method-aware route discovery (skip POST-only, dynamic, internal, sitemap/robots files)
@@ -251,13 +266,15 @@ pub async fn run_with_options(opts: &ExportCliOptions) -> Result<(), Box<dyn std
     fs_dynamic_routes.sort();
     fs_dynamic_routes.dedup();
 
-    println!(
-        "  Discovered {} static GET route(s) ({} dynamic pattern(s)):",
-        expected_get_routes.len(),
-        fs_dynamic_routes.len()
-    );
-    for route in &expected_get_routes {
-        println!("    - {route}");
+    if !json_mode {
+        println!(
+            "  Discovered {} static GET route(s) ({} dynamic pattern(s)):",
+            expected_get_routes.len(),
+            fs_dynamic_routes.len()
+        );
+        for route in &expected_get_routes {
+            println!("    - {route}");
+        }
     }
 
     // 4. Execute SSR export inside the user project binary (if executable project)
@@ -271,7 +288,9 @@ pub async fn run_with_options(opts: &ExportCliOptions) -> Result<(), Box<dyn std
         && Path::new("Cargo.toml").is_file()
         && Path::new("src/main.rs").is_file()
     {
-        println!("  Rendering routes via Yav SSR export engine...");
+        if !json_mode {
+            println!("  Rendering routes via Yav SSR export engine...");
+        }
         let mut cmd = tokio::process::Command::new("cargo");
         cmd.arg("run");
         if opts.release {
@@ -319,14 +338,16 @@ pub async fn run_with_options(opts: &ExportCliOptions) -> Result<(), Box<dyn std
     if let Some(ref rep) = ssr_report {
         exported_count = rep.exported_count;
         exported_routes = rep.exported_routes.clone();
-        for route in &rep.exported_routes {
-            println!("    \x1b[32m✔\x1b[0m Prerendered {route}");
-        }
-        for (skipped, reason) in &rep.skipped_routes {
-            println!("    \x1b[33m!\x1b[0m Skipped {skipped} ({reason})");
-        }
-        for warn in &rep.warnings {
-            println!("    \x1b[33m! Warning:\x1b[0m {warn}");
+        if !json_mode {
+            for route in &rep.exported_routes {
+                println!("    \x1b[32m✔\x1b[0m Prerendered {route}");
+            }
+            for (skipped, reason) in &rep.skipped_routes {
+                println!("    \x1b[33m!\x1b[0m Skipped {skipped} ({reason})");
+            }
+            for warn in &rep.warnings {
+                println!("    \x1b[33m! Warning:\x1b[0m {warn}");
+            }
         }
     } else {
         for route in &expected_get_routes {
@@ -342,11 +363,13 @@ pub async fn run_with_options(opts: &ExportCliOptions) -> Result<(), Box<dyn std
             {
                 exported_count += 1;
                 exported_routes.push(route.clone());
-                println!(
-                    "    \x1b[32m✔\x1b[0m Prerendered {} ➜ {}",
-                    route,
-                    target_file.display()
-                );
+                if !json_mode {
+                    println!(
+                        "    \x1b[32m✔\x1b[0m Prerendered {} ➜ {}",
+                        route,
+                        target_file.display()
+                    );
+                }
                 continue;
             }
 
@@ -374,11 +397,13 @@ pub async fn run_with_options(opts: &ExportCliOptions) -> Result<(), Box<dyn std
                     fs::write(&target_file, html)?;
                     exported_count += 1;
                     exported_routes.push(route.clone());
-                    println!(
-                        "    \x1b[33m~\x1b[0m Placeholder {} ➜ {} (no SSR binary)",
-                        route,
-                        target_file.display()
-                    );
+                    if !json_mode {
+                        println!(
+                            "    \x1b[33m~\x1b[0m Placeholder {} ➜ {} (no SSR binary)",
+                            route,
+                            target_file.display()
+                        );
+                    }
                 }
             }
         }
@@ -487,6 +512,30 @@ pub async fn run_with_options(opts: &ExportCliOptions) -> Result<(), Box<dyn std
             "✗ Static site export completed with errors"
         }
     };
+
+    let strict_failed =
+        opts.strict && (!audit.warnings.is_empty() || !fs_dynamic_routes.is_empty());
+    if crate::output::is_json_mode() {
+        crate::output::print_json(&serde_json::json!({
+            "status": if strict_failed { "failed" } else { "ok" },
+            "out_dir": out_path.display().to_string(),
+            "base_url": opts.base_url,
+            "exported_count": exported_count,
+            "exported_routes": exported_routes,
+            "assets_processed": merged_manifest.len(),
+            "raw_bytes": audit.raw_bytes,
+            "gz_bytes": audit.gz_bytes,
+            "warnings": audit.warnings,
+            "dynamic_routes": fs_dynamic_routes,
+            "duration_ms": duration.as_millis() as u64,
+        }))?;
+        if strict_failed {
+            return Err(
+                "Strict static export check failed due to audit warnings or dynamic routes".into(),
+            );
+        }
+        return Ok(());
+    }
 
     println!("\n\x1b[1;32m{status_label} in {duration:.2?}\x1b[0m");
     println!("  • Prerendered HTML pages : {exported_count}");

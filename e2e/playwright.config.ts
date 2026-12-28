@@ -1,7 +1,14 @@
 import { defineConfig, devices } from '@playwright/test';
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
 
 const port = Number(process.env.YAV_E2E_PORT ?? 3037);
 const baseURL = process.env.YAV_E2E_BASE_URL ?? `http://127.0.0.1:${port}`;
+const binName = process.platform === 'win32' ? 'yav-dashboard-example.exe' : 'yav-dashboard-example';
+const builtBin = resolve(__dirname, `../examples/dashboard/target/debug/${binName}`);
+const serverCommand = existsSync(builtBin)
+  ? `"${builtBin}"`
+  : `cargo run --manifest-path ../examples/dashboard/Cargo.toml --offline`;
 
 export default defineConfig({
   testDir: './tests',
@@ -26,7 +33,7 @@ export default defineConfig({
   webServer: process.env.YAV_E2E_BASE_URL
     ? undefined
     : {
-        command: `cargo run --manifest-path ../examples/dashboard/Cargo.toml --offline`,
+        command: serverCommand,
         url: `${baseURL}/healthz`,
         timeout: 180_000,
         reuseExistingServer: !process.env.CI,

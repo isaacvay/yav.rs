@@ -41,7 +41,7 @@ pub fn format_size(bytes: u64) -> String {
 }
 
 /// Information gathered during analysis.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize)]
 pub struct AnalysisReport {
     pub package_name: String,
     pub package_version: String,
@@ -214,6 +214,20 @@ pub fn analyze_project(root: &Path) -> Result<AnalysisReport, Box<dyn std::error
 pub fn run_with_args(args: &AnalyzeArgs) -> Result<(), Box<dyn std::error::Error>> {
     let root = PathBuf::from(".");
     let report = analyze_project(&root)?;
+
+    if crate::output::is_json_mode() {
+        let sbom_path = if args.sbom {
+            let out_path = args.output.as_deref().unwrap_or("sbom.cdx.json");
+            generate_sbom(&root, Path::new(out_path))?;
+            Some(out_path.to_string())
+        } else {
+            None
+        };
+        return crate::output::print_json(&serde_json::json!({
+            "report": report,
+            "sbom_path": sbom_path,
+        }));
+    }
 
     println!();
     println!("  \x1b[1;36mYav Project Analysis & Performance Audit\x1b[0m");

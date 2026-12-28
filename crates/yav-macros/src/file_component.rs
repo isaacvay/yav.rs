@@ -384,7 +384,9 @@ pub fn transpile_frontmatter(fm: &str) -> String {
             if trimmed.contains("from")
                 && (trimmed.ends_with(';') || trimmed.ends_with('"') || trimmed.ends_with('\''))
             {
-                let complete_import = import_buf.take().unwrap();
+                let Some(complete_import) = import_buf.take() else {
+                    continue;
+                };
                 if let Some(rust_use) = convert_import_statement(&complete_import) {
                     out.push_str(&rust_use);
                     out.push('\n');

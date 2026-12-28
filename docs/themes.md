@@ -81,6 +81,8 @@ rsx! {
   ```
   This guarantees **zero flash of unstyled theme** on page reload!
 
+> **CSP Note:** When serving under a strict nonce-based CSP, pass the request `CspNonce` to `anti_fouc_script_with_nonce` (or let `HtmlPage` inject nonces automatically onto `<script>` tags) and keep font families self-hosted or system-backed.
+
 ---
 
 ## 4. Semantic CSS Variables Reference

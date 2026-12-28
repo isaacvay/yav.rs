@@ -84,7 +84,10 @@ async fn run_with_all_options(
     } else {
         "Production Build"
     };
-    println!("\n  \x1b[1;36myav build\x1b[0m \x1b[90m— {mode}\x1b[0m\n");
+    let json_mode = crate::output::is_json_mode();
+    if !json_mode {
+        println!("\n  \x1b[1;36myav build\x1b[0m \x1b[90m— {mode}\x1b[0m\n");
+    }
 
     let pipeline = match BuildPipeline::from_root(".") {
         Ok(p) => p,
@@ -95,28 +98,32 @@ async fn run_with_all_options(
     };
     let config = pipeline.config();
 
-    println!(
-        "  ● Project: \x1b[1m{}\x1b[0m v{}",
-        config.project.name, config.project.version
-    );
-
-    if let Some(ref target) = edge {
-        println!("  ● Edge target: \x1b[1;33m{target}\x1b[0m");
-    }
-    if let Some(ref triple) = target_triple {
-        println!("  ● Target triple: \x1b[1;33m{triple}\x1b[0m");
-    }
-    if size_opt {
-        println!("  ● Size optimization: \x1b[32mon\x1b[0m (LTO=fat, opt-level=z, strip=symbols)");
-    }
-    if tree_shake_icons {
-        let icons = scan_used_icons(std::path::Path::new("src"));
+    if !json_mode {
         println!(
-            "  ● Icon tree-shaking: \x1b[32m{} icon(s) allowlisted\x1b[0m",
-            icons.len()
+            "  ● Project: \x1b[1m{}\x1b[0m v{}",
+            config.project.name, config.project.version
         );
+
+        if let Some(ref target) = edge {
+            println!("  ● Edge target: \x1b[1;33m{target}\x1b[0m");
+        }
+        if let Some(ref triple) = target_triple {
+            println!("  ● Target triple: \x1b[1;33m{triple}\x1b[0m");
+        }
+        if size_opt {
+            println!(
+                "  ● Size optimization: \x1b[32mon\x1b[0m (LTO=fat, opt-level=z, strip=symbols)"
+            );
+        }
+        if tree_shake_icons {
+            let icons = scan_used_icons(std::path::Path::new("src"));
+            println!(
+                "  ● Icon tree-shaking: \x1b[32m{} icon(s) allowlisted\x1b[0m",
+                icons.len()
+            );
+        }
+        println!("  Compiling release target and optimizing assets...\n");
     }
-    println!("  Compiling release target and optimizing assets...\n");
 
     let opts = BuildOptions {
         size_opt,
@@ -155,13 +162,19 @@ async fn run_with_all_options(
                 .await
             {
                 Ok(st) if st.success() => {
-                    println!("  • UPX compression applied to {}", exe_path.display());
+                    if !json_mode {
+                        println!("  • UPX compression applied to {}", exe_path.display());
+                    }
                 }
                 Ok(_) => {
-                    println!("  \x1b[33m! UPX compression skipped (non-zero exit)\x1b[0m");
+                    if !json_mode {
+                        println!("  \x1b[33m! UPX compression skipped (non-zero exit)\x1b[0m");
+                    }
                 }
                 Err(_) => {
-                    println!("  \x1b[90m• UPX not installed in PATH — LTO/strip optimizations still applied\x1b[0m");
+                    if !json_mode {
+                        println!("  \x1b[90m• UPX not installed in PATH — LTO/strip optimizations still applied\x1b[0m");
+                    }
                 }
             }
         }
@@ -169,13 +182,34 @@ async fn run_with_all_options(
 
     // Edge-specific post-processing: generate real deployment configs & entry shims in out_dir
     if let Some(ref target) = edge {
-        println!("  • Edge adapter: {target}");
+        if !json_mode {
+            println!("  • Edge adapter: {target}");
+        }
         let out_root = std::path::Path::new(&config.build.out_dir);
         let generated_files = emit_edge_artifacts(*target, out_root, &config.project.name)?;
-        for path in &generated_files {
-            println!("  • Generated edge artifact: {}", path.display());
+        if !json_mode {
+            for path in &generated_files {
+                println!("  • Generated edge artifact: {}", path.display());
+            }
+            println!("  \x1b[90mℹ Set ORIGIN_URL on your edge provider to proxy SSR routes to the compiled Rust binary.\x1b[0m");
         }
-        println!("  \x1b[90mℹ Set ORIGIN_URL on your edge provider to proxy SSR routes to the compiled Rust binary.\x1b[0m");
+    }
+
+    if crate::output::is_json_mode() {
+        return crate::output::print_json(&serde_json::json!({
+            "project": config.project.name,
+            "version": config.project.version,
+            "mode": mode,
+            "edge": edge.as_ref().map(ToString::to_string),
+            "target": target_triple,
+            "size_opt": size_opt,
+            "tree_shake_icons": tree_shake_icons,
+            "tailwind_built": summary.tailwind_built,
+            "assets_copied": summary.assets_copied,
+            "manifest_path": summary.manifest_path.as_ref().map(|p| p.display().to_string()),
+            "out_dir": config.build.out_dir,
+            "duration_ms": summary.duration.as_millis() as u64,
+        }));
     }
 
     println!(

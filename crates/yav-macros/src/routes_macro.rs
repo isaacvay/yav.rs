@@ -344,7 +344,11 @@ pub fn auto_routes_impl(input: AutoRoutesInput) -> syn::Result<TokenStream> {
                         syn::Ident::new(&method_name, proc_macro2::Span::call_site());
                     let param_count = action_fn.sig.inputs.len();
                     let single_non_req = param_count == 1
-                        && !is_axum_request_param(action_fn.sig.inputs.first().unwrap());
+                        && action_fn
+                            .sig
+                            .inputs
+                            .first()
+                            .is_some_and(|arg| !is_axum_request_param(arg));
 
                     let action_boxed = if param_count == 2 {
                         quote! {
@@ -417,7 +421,11 @@ pub fn auto_routes_impl(input: AutoRoutesInput) -> syn::Result<TokenStream> {
                         if matches!(fn_item.vis, syn::Visibility::Public(_)) {
                             let param_count = fn_item.sig.inputs.len();
                             let single_non_req = param_count == 1
-                                && !is_axum_request_param(fn_item.sig.inputs.first().unwrap());
+                                && fn_item
+                                    .sig
+                                    .inputs
+                                    .first()
+                                    .is_some_and(|arg| !is_axum_request_param(arg));
                             let fn_ident = fn_item.sig.ident;
                             let fn_name = fn_ident.to_string();
 

@@ -160,7 +160,7 @@ impl MockServer {
     pub fn mock(&self, method: &str, path: &str, status: u16, body: Value) -> &Self {
         let key = format!("{}:{}", method.to_uppercase(), path);
         let ep = MockEndpoint::new(method, path, status, body);
-        let mut map = self.endpoints.write().expect("Lock poisoned");
+        let mut map = self.endpoints.write().unwrap_or_else(|e| e.into_inner());
         map.insert(key, ep);
         self
     }
@@ -171,7 +171,7 @@ impl MockServer {
     /// [`MockServer::mock`] always registers a zero-delay endpoint.
     pub fn register(&self, endpoint: MockEndpoint) -> &Self {
         let key = format!("{}:{}", endpoint.method.to_uppercase(), endpoint.path);
-        let mut map = self.endpoints.write().expect("Lock poisoned");
+        let mut map = self.endpoints.write().unwrap_or_else(|e| e.into_inner());
         map.insert(key, endpoint);
         self
     }
@@ -182,7 +182,7 @@ impl MockServer {
     /// [`MockServer::handle_with_latency`] instead.
     pub fn resolve(&self, method: &str, path: &str) -> Option<MockEndpoint> {
         let key = format!("{}:{}", method.to_uppercase(), path);
-        let map = self.endpoints.read().expect("Lock poisoned");
+        let map = self.endpoints.read().unwrap_or_else(|e| e.into_inner());
         map.get(&key).cloned()
     }
 

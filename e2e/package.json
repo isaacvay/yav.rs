@@ -1,6 +1,6 @@
 {
   "name": "yav-rs-e2e",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "description": "End-to-end Playwright test suite for Yav.rs SSR, security headers, forms, and client runtime.",
   "scripts": {

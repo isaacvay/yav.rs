@@ -1,6 +1,6 @@
 # Yav.rs
 
-> A Rust-first full-stack web framework (SSR, file-system routing, Zero-JS by default with opt-in declarative micro-actions, built-in security, Tailwind CSS without Node.js). Current workspace version: 0.3.0.
+> A Rust-first full-stack web framework (SSR, file-system routing, Zero-JS by default with opt-in declarative micro-actions, built-in security, Tailwind CSS without Node.js). Current workspace version: 0.3.1.
 
 ## Quick Start
 

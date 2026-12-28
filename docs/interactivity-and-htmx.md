@@ -258,14 +258,16 @@ On the client, the micro-runtime receives the payload and replaces `#notificatio
 
 Yav analyzes your rendered HTML page during SSR and **only injects the runtimes actually used by the components on that page**:
 
-| Runtime | Size | Triggers |
-|---------|------|----------|
-| `yav-micro-actions` | ~2.1 KB | `yav:toggle`, `yav:copy`, `yav:filter`, `yav:hotkey`, `yav:tab`, etc. |
-| `yav-cursor-runtime` | ~1.3 KB | `yav:cursor`, `CursorSpotlight`, `TiltPlate`, `Magnetic` |
-| `yav-motion-runtime` | ~1.8 KB | `yav:animate`, `yav:reveal`, `CountUp`, `AnimatedBar`, `TypewriterCode` |
-| `yav-signals-runtime` | ~0.9 KB | `yav:state`, `yav:bind`, `yav:text`, `yav:on-click` |
+| Runtime | Raw Size on Disk | Triggers |
+|---------|------------------|----------|
+| `yav-micro-actions` (`runtime/micro_actions.js`) | ~17.6 KB | `yav:toggle`, `yav:copy`, `yav:filter`, `yav:hotkey`, `yav:tab`, etc. (Trusted Types `yav-html` policy) |
+| `yav-cursor-runtime` (`runtime/cursor.js`) | ~3.1 KB | `yav:cursor`, `CursorSpotlight`, `TiltPlate`, `Magnetic` |
+| `yav-motion-runtime` (`runtime/motion.js`) | ~10.1 KB | `yav:animate`, `yav:reveal`, `CountUp`, `AnimatedBar`, `TypewriterCode` (node-cloning, no `innerHTML`) |
+| `yav-signals-runtime` (`runtime/signals.js`) | ~17.4 KB | `yav:state`, `yav:bind`, `yav:text`, `yav:on-click`, `KanbanBoard`, `FlowCanvas`, `Spreadsheet`, `AiChat` |
+| `yav-ui-actions` (`runtime/ui_actions.js`) | ~1.2 KB | UI interactive helpers |
+| `yav-ws-runtime` (`runtime/ws.js`) | ~3.0 KB | `yav:ws` (inert `DOMParser` sanitization, exponential backoff reconnect) |
 
-If a static page uses no interactive attributes, **none** of these runtimes are loaded, achieving absolute zero JavaScript overhead.
+Sizes above are raw uncompressed bytes on disk (much smaller gzipped); pure static pages emit **0 B**.
 
 ---
 
@@ -305,7 +307,7 @@ pub async fn create_article(input: CreateArticleForm) -> HtmlFragment {
 }
 ```
 
-*When used with `auto_routes!(app)`, any function decorated with `#[server]` is **automatically registered** on the HTTP server with zero manual configuration.*
+*When used with `auto_routes!(app)`, any function decorated with `#[server]` is **automatically registered** on the HTTP server with zero manual configuration. `#[server]` also supports `json` multi-argument RPC, `auth = "role"`, `rate_limit`, and `cache_tag` options.*
 
 ### B. Declarative Validation (`#[derive(FromFormData)]`)
 Eliminates manual validation code. Supported field attributes:
@@ -328,7 +330,7 @@ Enables automatic discovery and documentation of your API payload types for Open
 2. **`multipart/form-data; boundary=...`**: Parses multipart boundary parts (`FormData::from_multipart_bytes`), extracting form fields and text parts without external dependencies.
 3. **`application/x-www-form-urlencoded`**: Standard form submission decoding.
 
-Any endpoint extracting `form: FormData` can therefore accept JSON API calls, standard HTML forms, and multipart uploads simultaneously without code changes.
+Any endpoint extracting `form: FormData` can therefore accept JSON API calls, standard HTML forms, and multipart uploads simultaneously without code changes. Use `form.parse_refined::<T>(field, &mut errors)` to validate fields directly into `yav_core::refined` domain types (`NonEmptyString`, `Slug`, `EmailAddr`, `Percentage`, `BoundedI64`, `SafeRelativePath`).
 
 ---
 
@@ -353,7 +355,10 @@ set_count.set(25);
 assert_eq!(count.get(), 25);
 assert_eq!(double_count.get(), 50);
 
-// 4. Render a reactive signal scope into the VDOM
+// 4. Auto-tracked reactive graph (`TrackedSignal` + `create_effect`):
+// Any `TrackedSignal::get_tracked()` read inside `create_effect` re-runs the effect on change.
+
+// 5. Render a reactive signal scope into the VDOM
 let scope = SignalScope::new(move || {
     rsx! {
         <div class="counter-display">

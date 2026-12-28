@@ -177,7 +177,8 @@ A live JSON summary is accessible at `GET /_yav/vitals`.
 
 Prevent Cumulative Layout Shift (CLS = 0) and eliminate Flash of Unstyled Text (FOUT):
 
-### Google Fonts with zero-CLS overrides:
+### Google Fonts with zero-CLS overrides (requires relaxed CSP):
+> **CSP Note:** `GoogleFont` emits `<link>` tags to `fonts.googleapis.com` and `fonts.gstatic.com`, which are blocked by Yav's default strict zero-CDN CSP (`style-src 'self' 'unsafe-inline'; font-src 'self' data:`). Prefer `LocalFont` with self-hosted `.woff2` files under `/public/fonts/` unless your app explicitly allows those origins in its CSP policy.
 ```rust
 use yav::prelude::*;
 
@@ -236,7 +237,7 @@ assert_eq!(greeting, "Bienvenue, Alice !");
 
 ---
 
-## 5. Flash Messages & Server Actions
+## 8. Flash Messages & Server Actions
 
 Cookie-backed one-time notifications that persist across redirects:
 
@@ -272,7 +273,7 @@ pub async fn orders_page(flash: Flash) -> HtmlPage {
 
 ---
 
-## 6. Production Health Checks & Observability
+## 9. Production Health Checks & Observability
 
 Kubernetes-ready probes and in-memory SSR telemetry:
 
@@ -284,6 +285,15 @@ let app = YavApp::new()
     .get("/readyz", readyz);
 ```
 
-* `/healthz`: returns HTTP 200 with `"status": "ok"` and `"version"` set to the crate version (`CARGO_PKG_VERSION`, currently 0.2.6).
+* `/healthz`: returns HTTP 200 with `"status": "ok"` and `"version"` set to the crate version (`CARGO_PKG_VERSION`, currently `0.3.1`).
 * `/readyz`: returns HTTP 200 `"ready"`.
 * `ServerMetrics`: tracks total requests, errors, and average SSR rendering latencies in milliseconds.
+
+## 10. Typed Content Collections & RSS 2.0 (`yav_server::content`)
+
+Load Markdown/frontmatter collections (`load_collection`, `parse_content_entry`), filter/paginate entries (`filter_entries`, `paginate_entries`), generate heading tables of contents (`extract_toc`), reading-time estimates (`estimate_reading_time_mins`), and XML-escaped RSS 2.0 feeds (`generate_rss_feed`). With feature `markdown`, body rendering uses `pulldown-cmark` GFM.
+
+## 11. Disk-Cached Image Optimization & OG Rasterization
+
+- Enable persistent disk caching for `/_yav/image` via `YavApp::image_disk_cache(dir)` (atomic writes, symlink refusal, oldest-first pruning via `yav_build::cache_store`).
+- Opt into `svg-raster` (`resvg 0.51`) and `ttf-fonts` (`ab_glyph 0.2`) for full SVG-to-PNG rasterization and TrueType text rendering inside `/_yav/og`.

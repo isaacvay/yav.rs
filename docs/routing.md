@@ -223,7 +223,7 @@ pub async fn users_list(
 
 ---
 
-## 4. Nested Layouts
+## 6. Nested Layouts
 
 Organize layouts hierarchically using composable layout components:
 
@@ -262,7 +262,7 @@ pub fn DashboardLayout(props: DashboardLayoutProps) -> Node {
 
 ---
 
-## 5. Programmatic Routing (`FileSystemRouter` & `YavApp`)
+## 7. Programmatic Routing (`FileSystemRouter` & `YavApp`)
 
 ### Inspecting Discovered Routes with `FileSystemRouter`
 ```rust
@@ -291,7 +291,7 @@ assert!(app.has_route("/about"));
 
 ---
 
-## 6. Client-Side Progressive Navigation & View Transitions API
+## 8. Client-Side Progressive Navigation & View Transitions API
 
 Yav combines the SEO and initial load speed of Server-Side Rendering (SSR) with the seamless feel of a Single Page Application (SPA) using modern web standards:
 
@@ -341,7 +341,7 @@ rsx! {
 
 ---
 
-## 7. Reverse Routing with `url_for!`
+## 9. Reverse Routing with `url_for!`
 
 Rather than hard-coding URL strings throughout your views, use the type-safe `url_for` helper to interpolate route parameters:
 
@@ -363,7 +363,7 @@ assert_eq!(post_url, "/posts/2026/release-v014");
 
 ---
 
-## 8. Programmatic Route Layouts (`route_with_layout`)
+## 10. Programmatic Route Layouts (`route_with_layout`)
 
 You can register route endpoints with an explicit wrapper layout function directly on `YavApp`:
 
@@ -394,7 +394,7 @@ let app = YavApp::new()
 
 ---
 
-## 9. SSR Route Caching (`get_cached` & `route_cached`)
+## 11. SSR Route Caching (`get_cached` & `route_cached`)
 
 Accelerate high-traffic or expensive server-rendered pages with in-memory SSR caching:
 
@@ -417,7 +417,7 @@ let app = YavApp::new()
 
 ---
 
-## 10. Request-Scoped App State (`AppState` & `use_state`)
+## 12. Request-Scoped App State (`AppState` & `use_state`)
 
 Share global or request-scoped dependency injection across your handlers and components during SSR without passing props down the entire tree:
 
@@ -446,7 +446,7 @@ let app = YavApp::new()
 
 ---
 
-## 11. Static Site Generation (SSG) with `export_static`
+## 13. Static Site Generation (SSG) with `export_static`
 
 In addition to dynamic SSR, `YavApp` can statically export every registered `GET` page (plus dynamic `.static_paths(...)` routes, `404.html`, and custom or automatic `sitemap.xml` / `robots.txt`) into pre-rendered static files:
 
@@ -475,7 +475,7 @@ yav preview --dir dist
 
 ---
 
-## 12. High-Performance Radix Route Trie (`RouteTrie`)
+## 14. High-Performance Radix Route Trie (`RouteTrie`)
 
 Yav features an optimized Radix Prefix Tree ([`RouteTrie`](../crates/yav-router/src/trie.rs)) integrated directly into [`RouteTable`](../crates/yav-router/src/table.rs) for sub-microsecond route resolution:
 

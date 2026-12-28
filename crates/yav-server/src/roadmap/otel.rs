@@ -77,3 +77,17 @@ pub fn install_propagator() {
         opentelemetry_sdk::propagation::TraceContextPropagator::new(),
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_otlp_exporter_and_tracer_provider() {
+        let exporter = otlp_exporter("http://127.0.0.1:4318/v1/traces");
+        assert!(exporter.is_ok(), "exporter failed: {:?}", exporter.err());
+        let provider = tracer_provider("http://127.0.0.1:4318/v1/traces", "yav-test");
+        assert!(provider.is_ok(), "provider failed: {:?}", provider.err());
+        install_propagator();
+    }
+}

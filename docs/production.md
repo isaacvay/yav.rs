@@ -666,9 +666,9 @@ let target = pool.route("GET", Some("eu-central"), Some("session_cookie_token"))
 
 ---
 
-## Pure-Rust WebP Output & Image Pipeline (`yav::server::image_pipeline`)
+## Pure-Rust Image Pipeline & Opt-In AVIF / Lossy WebP (`yav::server::image_pipeline`, `image_opt`)
 
-Sniff image formats, parse metadata, and resize buffers with zero external C/C++ dependencies. AVIF *input* is detected and parsed, but **AVIF encoding is not supported** — output is always a WebP container:
+Sniff PNG/JPEG/GIF/WebP/AVIF magic bytes, parse metadata, and resize buffers in pure Rust. The default build encodes lossless WebP, JPEG, and PNG; enable the opt-in Cargo features `avif` (`ravif 0.13` / `rav1e`) for pure-Rust AVIF encoding (with automatic `Accept: image/avif` negotiation) and `webp-lossy` (`webp 0.3`) for lossy WebP when `quality < 100`. Use `YavApp::image_disk_cache(dir)` to persist optimized variants via `yav_build::cache_store`:
 
 ```rust
 use yav::server::image_pipeline::{
@@ -690,7 +690,7 @@ let webp_bytes = WebPEncoder::build_lossy_container(320, 180, &thumbnail.data);
 
 ## Cryptographic Vector PDF Signer & Watermarking (`yav::server::pdf_signer`)
 
-Stamp tamper-evident HMAC-SHA256 signatures and translucent diagonal watermarks into PDF documents:
+Stamp tamper-evident RFC 5652 CMS/PKCS#7 PAdES-B signatures (`PadesSigner::sign_pdf_with_certificate` / `verify_pdf_with_chain` with embedded X.509 v3 P-256 certificates and optional RFC 3161 TSA helpers), legacy HMAC-SHA256 signatures (`PdfSigner`), and translucent diagonal watermarks into PDF documents:
 
 ```rust
 use yav::server::pdf_signer::{PdfSigner, PdfWatermark, PdfSignature};
@@ -1035,6 +1035,15 @@ yav deploy cloudflare
 
 # Deploy with Caddy Reverse Proxy & Auto-HTTPS (generates Caddyfile)
 yav deploy caddy
+
+# Serverless (AWS Lambda SAM or Cloudflare Workers)
+yav deploy serverless --provider lambda
+yav deploy serverless --provider cloudflare
+
+# Native Desktop, Mobile & Terminal
+yav deploy tauri
+yav deploy mobile
+yav deploy tui
 ```
 
 ### Docker Multi-Stage Container
@@ -1060,5 +1069,16 @@ docker run -p 3000:3000 my-yav-app
 In production, configure the following environment variables:
 - `PORT`: HTTP port to bind (e.g. `8080`).
 - `HOST`: Bind address (e.g. `0.0.0.0` inside containers).
-- `SESSION_SECRET`: 32+ character random secret for HMAC-SHA256 session signature verification.
+- `YAV_ENV`: Set to `production` to enable `Secure` / HSTS defaults and mask internal details in HTML and RFC 9457 `application/problem+json` error responses (`YavError::into_problem_response` / `into_negotiated_response`).
+- `SESSION_SECRET` / `SESSION_SECRET_PREVIOUS`: 32+ character secrets for AES-256-GCM session encryption and zero-downtime key rotation (`SecretKeyring`).
+- `DATABASE_URL`: SQLite or PostgreSQL connection string for adapters and `yav db`.
+- `YAV_CACHE_DIR` / `YAV_CACHE_MAX_GB`: Bounded local cache directory and GiB pruning ceiling (`yav_build::cache_store`).
 - `RUST_LOG`: Structured logging filter (e.g. `yav=info,tower_http=info`).
+
+## v0.3.0 Reliability, Observability & Verification
+
+- **Native Async Adapters (`yav_server::async_adapters`)**: Non-blocking database, cache, lock, storage, mail, and LLM traits plus `AsyncJobQueue` (`durable-jobs`) and `spawn_postgres_notify_bridge` (`postgres`).
+- **Structured Concurrency (`yav_server::concurrency`)**: Cancellation-on-drop `all_bounded`, `try_all_bounded`, `race_ok`, and `with_timeout` (used by `FederationGateway::fetch_and_stitch_slots` and `PprPage::render_complete`).
+- **Yav Studio (`yav_server::studio`)**: Mount the zero-CDN, CSP-nonce LiveDashboard and read-only DB browser behind a mandatory auth predicate with `YavApp::studio_protected(...)` and attach a `SlowQueryLog` via `YavApp::slow_query_log(...)`.
+- **Simulation & Model Checking (`yav_server::{sim, verify}`)**: Deterministic fault injection (`SimClock`, `SimRng`, `SimFs`, `FaultPlan`, `FaultInjectingDatabase`) and bounded flow verification (`explore_bounded`, `check_random_sequences`, `shrink_sequence`).
+- **Automated Verification**: Playwright Chromium E2E suite in `e2e/` (`.github/workflows/e2e.yml`), 5 `cargo-fuzz` targets in `fuzz/` (`.github/workflows/fuzz.yml`), and multi-OS release checksums/audit in `.github/workflows/release-audit.yml`.

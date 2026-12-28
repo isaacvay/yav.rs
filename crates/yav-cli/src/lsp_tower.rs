@@ -134,6 +134,7 @@ impl LanguageServer for YavTowerLsp {
         &self,
         params: GotoDefinitionParams,
     ) -> Result<Option<GotoDefinitionResponse>> {
+        let pos = params.text_document_position_params.position;
         let uri_str = params
             .text_document_position_params
             .text_document
@@ -143,12 +144,18 @@ impl LanguageServer for YavTowerLsp {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "textDocument/definition",
-            "params": { "textDocument": { "uri": uri_str } }
+            "params": {
+                "textDocument": { "uri": uri_str },
+                "position": { "line": pos.line, "character": pos.character }
+            }
         });
-        let locations: Vec<Location> = handle_lsp_message(&req)
+        let Some(locations) = handle_lsp_message(&req)
             .and_then(|resp| resp.get("result").cloned())
-            .and_then(|arr| serde_json::from_value(arr).ok())
-            .unwrap_or_default();
+            .filter(|v| !v.is_null())
+            .and_then(|arr| serde_json::from_value::<Vec<Location>>(arr).ok())
+        else {
+            return Ok(None);
+        };
         Ok(Some(GotoDefinitionResponse::Array(locations)))
     }
 }

@@ -386,6 +386,16 @@ rsx! {
 
 ## Built-in UI Components
 
+Yav ships **57 public modules** (**123** public builder functions) across `yav-ui`. Every module and re-export is gated by additive Cargo features (`default = ["full"]`):
+
+- `core`: layout, navigation, typography, feedback, overlay, `Button`, `Card`, `CommandMenu`, `CookieConsent`, `Cursor*`, `DevTools`, `Font` (`LocalFont` recommended under strict CSP; `GoogleFont` requires relaxing CSP), `Image`, `Islands`, `MetaTags`, `Motion`, `SpotlightTour`, `Stepper`, `Theme`, `Toast` (`utils` is always enabled).
+- `forms`: `Form`, `DynamicForm`, `Input`/`Textarea`/`Select`/`Checkbox`/`Radio`/`Slider`/`RangeSlider`/`Switch`, `SignaturePad`, `widgets`.
+- `data`: `AiFilterBar`, `Calendar`/`Scheduler`, `Carousel`, `CodeBlock`, `Table`/`Pagination`/`Avatar`, `DataGrid`, `ImageCompareSlider`, `JsonTreeViewer`, `KanbanBoard`, `LogViewer`, `PdfViewer`, `Spreadsheet`, `Terminal`, `Timeline`, `VirtualList`.
+- `charts`: `AudioWaveform`, `charts`, `charts_advanced`, `FlowCanvas`, `GanttChart`, `HexGrid`, `OrgChart`, `VectorMap`.
+- `editors`: `CodePlayground`, `MarkdownEditor`, `DiffViewer`/`MediaPlayer`, `MediaRecorder`, `RichTextEditor`/`AiChat`, `Whiteboard`.
+- `saas`: 16 workspace/billing/productivity components (`AvatarGroup`, `StatusDot`, `QuotaBar`, `PricingTable`, `TreeView`, `SplitButton`, `NotificationCenter`, `ActivityFeed`, etc.).
+- `experimental-3d`: `ModelViewer3D`.
+
 Yav provides pre-styled, accessible UI components with full support for both JSX-like `rsx!` tags and Rust builder patterns:
 
 ### Using with `rsx!` (JSX Syntax)

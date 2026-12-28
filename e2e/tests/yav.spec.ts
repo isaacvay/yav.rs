@@ -46,4 +46,27 @@ test.describe('Yav.rs Dashboard E2E', () => {
     await page.waitForTimeout(150);
     expect(dialogTriggered).toBe(false);
   });
+
+  test('rejects unauthenticated state-changing POST without CSRF token', async ({ request }) => {
+    const resp = await request.post('/settings', {
+      form: { site_name: 'Hijack' },
+    });
+    expect([403, 404, 405]).toContain(resp.status());
+  });
+
+  test('navigates dashboard routes cleanly without external CDN errors', async ({ page }) => {
+    const cspErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error' && msg.text().toLowerCase().includes('content security policy')) {
+        cspErrors.push(msg.text());
+      }
+    });
+    for (const route of ['/components', '/icons', '/projects', '/settings']) {
+      const resp = await page.goto(route);
+      expect(resp).not.toBeNull();
+      expect(resp!.status()).toBe(200);
+      await expect(page.locator('body')).not.toBeEmpty();
+    }
+    expect(cspErrors).toEqual([]);
+  });
 });

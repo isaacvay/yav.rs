@@ -72,7 +72,9 @@ pub fn url_for(pattern: &str, params: &[(&str, &str)]) -> String {
     let mut i = 0;
 
     while i < bytes.len() {
-        let ch = pattern[i..].chars().next().unwrap();
+        let Some(ch) = pattern[i..].chars().next() else {
+            break;
+        };
         if ch == ':' || ch == '*' {
             let is_catch = ch == '*';
             let rest = &pattern[i + 1..];

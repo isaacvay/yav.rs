@@ -12,6 +12,7 @@ yav dev
 
 Options:
 - `-p, --port <PORT>`: Specify local application port (defaults to `3000` or `[server].port` in `package.yavml`).
+- `--check-only`: Validate manifest, Tailwind CSS, and run `cargo check --workspace --all-targets` without binding a port.
 
 ## Architecture & How It Works
 
@@ -52,7 +53,7 @@ When a page reload event fires, the client script fetches the newly rendered HTM
 If your Rust code fails to compile, Yav **never masquerades an error as a success** and never drops you on a broken white screen.
 Instead:
 - The exact rustc error (file name, line number, and compiler diagnostic) is captured.
-- An interactive, accessible dark-mode error modal (`#yav-error-overlay`) is pushed to all connected browsers.
+- An interactive, accessible dark-mode error modal (`#yav-error-overlay`) constructed via `createElement` + `textContent` (no `innerHTML`, Trusted-Types-safe) is pushed to all connected browsers.
 - Once you fix the code in your editor and save, the error overlay vanishes automatically and the page updates.
 
 ### 4. Passive Update Notification

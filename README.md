@@ -51,7 +51,7 @@ anyway. If you are coming from Next.js or Remix, the routing and component
 model will look familiar, but `node_modules` will not appear in your project.
 
 The difference is easier to see side by side. This is a rough map, not a
-benchmark, and the JS ecosystem is far more mature than a 0.3.0 Rust project:
+benchmark, and the JS ecosystem is far more mature than a 0.3.1 Rust project:
 
 | | Bare Axum | Typical JS full-stack | Yav |
 |---|---|---|---|
@@ -94,13 +94,14 @@ Everything else in this README is detail on one of those five boxes.
 
 ## Before you start
 
-This is **0.3.0**. Some parts are finished, some are library modules you mount
-yourself, and some are single-process prototypes whose names oversell them.
-The [documentation](#documentation) describes each module's scope and maturity.
+This is **0.3.1** (published on crates.io). Core SSR, routing, security,
+async adapters, and opt-in ecosystem crates are shipped; a few local primitives
+remain single-process in-memory building blocks. The [documentation](#documentation)
+describes each module's scope and maturity.
 
-One practical wrinkle: the `0.1.5` archive on crates.io declares
+One practical wrinkle: the historical `0.1.5` archive on crates.io declares
 `rust-version = 1.75`, enables all three icon families and does not expose the
-`full-icons` feature described below. Version `0.3.0` needs **Rust 1.94** and
+`full-icons` feature described below. Version `0.3.1` needs **Rust 1.94** and
 enables only the Classic family by default; use `full-icons` to restore the
 whole catalog.
 
@@ -181,6 +182,7 @@ There is no hidden build step between the Rust source and the response.
 
 ```text
 my-app/
+├── AGENTS.md                conventions & verification loop for AI coding agents
 ├── package.yavml            server, Tailwind, scripts, dependencies
 ├── src/
 │   ├── main.rs
@@ -329,25 +331,27 @@ Rust source; `yav` enables the Classic family by default (~1,900 variants) and
 
 ## What else is in the box
 
-Yav is not a thin wrapper. It ships **57 UI modules** (including **82+ exported component functions**),
-bundled with **8 themes**, a **~1,900-icon** classic set (and **~13,600** more
-behind the `full-icons` feature), and **61 server modules** for sessions, CSRF,
-auth, jobs, graphs and streaming. A short index first; the component names below
+Yav is not a thin wrapper. It ships **57 public UI modules** (**123** public builder functions, gated across 7 additive feature groups),
+bundled with **8 themes**, a **~1,900-icon** classic set (and **~13,600** variants
+behind the `full-icons` feature), and **68 public server modules** for sessions, CSRF,
+auth, jobs, graphs, simulation, verification, Studio, and streaming. A short index first; the component names below
 it are real, taken from `yav-ui`. The full component catalogue lives in
 [`docs/components.md`](docs/components.md).
 
 | Area | Entry points | State |
 |---|---|---|
-| Rendering | `rsx!`, `#[component]`, `Node`, `Head`, `PageMeta` | ready |
-| UI | `yav-ui`: drawers, charts, grids, editors, 8 themes, motion | ready |
-| Routing | `auto_routes!`, `typed_routes!`, `url_for()` | ready |
-| Server | `YavApp`, sessions, `CsrfConfig`, `SecurityHeadersConfig` | ready |
-| Forms and data | `FromFormData`, `#[derive(Model)]`, `#[transactional]`, `#[server]`, `CsvBuilder`, `PdfDocument` | real ORM/TX over `DatabaseAdapter` |
-| Auth | `JwtManager`, `Totp`, `PasskeyManager`, `RebacGraph`, `PolicyEngine` | library |
-| Observability | `YavApp::otel(true)`, `OtelTracer`, `SecurityAuditor`, `CspReporter` | opt-in automatic HTTP spans; DB/AI spans still manual |
-| Integrations | `GraphQlSchema` (+ SSE subscriptions), `WebPushNotification`, `FederationGateway`, `McpServer` | library, mountable handlers |
-| Images | `ImagePipeline`, `ImageTransformPipeline::apply()`, `WebPEncoder` | PNG, JPEG, WebP (Lanczos3 + watermark) |
-| Build | `package.yavml`, Tailwind CLI, `yav export` | ready (0 B JS on static pages) |
+| Rendering | `rsx!`, `#[component]`, `Node`, `Head`, `PageMeta`, `refined` | ready |
+| UI | `yav-ui`: 7 Cargo feature groups (`core`, `forms`, `data`, `charts`, `editors`, `saas`, `experimental-3d`), 8 themes, motion | ready |
+| Routing | `auto_routes!`, `typed_routes!`, `RouteTrie`, `url_for()` | ready |
+| Server | `YavApp`, sessions, `CsrfConfig`, `SecurityHeadersConfig`, RFC 9457 `YavError`, `studio_protected` | ready |
+| Forms and data | `FromFormData`, `FormData::parse_refined`, `#[derive(Model)]`, `#[transactional]`, `#[server]`, `CsvBuilder`, `PdfDocument` | real ORM/TX over `DatabaseAdapter` / `AsyncDatabaseAdapter` |
+| Auth | `JwtManager`, `Es256JwtSigner`, `Totp`, `PasskeyManager`, `WebAuthnRelyingParty` (`webauthn`), `RebacGraph`, `PolicyEngine` | library + opt-in crates |
+| Observability | `YavApp::otel(true)`, `OtelTracer`, `SlowQueryLog`, `studio_protected`, `SecurityAuditor`, `CspReporter` | opt-in automatic HTTP spans; DB/AI spans still manual |
+| Verification | `TestClient`, `sim` (`SimClock`, `FaultInjectingDatabase`), `verify` (`explore_bounded`), `e2e/` (Playwright), `fuzz/` (`cargo-fuzz`) | shipped |
+| Concurrency | `concurrency::{all_bounded, try_all_bounded, race_ok, with_timeout}` | shipped (used by `federation` and `ppr`) |
+| Integrations | `GraphQlSchema` (+ SSE subscriptions), `WebPushNotification`, `FederationGateway`, `McpServer`, `content` (RSS 2.0) | library, mountable handlers |
+| Images | `ImagePipeline`, `ImageTransformPipeline::apply()`, `WebPEncoder`, `image_disk_cache` | PNG, JPEG, lossless WebP; opt-in `webp-lossy`, `avif`, `svg-raster`, `ttf-fonts` |
+| Build & cache | `package.yavml`, Tailwind CLI (`3.4.17` / `4.3.5` SHA-256 pins), `cache_store`, `yav export` | ready (0 B JS on static pages) |
 | Local primitives | `DistributedCache`, `DistributedLock`, `TransactionalOutbox`, `DbReplicaPool` | in-memory, single process |
 | Experimental | `ai`, `pdf_signer`, `pdf_viewer` | library modules |
 
@@ -376,7 +380,7 @@ anything that is not instrumented.
 
 ### The component library
 
-`yav-ui` exposes 82+ component functions across 57 modules. They are grouped below by what they are for; the
+`yav-ui` exposes **123 public builder functions** across **57 public modules** (gated by `core`, `forms`, `data`, `charts`, `editors`, `saas`, `experimental-3d`; `default = ["full"]`). They are grouped below by what they are for; the
 names are the actual exported functions.
 
 **Layout & structure** — `Container`, `Grid`, `Stack`, `Card` (+ `CardHeader`,
@@ -414,28 +418,33 @@ The complete list, with props and usage, is in
 | Command | What it does |
 |---|---|
 | `yav new <name> [--check] [--template <tpl>]` | Scaffold a project (`minimal`, `saas`, `ai-rag`, `docs`); `--check` runs `cargo check` |
-| `yav dev` | Dev server with targeted per-crate HMR, live reload, error overlay and passive update check |
+| `yav dev [--check-only]` | Dev server with targeted per-crate HMR, live reload, Trusted-Types-safe error overlay, update check |
 | `yav build` | Release binary, purged CSS, edge configs (`--edge`, `--size-opt`, `--tree-shake-icons`) |
-| `yav export` | Static site generation into `dist/` |
-| `yav routes` | Print the resolved route table |
+| `yav export` | Static site generation into `dist/` with strict zero-CDN default CSP |
+| `yav preview` | Local static preview server (`_headers`, `_redirects`, `404.html`, `.gz`) |
+| `yav routes` | Print the resolved route table (supports global `--json`) |
 | `yav doctor [--fix]` | Check toolchains, project health and run `cargo audit` (with auto-repair) |
-| `yav check [--zero-js]` | Validate manifest and syntax; `--zero-js` forbids client-JS markers |
-| `yav test` | Run the test suite (`--e2e`, `--visual`, `--coverage`, `--snapshot`) |
+| `yav check [--zero-js] [--affected] [--base <ref>]` | Validate manifest and syntax; `--zero-js` forbids client-JS; `--affected` scopes to git diff |
+| `yav test [--affected] [--base <ref>]` | Run the test suite (`--e2e`, `--visual`, `--coverage`, `--snapshot`, `--affected`) |
+| `yav run <script>` | Run a named script defined in `package.yavml` |
 | `yav bench` | Run reproducible SSR, router, `YavApp` dispatch, and `--http` loopback benchmarks |
 | `yav docs [--serve]` | Launch interactive component Storybook gallery and live HTML previewer |
+| `yav guide [topic]` | Read offline embedded documentation (`overview`, `routing`, `server`, `ui`, `security`, `testing`, `cli`, `integrations`) |
+| `yav rewrite --pass <pass> [--check\|--write]` | Idempotent source audit/rewrite (`no-cdn-csp`, `safe-dom`, `escape-url-strict`, `all`) |
+| `yav lsp [--tower]` | Built-in stdio JSON-RPC 2.0 LSP (`--tower` uses `tower-lsp-server`) |
 | `yav workspace` | Manage multi-app Cargo monorepos (`init`, `list`, `build`, `check`) |
-| `yav migrate <framework>` | Analyze and scaffold migration from Next.js, Leptos, or Actix |
-| `yav generate <target>` | Scaffold routes, components, layouts, admin CRUD dashboards, or AI pages |
+| `yav migrate <framework>` *(alias: `import`)* | Analyze and scaffold migration from Next.js, Leptos, or Actix |
+| `yav generate <target>` *(alias: `g`)* | Scaffold routes, components, layouts, admin CRUD dashboards, or AI pages |
 | `yav add <component>` | Add UI templates to the project |
 | `yav analyze` | Inspect routes, CSS, bundle footprint, dependencies, and generate CycloneDX 1.5 SBOM |
 | `yav codegen --ts --openapi` | Emit TypeScript interfaces and an OpenAPI 3.1 spec |
 | `yav icon search` | Query the compiled icon catalog (`list` and `info` too) |
 | `yav db` | Migrations (`init`, `new`, `diff`, `status`, `migrate`, `rollback`, `seed`) |
-| `yav deploy <target>` | Scaffold Docker, Compose, SAM, Fly.io, Railway, Shuttle, Tauri, or Mobile config |
-| `yav ext install` | Install the editor extension (`status` inspects it) |
-| `yav update` | Update CLI and project dependencies with `--changelog` highlight extraction |
+| `yav deploy <target>` | Scaffold Docker, Compose, SAM, Fly.io, Railway, Shuttle, Tauri, Mobile, or TUI config |
+| `yav ext install` | Install the editor extension (`status` inspects it; Zed/Neovim/Sublime configs in `editors/`) |
+| `yav update` *(aliases: `up`, `upgrade`)* | Update CLI and project dependencies with `--changelog` highlight extraction |
 
-The complete command list is in [`docs/cli.md`](docs/cli.md). `yav codegen --ts`
+Global flag: `--json` emits machine-readable output on supported commands and disables ANSI styling automatically (also respects `NO_COLOR`, `CI`, `TERM=dumb`, and non-TTY streams). The complete command list is in [`docs/cli.md`](docs/cli.md). `yav codegen --ts`
 emits framework and route types; it does not parse arbitrary Rust structs.
 
 ## Documentation
@@ -445,7 +454,9 @@ emits framework and route types; it does not parse arbitrary Rust structs.
 | Start | [Getting started](docs/getting-started.md) · [Configuration](docs/configuration.md) · [CLI reference](docs/cli.md) |
 | Building UI | [Components](docs/components.md) · [Styling](docs/styling.md) · [Icons](docs/icons.md) · [Themes](docs/themes.md) · [Zero-JS motion](docs/zero-js-interactions-and-motion.md) |
 | Server | [Architecture](docs/architecture.md) · [Routing](docs/routing.md) · [Dev server](docs/development-server.md) · [Production](docs/production.md) · [Security](docs/security.md) |
-| Details | [Opt-in integrations](docs/opt-in-integrations.md) · [SEO and metadata](docs/seo-and-metadata.md) · [Interactivity and HTMX](docs/interactivity-and-htmx.md) · [Competitive roadmap](docs/competitive-roadmap.md) |
+| Details | [Opt-in integrations](docs/opt-in-integrations.md) · [SEO and metadata](docs/seo-and-metadata.md) · [Interactivity and HTMX](docs/interactivity-and-htmx.md) · [Benchmarks](docs/benchmarks.md) · [Competitive roadmap](docs/competitive-roadmap.md) |
+| Agents & Editors | [`llms.txt`](llms.txt) · [`skills/yav/SKILL.md`](skills/yav/SKILL.md) · [`editors/`](editors/) (VS Code, Zed, Neovim, Sublime) |
+| Verification | [`e2e/`](e2e/) (Playwright Chromium) · [`fuzz/`](fuzz/) (5 `cargo-fuzz` targets) |
 | Project | [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md) |
 
 ## Examples

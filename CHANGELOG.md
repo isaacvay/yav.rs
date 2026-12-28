@@ -5,6 +5,25 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-28
+
+### Security & Hardening
+
+- **Fail-Closed Session Rotation (`yav-server::session`)**: Added `Session::try_rotate_id() -> Result<String, String>` and delegated `rotate_id()` to it, removing the predictable timestamp/PID fallback when the OS CSPRNG fails. `cookie_header_with_config` now returns `None` instead of emitting a session without a CSPRNG-backed `session_id`.
+- **Zero-CDN CSS Enforcement (`examples/`, `test-app/`, `yav-cli`)**: Removed external Google Fonts `@import url('https://fonts.googleapis.com/...')` rules from `examples/saas-tracker/public/styles.css`, `examples/saas-tracker/src/styles/app.css`, and `test-app/src/styles/app.css`. Extended `yav rewrite --pass no-cdn-csp` to scan `.css` files, detect `@import` CDN URLs, skip CSS `/*` comments, and rewrite them cleanly to CSS comments under `--write`.
+
+### Fixed
+
+- **Production Panics Eliminated (`yav-build`, `yav-core`, `yav-macros`, `yav-router`, `yav-server`, `yav-cli`)**: Replaced 3 `.expect("Lock poisoned")` calls in `yav-build/src/mock_server.rs` with poison-recovering `.unwrap_or_else(|e| e.into_inner())`, removed the remaining 8 production `.unwrap()` calls (`graphql.rs`, `component.rs`, `yav-router/src/lib.rs`, `image_pipeline.rs`, `routes_macro.rs`, `file_component.rs`), and updated `yav new` starter `main()` to return `Result<(), std::io::Error>` instead of panicking with `.unwrap()`.
+- **Real Workspace `textDocument/definition` (`yav lsp`, `yav lsp --tower`)**: Implemented real symbol definition resolution across the workspace (`word_at_position`, `uri_to_path`, `path_to_uri`, `find_project_root`, `resolve_definition_in_dir`, `resolve_definition_location`), returning `null` / `None` when a symbol is not found.
+
+### Added
+
+- **Agent Onboarding (`AGENTS.md`)**: Added root `AGENTS.md` to the repository and updated `yav new` (`render_agents_md`) to generate `AGENTS.md` for all 4 starter templates (`minimal`, `saas`, `ai-rag`, `docs`).
+- **Expanded CLI `--json` Support (`yav-cli`)**: Added `output::is_json_mode()` structured output to `yav analyze`, `yav icon`, `yav db status`, `yav build`, `yav export`, and `yav test` (suppressing progress banners on stdout in `build` and `export` when `--json` is set).
+- **CI, E2E & Fuzzing Hardening**: Tracked `e2e/package-lock.json` and switched `.github/workflows/e2e.yml` to `npm ci`; updated `e2e/playwright.config.ts` to prefer pre-built dashboard binaries; added CSRF rejection and multi-route CSP console-error specs in `e2e/tests/yav.spec.ts`; added a `fuzz-check` job on push/PR in `.github/workflows/fuzz.yml`; added `cargo check -p yav-cli --features lsp-tower,dx-inspect --locked` to `.github/workflows/ci.yml`; wired `cargo semver-checks` (with `git diff --stat` fallback) into `.github/workflows/release-audit.yml`.
+- **Tests & Docs Sync**: Added `crates/yav/tests/v031_wiring_test.rs` (covering `studio_protected`, `FormData::parse_refined`, `TrackedSignal`/`create_effect`, `Session::try_rotate_id`, and RFC 9457 responses), OTLP exporter test in `roadmap/otel.rs`, `Session::try_rotate_id` unit test, and CSS `@import` rewrite assertions in `rewrite_cmd.rs`. Synchronized 25 documentation files, `deny.toml` (`chrono 0.4.46`), `package.yavml` example manifests, and VS Code extension metadata to `0.3.1`.
+
 ## [0.3.0] - 2026-12-27
 
 ### Security & Hardening

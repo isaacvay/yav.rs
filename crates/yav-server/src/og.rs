@@ -28,7 +28,7 @@ pub struct OgImageParams {
     /// Optional subtitle or brief description.
     #[serde(default)]
     pub subtitle: Option<String>,
-    /// Optional category or organization badge (e.g. "Blog", "Documentation", "v0.3.0").
+    /// Optional category or organization badge (e.g. "Blog", "Documentation", "v0.3.1").
     #[serde(default)]
     pub badge: Option<String>,
     /// Theme name (`"dark"`, `"indigo"`, `"emerald"`, `"sunset"`, `"minimal"`).
@@ -896,7 +896,7 @@ mod tests {
         let params = OgImageParams {
             title: "Resvg OG".into(),
             subtitle: Some("Vector to PNG".into()),
-            badge: Some("v0.3.0".into()),
+            badge: Some("v0.3.1".into()),
             theme: "dark".into(),
             format: "svg".into(),
             width: 600,

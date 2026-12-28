@@ -141,25 +141,30 @@ impl Session {
         }
     }
 
-    /// Generate a fresh random `session_id` and drop any cached `_csrf_token`
-    /// to mitigate session fixation attacks (typically right after login/privilege escalation).
-    pub fn rotate_id(&self) -> String {
+    /// Fallible variant of [`Self::rotate_id`] returning an error if the OS CSPRNG fails.
+    pub fn try_rotate_id(&self) -> Result<String, String> {
         let mut bytes = [0u8; 16];
-        let new_id = if getrandom::getrandom(&mut bytes).is_ok() {
-            hex_encode(&bytes)
-        } else {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            format!("yav-rot-{now}-{}", std::process::id())
-        };
+        getrandom::getrandom(&mut bytes)
+            .map_err(|_| "OS CSPRNG getrandom failed while rotating session_id".to_string())?;
+        let new_id = hex_encode(&bytes);
         if let Ok(mut lock) = self.data.lock() {
             lock.insert("session_id".to_string(), new_id.clone());
             lock.remove("_csrf_token");
             self.modified.store(true, Ordering::Relaxed);
         }
-        new_id
+        Ok(new_id)
+    }
+
+    /// Generate a fresh random `session_id` and drop any cached `_csrf_token`
+    /// to mitigate session fixation attacks (typically right after login/privilege escalation).
+    ///
+    /// Fails closed (panics) if the OS CSPRNG is unavailable; prefer [`Self::try_rotate_id`]
+    /// when a fallible path is required.
+    pub fn rotate_id(&self) -> String {
+        match self.try_rotate_id() {
+            Ok(id) => id,
+            Err(err) => panic!("FATAL: {err}"),
+        }
     }
 
     /// Authenticate this session for `user_id` while rotating the `session_id`
@@ -286,14 +291,10 @@ impl Session {
         // Persist it back into `self.data` so callers inspecting `session.get("session_id")`
         // observe the same identifier that is written into the cookie.
         if !map.contains_key("session_id") {
-            let id = random_bytes::<16>()
-                .map(|b| hex_encode(&b))
-                .unwrap_or_default();
-            if !id.is_empty() {
-                map.insert("session_id".to_string(), id.clone());
-                if let Ok(mut live) = self.data.lock() {
-                    live.entry("session_id".to_string()).or_insert(id);
-                }
+            let id = random_bytes::<16>().map(|b| hex_encode(&b))?;
+            map.insert("session_id".to_string(), id.clone());
+            if let Ok(mut live) = self.data.lock() {
+                live.entry("session_id".to_string()).or_insert(id);
             }
         }
 
@@ -1324,6 +1325,22 @@ mod tests {
         session.logout();
         assert_eq!(session.get("user_id"), None);
         assert_ne!(session.get("session_id").as_deref(), Some(rotated.as_str()));
+    }
+
+    #[test]
+    fn test_session_try_rotate_id_generates_unique_hex_and_clears_csrf() {
+        let session = Session::new();
+        session.set("_csrf_token", "stale_csrf");
+        let first = session.try_rotate_id().expect("OS CSPRNG should succeed");
+        assert_eq!(first.len(), 32);
+        assert!(first.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(session.get("_csrf_token"), None);
+        assert_eq!(session.get("session_id").as_deref(), Some(first.as_str()));
+
+        let second = session.try_rotate_id().expect("OS CSPRNG should succeed");
+        assert_ne!(first, second);
+        assert_eq!(second.len(), 32);
+        assert_eq!(session.get("session_id").as_deref(), Some(second.as_str()));
     }
 
     #[test]

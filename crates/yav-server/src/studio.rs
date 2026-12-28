@@ -408,7 +408,7 @@ mod tests {
     fn test_render_studio_html_escapes_and_uses_nonce() {
         let snap = StudioSnapshot {
             app_name: "<script>alert(1)</script>".into(),
-            version: "0.3.0".into(),
+            version: "0.3.1".into(),
             uptime_secs: 120,
             p50_ms: 2.3,
             p95_ms: 8.7,

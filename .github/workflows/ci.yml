@@ -48,6 +48,9 @@ jobs:
       - name: Check yav-server default feature build
         run: cargo check -p yav-server --locked
 
+      - name: Check yav-cli optional features (lsp-tower, dx-inspect)
+        run: cargo check -p yav-cli --features lsp-tower,dx-inspect --locked
+
       - name: Check examples compilation
         run: cargo check --manifest-path examples/dashboard/Cargo.toml --locked
 

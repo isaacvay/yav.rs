@@ -7,7 +7,7 @@ use clap::Subcommand;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-const EXTENSION_DIR_NAME: &str = "yav-framework.yav-vscode-0.3.0";
+const EXTENSION_DIR_NAME: &str = "yav-framework.yav-vscode-0.3.1";
 
 // Embedded extension files from editors/vscode
 const PKG_JSON: &str = include_str!("../editors/vscode/package.json");
@@ -305,8 +305,8 @@ mod tests {
 
     #[test]
     fn test_extension_manifest_embeds_current_version() {
-        assert!(EXTENSION_DIR_NAME.ends_with("0.3.0"));
+        assert!(EXTENSION_DIR_NAME.ends_with("0.3.1"));
         let pkg: serde_json::Value = serde_json::from_str(PKG_JSON).expect("valid package.json");
-        assert_eq!(pkg["version"], "0.3.0");
+        assert_eq!(pkg["version"], "0.3.1");
     }
 }

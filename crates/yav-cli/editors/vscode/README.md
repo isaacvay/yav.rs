@@ -55,9 +55,11 @@ New-Item -ItemType SymbolicLink -Path "$HOME\.vscode\extensions\yav-vscode" -Tar
 
 Restart VS Code or reload the window (`Ctrl+Shift+P` -> `Developer: Reload Window`), and any `.yav` or `.rsx` file will immediately benefit from syntax highlighting and snippets!
 
+For LSP completion, hover, `textDocument/definition`, and diagnostics, run `yav lsp` (or `yav lsp --tower` when compiled with `--features lsp-tower`). Starter configs for Zed, Neovim, and Sublime Text live alongside this directory in `editors/`.
+
 ---
 
-### Method 2: Package into a `.vsix` file
+### Method 3: Package into a `.vsix` file
 
 To distribute or install on any machine:
 
@@ -70,7 +72,7 @@ cd editors/vscode
 vsce package
 
 # 3. Install in VS Code
-code --install-extension yav-vscode-0.1.0.vsix
+code --install-extension yav-vscode-0.3.1.vsix
 ```
 
 ---

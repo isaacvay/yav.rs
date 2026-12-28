@@ -534,7 +534,9 @@ fn expand_fragments_inner(
                 }
             }
         }
-        let ch = body[i..].chars().next().unwrap();
+        let Some(ch) = body[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }

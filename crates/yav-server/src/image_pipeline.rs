@@ -324,9 +324,7 @@ fn parse_svg_dimensions(bytes: &[u8]) -> (u32, u32) {
         let after = &sample[vb_idx + 7..];
         if let Some(eq_idx) = after.find('=') {
             let after_eq = after[eq_idx + 1..].trim_start();
-            let quote = after_eq.chars().next();
-            if quote == Some('"') || quote == Some('\'') {
-                let quote_char = quote.unwrap();
+            if let Some(quote_char) = after_eq.chars().next().filter(|&c| c == '"' || c == '\'') {
                 let inner = &after_eq[1..];
                 if let Some(end_quote) = inner.find(quote_char) {
                     let val = &inner[..end_quote];

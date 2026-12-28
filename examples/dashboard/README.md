@@ -25,3 +25,5 @@ cargo run
 ```
 
 Then visit [http://127.0.0.1:3000](http://127.0.0.1:3000) in your browser!
+
+This example runs under Yav's strict zero-CDN default CSP and is verified by the Playwright Chromium E2E suite in [`e2e/`](../../e2e/).

@@ -187,7 +187,7 @@ Yav includes a production-grade authentication suite:
 
 ### A. Password Hashing (`PasswordHasher`)
 Hardened PBKDF2-HMAC-SHA256 with CSPRNG per-password salt and 100,000 iterations (`DEFAULT_PBKDF2_ITERATIONS`):
-- **CSPRNG-Seeded Salt Generator (`generate_crypto_salt_16()`)**: Uses operating system entropy via standard library `RandomState` combined with SHA-256 digests and nanosecond monotonic clocks to generate completely unpredictable, cryptographically random 16-byte hex salts without relying on predictable PRNG seeds.
+- **CSPRNG-Seeded Salt Generator (`try_generate_crypto_salt_16()` / `generate_crypto_salt_16()`)**: Draws 16 bytes directly from the OS CSPRNG via `getrandom::getrandom` and fails closed on entropy failure (never falling back to timestamps, PIDs, or predictable PRNG seeds).
 - **Constant-Time Verification**: Password verification uses constant-time byte comparisons (`constant_time_eq`), completely neutralizing timing side-channel attacks.
 
 ```rust
@@ -321,7 +321,7 @@ Yav implements Google Zanzibar-style relationship-based access control ([`yav_se
 
 ## 17. Unified Authentication Middleware & OIDC Discovery (`yav-server::auth`)
 
-Yav v0.2.6 builds on the modular, enterprise-grade authentication pipeline:
+Yav v0.3.0 builds on the modular, enterprise-grade authentication pipeline:
 - **Strategy Pipeline (`AuthStrategy`)**: Supports session cookies, JWT Bearer tokens, API keys, and OAuth2/OIDC providers.
 - **User-Specific Rate Limiting (`UserRateLimiter`)**: Throttles abusive authenticated accounts regardless of IP rotation or proxy hopping.
 - **OpenID Connect Discovery & Token Validation (`validate_oidc_id_token`)**:
@@ -334,9 +334,8 @@ Yav v0.2.6 builds on the modular, enterprise-grade authentication pipeline:
 ## 18. Cryptographic PDF Digital Signatures (`yav-server::pdf_signer`)
 
 Yav includes pure-Rust PDF digital signing over byte-range structures (`/ByteRange [0 offset1 offset2 len2]`):
-- **ECDSA P-256 & HMAC Signing**: `PadesSigner` computes ECDSA P-256 signatures over PDF byte ranges using `/Type /Sig`, `/Filter /Adobe.PPKLite`, and `/YavPubKey`; `PdfSigner` offers shared-secret HMAC-SHA256 integrity trailers.
-- **Tamper Evidence**: Any post-signing alteration to signed bytes invalidates `PadesSigner::verify`.
-- **Scope Note**: `PadesSigner` embeds raw DER-encoded ECDSA P-256 signatures rather than X.509 / PKCS#7 CMS certificate chains. Use an external PKI/HSM signer if third-party certificate chain validation (e.g., Adobe Acrobat trusted root CAs) is legally required.
+- **RFC 5652 CMS/PKCS#7 PAdES-B & HMAC Signing**: `PadesSigner::sign_pdf_with_certificate` and `verify_pdf_with_chain` emit and verify detached CMS `SignedData` (`/SubFilter /ETSI.CAdES.detached`, `SigningCertificateV2`) with embedded X.509 v3 P-256 certificates (self-signed or caller-supplied CA chain), plus RFC 3161 TSA request/response helpers (`build_rfc3161_timestamp_req`, `parse_rfc3161_timestamp_resp`). `PdfSigner` offers shared-secret HMAC-SHA256 integrity trailers.
+- **Tamper Evidence**: Any post-signing alteration to signed bytes invalidates `PadesSigner::verify` / `verify_pdf_with_chain`.
 
 ---
 

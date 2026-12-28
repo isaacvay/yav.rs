@@ -2,12 +2,14 @@
 
 The `yav` CLI is the developer toolbelt for creating, developing, scaffolding, and deploying Yav web applications.
 
+> **Global Flag:** Pass `--json` to emit machine-readable JSON output on supported commands (`guide`, `routes`, `doctor`, `check`, `rewrite`, `bench`). ANSI styling is automatically disabled when `--json` is set, when `NO_COLOR` / `CI` / `TERM=dumb` is active, or when output is piped.
+
 ---
 
 ## Commands Reference
 
 ### 1. `yav new <name> [--check] [--template <minimal|saas|ai-rag|docs>]`
-Scaffolds a new Yav web project with Tailwind CSS, file-based routes, and recommended configuration.
+Scaffolds a new Yav web project with Tailwind CSS, file-based routes, recommended configuration, and a root `AGENTS.md` guide for AI coding agents (offline `yav guide` commands, strict CSP/CSRF conventions, common pitfalls, template routes, and verification loop).
 
 Without `--check`, the command reports the project as created but **not compiled**. Pass `--check` to run `cargo check` inside the generated directory before reporting success; it exits non-zero if the project does not build. Verification is opt-in because a fresh scaffold resolves its `yav` dependency from the registry and may need network access.
 
@@ -27,12 +29,13 @@ yav new my-app --check
 
 ---
 
-### 2. `yav dev [--port 3000]`
+### 2. `yav dev [--port 3000] [--check-only]`
 Starts the development server with:
 - **Instant Hot Live Reload** via SSE and WebSocket.
-- **Incremental Tailwind CSS compilation** (including an auto-generated `.yav/cache/yav-ui-safelist.html` so `yav-ui` component classes are always preserved).
-- **Browser Error Overlay** (glassmorphism dark-mode modal displaying compiler error traces directly on the page, with automatic recovery upon saving the fix).
+- **Incremental Tailwind CSS compilation** (including an auto-generated `yav-ui-safelist.html` inside `$YAV_CACHE_DIR/tailwind` so `yav-ui` component classes are always preserved).
+- **Browser Error Overlay** (Trusted-Types-safe glassmorphism dark-mode modal built via `createElement` + `textContent`, displaying compiler error traces directly on the page with automatic recovery upon saving the fix).
 - **Passive Update Notifier** (checks crates.io at most once every 24h in a background task and prints a non-blocking notice when a newer `yav-cli` release is available, without modifying files).
+- **`--check-only`**: Validates manifest, Tailwind CSS, and runs `cargo check --workspace --all-targets` without binding a port.
 
 ```bash
 yav dev
@@ -154,12 +157,16 @@ After that, subsequent `yav update` calls use the atomic replacement described a
 
 ---
 
-### 6. `yav check [--zero-js]`
-Verifies project configuration (`package.yavml`, legacy `package.yav`, or `yav.toml`), ensures Tailwind assets exist, and performs a fast `cargo check`. Passing `--zero-js` additionally audits `src/` for `<script` tags and client-side `yav:*` directives.
+### 6. `yav check [--zero-js] [--affected] [--base <ref>]`
+Verifies project configuration (`package.yavml`, legacy `package.yav`, or `yav.toml`), ensures Tailwind assets exist, and performs a fast `cargo check`.
+- `--zero-js`: Audits `src/` for `<script` tags and client-side `yav:*` directives.
+- `--affected`: Uses the reverse-dependency planner to scope `cargo check` only to crates impacted by current git changes.
+- `--base <ref>`: Optional git base ref for `--affected` (e.g. `origin/main`).
 
 ```bash
 yav check
 yav check --zero-js
+yav --json check --affected --base origin/main
 ```
 
 ---
@@ -260,7 +267,7 @@ yav db rollback --steps 2
 yav db seed
 ```
 
-* **Automated Native Runner Execution**: Reads `DATABASE_URL` directly from `.env` or the environment. If targeting SQLite (`sqlite://app.db` or a file path), it executes migrations natively in Rust via `SqliteDatabaseAdapter` (`default = ["sqlite"]`); if targeting PostgreSQL (`postgres://...`), it executes natively via `PostgresDatabaseAdapter` when the `postgres` feature is enabled (falling back to `psql` otherwise).
+* **Automated Native Runner Execution**: Reads `DATABASE_URL` directly from `.env` or the environment. If targeting SQLite (`sqlite://app.db` or a file path), it executes migrations natively in Rust via `SqliteDatabaseAdapter` (`yav-cli` uses `default = ["sqlite"]`, while `yav` / `yav-server` keep `sqlite` opt-in); if targeting PostgreSQL (`postgres://...`), it executes natively via `PostgresDatabaseAdapter` when the `postgres` feature is enabled (falling back to `psql` otherwise).
 * **Tamper-Evident SHA-256 Checksums**: Every applied migration records its cryptographic hash in the `_yav_migrations` journal table. If past migration files are altered or corrupted, `yav db status` flags the discrepancy immediately.
 * **Up / Down Delimiters**: Each generated `.sql` file contains `-- Up` and `-- Down` sections for clean, reversible schema changes.
 
@@ -346,6 +353,8 @@ yav test --e2e              # Run end-to-end headless browser tests
 yav test --visual           # Visual regression and pixel diff tests
 yav test --coverage         # Generate HTML code coverage reports
 yav test --snapshot         # Update/verify HTML output snapshots via insta
+yav test --affected         # Scope cargo test to crates impacted by git changes
+yav test --affected --base origin/main
 ```
 * **Seamless Argument Forwarding**: All trailing arguments and options are forwarded directly to `cargo test`.
 * **Visual Status Banner**: Prints formatted summary headers and clear success/failure indicators.
@@ -499,7 +508,7 @@ yav workspace check
 
 ---
 
-### 25. `yav migrate`
+### 25. `yav migrate` (alias: `yav import`)
 Analyzes legacy frontend codebases and scaffolds automatic migration paths to Yav:
 - **Supported Frameworks**: Next.js (App Router & Pages Router), Leptos, and Actix-web.
 - **Route Translation**: Automatically converts file-based routes (e.g. `app/[slug]/page.tsx`) to Yav route conventions (`src/routes/[slug].rs`).
@@ -516,3 +525,60 @@ yav migrate --from nextjs --path ./next-app --apply
 yav migrate leptos --path ./leptos-app
 yav migrate actix --path ./actix-app
 ```
+
+---
+
+### 26. `yav preview [--dir dist] [--host 127.0.0.1] [--port 4173]`
+Serves an exported static site locally while honoring `_headers`, `_redirects`, `404.html`, clean URLs, and pre-compressed `.gz` assets:
+
+```bash
+yav preview --dir dist --port 4173
+```
+
+---
+
+### 27. `yav guide [topic]`
+Displays concise, offline Yav.rs guides embedded directly inside the `yav` binary (ideal for developers offline and coding agents):
+
+```bash
+# List all available topics
+yav guide
+
+# Read a specific guide (overview, routing, server, ui, security, testing, cli, integrations)
+yav guide security
+yav --json guide overview
+```
+
+---
+
+### 28. `yav rewrite --pass <pass> [--check|--write] [--path <dir>]`
+Runs idempotent source audit and rewrite passes for strict CSP and DOM safety:
+- `no-cdn-csp`: flags/removes external CDN `<script>`/`<link>` tags incompatible with strict default CSP.
+- `safe-dom`: flags unsafe DOM APIs such as deprecated `document.execCommand`.
+- `escape-url-strict`: checks URL escaping usage.
+- `all`: runs every pass together.
+
+```bash
+yav --json rewrite --pass no-cdn-csp --check --path examples
+yav rewrite --pass all --check
+```
+
+---
+
+### 29. `yav lsp [--tower]`
+Starts the built-in stdio JSON-RPC 2.0 Language Server for `.yav` and `.rs` `rsx!` files (completions for `yav-ui` components, `yav:*` attributes, Tailwind utilities, and real icons; hover tooltips; `textDocument/definition`; diagnostics for unclosed frontmatter and `document.execCommand`):
+
+```bash
+# Built-in zero-extra-dep stdio LSP
+yav lsp
+
+# Async tower-lsp-server backend (requires compiling yav-cli with --features lsp-tower)
+yav lsp --tower
+```
+
+Starter editor configurations live under `editors/` (`vscode`, `zed`, `neovim`, `sublime`).
+
+---
+
+### Note on `yav update` Checksum Verification
+`yav update` currently compiles from source via `cargo install --locked`. The CLI also includes `update_cmd::verify_download_sha256` and `update_cmd::verify_sha256sums_manifest` ready for future precompiled binary updates alongside the multi-OS matrix in `.github/workflows/release-audit.yml`.

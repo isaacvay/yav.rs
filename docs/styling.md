@@ -21,13 +21,13 @@ input = "src/styles/app.css"
 output = "public/styles.css"
 ```
 
-| `tailwind` | `3.4.17` (default standalone CLI) or CSS-first Tailwind v4 (`@import "tailwindcss";`, `@theme { ... }` detected via `yav_build::tailwind::is_tailwind_v4_css`). |
+| `tailwind` | `3.4.17` (default standalone CLI, supports every platform including Windows ARM64) or `4.3.5` (SHA-256 pinned for Linux x64/arm64, macOS x64/arm64, Windows x64; CSS-first `@import "tailwindcss";` / `@theme { ... }` detected via `yav_build::tailwind::is_tailwind_v4_css`). |
 
 ### How It Works
 
-1. `yav dev` or `yav build` downloads the Tailwind CLI (once, cached globally)
+1. `yav dev` or `yav build` downloads the Tailwind CLI once via streaming write to an exclusive temp file, verifies the SHA-256 digest in constant time, and stores it under `$YAV_CACHE_DIR/tailwind` (via `yav_build::cache_store`, capped by `YAV_CACHE_MAX_GB`).
 2. Yav processes your `src/styles/app.css` against your `.rs`, `.yavml`, `.yav`, `.rsx`, and `.html` files
-3. Output CSS is written to `public/styles.css` and served at `/public/styles.css` (and fingerprinted in production via `dist/asset-manifest.json`)
+3. Output CSS is written to `public/styles.css` and served at `/public/styles.css` (and fingerprinted in production via `dist/asset-manifest.json`). For strict zero-CDN CSP compatibility, self-host `.woff2` fonts under `/public/fonts/` with `@font-face` (`yav_ui::LocalFont`) instead of external font CDNs.
 
 ### Input CSS
 

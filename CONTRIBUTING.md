@@ -24,22 +24,33 @@ clone path).
 ## Before opening a pull request
 
 ```sh
-cargo fmt --all
-cargo check --workspace --all-targets
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo test --workspace --doc
-cargo check -p yav                       # Classic-only icon build
-cargo check -p yav --features full-icons # All three icon families
-cargo check --manifest-path examples/dashboard/Cargo.toml
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --locked
+cargo check -p yav-ui --no-default-features --features core --locked
+cargo check -p yav-server --locked
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --all-features --locked
+cargo test --workspace --doc --locked
+cargo check -p yav --locked                       # Classic-only icon build
+cargo check -p yav --features full-icons --locked # All three icon families
+cargo test --manifest-path examples/dashboard/Cargo.toml --locked
+cargo test --manifest-path examples/saas-tracker/Cargo.toml --locked
+cargo test --manifest-path test-app/Cargo.toml --locked
+cargo run -p yav-cli --locked -- --json rewrite --pass no-cdn-csp --check --path examples
+cargo run -p yav-cli --locked -- --json rewrite --pass no-cdn-csp --check --path test-app
 ```
+
+For targeted local iteration, use `yav check --affected` / `yav test --affected --base main`.
+Playwright E2E tests live under `e2e/` (`.github/workflows/e2e.yml`), and 5 `cargo-fuzz`
+targets live under `fuzz/` (`.github/workflows/fuzz.yml`). Release artifacts
+and checksums are assembled by `.github/workflows/release-audit.yml`.
 
 `crates/yav-cli/tests/cli_integration.rs` spawns the real binary; it is covered
 by `cargo test --workspace`. Do not replace process exit-code assertions with
 unit tests of the command functions.
 
-CI runs the same commands on Linux, macOS and Windows plus `cargo audit` and
-a dedicated **MSRV job** pinned to the `rust-version` in the workspace
+CI runs the same commands on Linux, macOS and Windows plus `cargo audit`,
+`cargo deny check` (`deny.toml`), Playwright E2E, and a dedicated **MSRV job** pinned to the `rust-version` in the workspace
 manifest. The current verified MSRV is **Rust 1.94** (`cargo +1.94.0 check
 --workspace --locked`); don't use language or library features newer than
 that without discussing it first, and don't bump dependency versions without

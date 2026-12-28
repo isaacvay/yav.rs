@@ -82,7 +82,7 @@ fn should_skip_dir(name: &str) -> bool {
 fn is_scannable_file(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|e| e.to_str()),
-        Some("rs" | "yav" | "rsx" | "html" | "js")
+        Some("rs" | "yav" | "rsx" | "html" | "js" | "css")
     )
 }
 
@@ -130,10 +130,10 @@ fn passes_for(pass: RewritePass) -> &'static [RewritePass] {
 
 fn is_external_cdn_line(line: &str) -> bool {
     let t = line.trim();
-    if t.starts_with("//") || t.starts_with("<!--") || t.starts_with('*') {
+    if t.starts_with("//") || t.starts_with("<!--") || t.starts_with("/*") || t.starts_with('*') {
         return false;
     }
-    let has_tag = t.contains("<script") || t.contains("<link");
+    let has_tag = t.contains("<script") || t.contains("<link") || t.contains("@import");
     has_tag
         && (t.contains("https://cdn.tailwindcss.com")
             || t.contains("https://fonts.googleapis.com")
@@ -182,6 +182,8 @@ pub fn scan_and_rewrite(root: &Path, pass: RewritePass, write: bool) -> RewriteR
                                 let trimmed = line.trim();
                                 if file.extension().and_then(|e| e.to_str()) == Some("html") {
                                     updated_line = format!("{indent}<!-- yav-rewrite(no-cdn-csp): removed external CDN tag -->");
+                                } else if file.extension().and_then(|e| e.to_str()) == Some("css") {
+                                    updated_line = format!("{indent}/* yav-rewrite(no-cdn-csp): removed external CDN @import */");
                                 } else {
                                     updated_line = format!(
                                         "{indent}// yav-rewrite(no-cdn-csp): removed external CDN tag: {trimmed}"
@@ -310,16 +312,27 @@ mod tests {
             "<script src=\"https://cdn.tailwindcss.com\"></script>\ndocument.execCommand(\"bold\");\n",
         )
         .unwrap();
+        let css_file = dir.join("app.css");
+        fs::write(
+            &css_file,
+            "@import url('https://fonts.googleapis.com/css2?family=Inter&display=swap');\nbody { color: white; }\n",
+        )
+        .unwrap();
 
         let first = scan_and_rewrite(&dir, RewritePass::All, false);
-        assert_eq!(first.findings.len(), 2);
+        assert_eq!(first.findings.len(), 3);
+        assert!(first.findings.iter().any(|f| f.file == "app.css"));
 
         let applied = scan_and_rewrite(&dir, RewritePass::NoCdnCsp, true);
-        assert_eq!(applied.files_modified, 1);
+        assert_eq!(applied.files_modified, 2);
 
         let second = scan_and_rewrite(&dir, RewritePass::NoCdnCsp, true);
         assert_eq!(second.files_modified, 0);
         assert!(second.findings.is_empty());
+
+        let css_after = fs::read_to_string(&css_file).unwrap();
+        assert!(css_after.contains("/* yav-rewrite(no-cdn-csp): removed external CDN @import */"));
+        assert!(!css_after.contains("fonts.googleapis.com"));
 
         let _ = fs::remove_dir_all(&dir);
     }

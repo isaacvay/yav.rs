@@ -1,6 +1,10 @@
 name: Fuzz Smoke
 
 on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
   schedule:
     - cron: "0 4 * * 1"
@@ -9,8 +13,22 @@ permissions:
   contents: read
 
 jobs:
+  fuzz-check:
+    name: Type-check fuzz targets (nightly)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+
+      - name: Install nightly Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Check fuzz crate compiles
+        run: cargo +nightly check --manifest-path fuzz/Cargo.toml
+
   fuzz:
     name: cargo-fuzz (${{ matrix.target }})
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

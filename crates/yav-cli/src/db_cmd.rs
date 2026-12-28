@@ -147,12 +147,35 @@ DROP TABLE IF EXISTS users;
 
         DbAction::Status => {
             if !migrations_dir.exists() {
+                if crate::output::is_json_mode() {
+                    return crate::output::print_json(&serde_json::json!({
+                        "migrations_dir_exists": false,
+                        "migrations": [],
+                    }));
+                }
                 println!("⚠️  No migrations/ directory found. Run `yav db init` first.");
                 return Ok(());
             }
 
             let migrator = yav_server::db::Migrator::new(migrations_dir);
             let statuses = run_migrator_status(&migrator)?;
+            if crate::output::is_json_mode() {
+                let items: Vec<_> = statuses
+                    .iter()
+                    .map(|st| {
+                        serde_json::json!({
+                            "version": st.version,
+                            "applied": st.applied,
+                            "checksum_valid": st.checksum_valid,
+                        })
+                    })
+                    .collect();
+                return crate::output::print_json(&serde_json::json!({
+                    "migrations_dir_exists": true,
+                    "count": items.len(),
+                    "migrations": items,
+                }));
+            }
             println!("Database Migrations ({} found):", statuses.len());
             for st in statuses {
                 let badge = if st.applied {

@@ -26,6 +26,47 @@ pub enum IconAction {
 
 /// Run icon action.
 pub fn run(action: &IconAction) -> Result<(), Box<dyn std::error::Error>> {
+    if crate::output::is_json_mode() {
+        return match action {
+            IconAction::Search { query } => {
+                let items: Vec<_> = search_icons(query)
+                    .into_iter()
+                    .map(|i| serde_json::json!({ "name": i.name, "category": i.category }))
+                    .collect();
+                crate::output::print_json(&serde_json::json!({ "query": query, "icons": items }))
+            }
+            IconAction::List { category } => {
+                let items: Vec<_> = match category {
+                    Some(cat) => icons_in_category(cat)
+                        .into_iter()
+                        .map(|i| serde_json::json!({ "name": i.name, "category": i.category }))
+                        .collect(),
+                    None => all_icons()
+                        .iter()
+                        .map(|i| serde_json::json!({ "name": i.name, "category": i.category }))
+                        .collect(),
+                };
+                crate::output::print_json(&serde_json::json!({
+                    "category": category,
+                    "categories": all_categories(),
+                    "count": items.len(),
+                    "icons": items,
+                }))
+            }
+            IconAction::Info { name } => match get_icon(name) {
+                Some(icon) => crate::output::print_json(&serde_json::json!({
+                    "found": true,
+                    "name": icon.name,
+                    "category": icon.category,
+                })),
+                None => crate::output::print_json(&serde_json::json!({
+                    "found": false,
+                    "name": name,
+                })),
+            },
+        };
+    }
+
     match action {
         IconAction::Search { query } => {
             let results = search_icons(query);

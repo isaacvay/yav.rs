@@ -17,7 +17,7 @@ You can build drawers, modals, command palettes, 3D tilt cards, cursor-following
 
 ## 1. Micro-Actions Reference
 
-The micro-actions runtime (~2.1 KB) handles dialogs, menus, clipboard, tabs, filters, and keyboard shortcuts.
+The micro-actions runtime (`crates/yav-core/runtime/micro_actions.js`, ~17.6 KB raw) handles dialogs, menus, clipboard, tabs, filters, and keyboard shortcuts with a CSP Trusted Types (`yav-html`) policy.
 
 ### Popovers, Menus & Drawers
 ```rust
@@ -128,7 +128,7 @@ rsx! {
 
 ## 2. Native Cursor Tracking & 3D Tilt Engine
 
-The cursor runtime (~1.3 KB) tracks pointer position using passive `requestAnimationFrame` and publishes high-precision CSS variables onto the target element or `:root`.
+The cursor runtime (`crates/yav-core/runtime/cursor.js`, ~3.1 KB raw) tracks pointer position using passive `requestAnimationFrame` and publishes high-precision CSS variables onto the target element or `:root`.
 
 ### CSS Variables Emitted
 - `--yav-mouse-x`: X pixel coordinate relative to element top-left
@@ -188,7 +188,7 @@ rsx! {
 
 ## 3. Harmonic Oscillator Spring Motion & Animations
 
-The motion runtime (~1.8 KB) executes natural physical springs without large external libraries.
+The motion runtime (`crates/yav-core/runtime/motion.js`, ~10.1 KB raw) executes natural physical springs without large external libraries and preserves typewriter markup via DOM node cloning (no `innerHTML`).
 
 ### Spring Physics Model
 Animations are parameterized by:
@@ -285,10 +285,12 @@ rsx! {
 
 Every script is tree-shaken on the server before response transmission (`html_needs_micro_actions` and specialized runtime detectors in `yav-core`):
 
-| Feature Present in Rendered HTML | Injected Runtime | Static Page Footprint |
-|----------------------------------|------------------|-----------------------|
-| `yav:toggle`, `yav:get`/`post`, `yav:copy`, `yav:hotkey`, `yav:tab`, `yav:filter`, `<dialog>` | `yav-micro-actions` | On demand (~15 KB raw) |
-| `yav:cursor`, `CursorSpotlight`, `TiltPlate`, `Magnetic` | `yav-cursor-runtime` | On demand (~3 KB raw) |
-| `yav:animate`, `yav:reveal`, `CountUp`, `AnimatedBar`, `TypewriterCode` | `yav-motion-runtime` | On demand (~9.8 KB raw) |
-| `yav:state`, `yav:bind`, `yav:text`, `yav:on-click`, `KanbanBoard`, `FlowCanvas`, `Spreadsheet`, `AiChat` | `yav-signals-runtime` | On demand (~12 KB raw) |
+| Feature Present in Rendered HTML | Injected Runtime | Raw Size on Disk |
+|----------------------------------|------------------|------------------|
+| `yav:toggle`, `yav:get`/`post`, `yav:copy`, `yav:hotkey`, `yav:tab`, `yav:filter`, `<dialog>` | `yav-micro-actions` | On demand (~17.6 KB raw) |
+| `yav:cursor`, `CursorSpotlight`, `TiltPlate`, `Magnetic` | `yav-cursor-runtime` | On demand (~3.1 KB raw) |
+| `yav:animate`, `yav:reveal`, `CountUp`, `AnimatedBar`, `TypewriterCode` | `yav-motion-runtime` | On demand (~10.1 KB raw) |
+| `yav:state`, `yav:bind`, `yav:text`, `yav:on-click`, `KanbanBoard`, `FlowCanvas`, `Spreadsheet`, `AiChat` | `yav-signals-runtime` | On demand (~17.4 KB raw) |
+| UI interactive helpers | `yav-ui-actions` | On demand (~1.2 KB raw) |
+| `yav:ws` (sanitized swaps + reconnect) | `yav-ws-runtime` | On demand (~3.0 KB raw) |
 | *None of the above (pure HTML / Tailwind CSS)* | **None** | **0 B (zero `<script>` tags)** |

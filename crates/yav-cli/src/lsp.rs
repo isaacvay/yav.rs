@@ -9,7 +9,9 @@
 //! - `textDocument/didOpen` / `textDocument/didChange`: lightweight diagnostics for
 //!   unclosed `---` frontmatter and unbalanced `<script>`/`<style>` blocks
 
+use std::fs;
 use std::io::{self, BufRead, Read, Write};
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
@@ -149,6 +151,178 @@ const TAILWIND_COMPLETIONS: &[(&str, &str)] = &[
     ("@theme", "Tailwind CSS v4 CSS-first theme block"),
 ];
 
+/// Extract the identifier token around `(line, character)` inside `text`.
+#[must_use]
+fn word_at_position(text: &str, line_idx: usize, char_idx: usize) -> Option<String> {
+    let line = text.lines().nth(line_idx)?;
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut pos = char_idx.min(chars.len().saturating_sub(1));
+    if !is_ident(chars[pos]) {
+        if pos > 0 && is_ident(chars[pos - 1]) {
+            pos -= 1;
+        } else {
+            return None;
+        }
+    }
+    let mut start = pos;
+    while start > 0 && is_ident(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = pos + 1;
+    while end < chars.len() && is_ident(chars[end]) {
+        end += 1;
+    }
+    Some(chars[start..end].iter().collect())
+}
+
+/// Convert a `file://` URI into a local filesystem path without pulling extra crates.
+fn uri_to_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let decoded = yav_core::url_util::percent_decode_strict(rest)?;
+    #[cfg(windows)]
+    let normalized = decoded.strip_prefix('/').unwrap_or(&decoded);
+    #[cfg(not(windows))]
+    let normalized = decoded.as_str();
+    Some(PathBuf::from(normalized))
+}
+
+fn path_to_uri(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    if s.starts_with('/') {
+        format!("file://{s}")
+    } else {
+        format!("file:///{s}")
+    }
+}
+
+/// Locate the workspace root containing `Cargo.toml` or `package.yavml` above `start`.
+fn find_project_root(start: &Path) -> PathBuf {
+    let mut cur = if start.is_file() {
+        start.parent().unwrap_or(start)
+    } else {
+        start
+    };
+    loop {
+        if cur.join("package.yavml").is_file() || cur.join("Cargo.toml").is_file() {
+            return cur.to_path_buf();
+        }
+        match cur.parent() {
+            Some(parent) => cur = parent,
+            None => return start.to_path_buf(),
+        }
+    }
+}
+
+/// Search `root/src` (and `crates/*/src`) for a declaration of `symbol`
+/// (`fn <sym>`, `struct <sym>`, `enum <sym>`, `pub mod <sym>`, or component file).
+#[must_use]
+pub fn resolve_definition_in_dir(root: &Path, symbol: &str) -> Option<(PathBuf, usize, usize)> {
+    if symbol.is_empty()
+        || !symbol
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let needles = [
+        format!("fn {symbol}("),
+        format!("fn {symbol}<"),
+        format!("struct {symbol}"),
+        format!("enum {symbol}"),
+        format!("type {symbol}"),
+        format!("mod {symbol};"),
+    ];
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for p in paths {
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if !matches!(name, ".git" | "target" | "node_modules" | "dist") {
+                    stack.push(p);
+                }
+                continue;
+            }
+            if !matches!(
+                p.extension().and_then(|e| e.to_str()),
+                Some("rs" | "yav" | "rsx")
+            ) {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(&p) else {
+                continue;
+            };
+            for (line_idx, line) in content.lines().enumerate() {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("//") || trimmed.starts_with('*') {
+                    continue;
+                }
+                for needle in &needles {
+                    if let Some(col) = line.find(needle.as_str()) {
+                        let after = col + needle.len();
+                        let valid_boundary = if needle.ends_with(['(', '<', ';']) {
+                            true
+                        } else {
+                            line.as_bytes()
+                                .get(after)
+                                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+                        };
+                        if valid_boundary {
+                            return Some((p, line_idx, col + needle.find(symbol).unwrap_or(0)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolve a `textDocument/definition` target from URI, optional document text, and cursor position.
+#[must_use]
+pub fn resolve_definition_location(
+    uri: &str,
+    doc_text: Option<&str>,
+    line: usize,
+    character: usize,
+) -> Option<Value> {
+    let path = uri_to_path(uri)?;
+    let text = match doc_text {
+        Some(t) => t.to_string(),
+        None => fs::read_to_string(&path).ok()?,
+    };
+    let symbol = word_at_position(&text, line, character)?;
+    let root = find_project_root(&path);
+    let search_root = if root.join("src").is_dir() {
+        root.join("src")
+    } else {
+        root
+    };
+    let (target_path, target_line, target_col) = resolve_definition_in_dir(&search_root, &symbol)?;
+    let sym_len = symbol.chars().count();
+    Some(json!({
+        "uri": path_to_uri(&target_path),
+        "range": {
+            "start": { "line": target_line, "character": target_col },
+            "end": { "line": target_line, "character": target_col + sym_len }
+        }
+    }))
+}
+
 /// Handle a single LSP JSON-RPC request and return an optional response payload.
 #[must_use]
 pub fn handle_lsp_message(msg: &Value) -> Option<Value> {
@@ -207,16 +381,25 @@ pub fn handle_lsp_message(msg: &Value) -> Option<Value> {
                 .pointer("/params/textDocument/uri")
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            let line = msg
+                .pointer("/params/position/line")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let character = msg
+                .pointer("/params/position/character")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let text = msg
+                .pointer("/params/textDocument/text")
+                .and_then(Value::as_str);
+            let result = match resolve_definition_location(uri, text, line, character) {
+                Some(loc) => json!([loc]),
+                None => Value::Null,
+            };
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id.unwrap_or(Value::Null),
-                "result": [{
-                    "uri": uri,
-                    "range": {
-                        "start": { "line": 0, "character": 0 },
-                        "end": { "line": 0, "character": 0 }
-                    }
-                }]
+                "result": result
             }))
         }
         "textDocument/hover" => Some(json!({
@@ -346,5 +529,46 @@ mod tests {
         let diags2 = analyze_document_diagnostics("document.execCommand('bold')");
         assert_eq!(diags2.len(), 1);
         assert_eq!(diags2[0]["severity"], 2);
+    }
+
+    #[test]
+    fn test_lsp_definition_resolves_real_symbol_and_returns_null_when_missing() {
+        let dir = std::env::temp_dir().join(format!("yav_lsp_def_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src/components")).unwrap();
+        fs::write(dir.join("package.yavml"), "[package]\nname = \"demo\"\n").unwrap();
+        let comp = dir.join("src/components/hero.rs");
+        fs::write(&comp, "pub fn HeroBanner() {}\n").unwrap();
+        let page = dir.join("src/main.rs");
+        fs::write(&page, "fn render() { let _ = HeroBanner(); }\n").unwrap();
+
+        let uri = path_to_uri(&page);
+        let found = handle_lsp_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/definition",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": 0, "character": 24 }
+            }
+        }))
+        .unwrap();
+        let arr = found["result"].as_array().expect("expected location array");
+        assert_eq!(arr[0]["range"]["start"]["line"], 0);
+        assert!(arr[0]["uri"].as_str().unwrap().contains("hero.rs"));
+
+        let missing = handle_lsp_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "textDocument/definition",
+            "params": {
+                "textDocument": { "uri": uri, "text": "let _ = NoSuchSymbolXYZ();" },
+                "position": { "line": 0, "character": 10 }
+            }
+        }))
+        .unwrap();
+        assert!(missing["result"].is_null());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

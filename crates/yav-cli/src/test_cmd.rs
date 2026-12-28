@@ -91,6 +91,30 @@ pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         TestMode::Snapshot => "RUNNING SNAPSHOT TESTS",
     };
 
+    if crate::output::is_json_mode() {
+        let mode_str = match mode {
+            TestMode::Unit => "unit",
+            TestMode::E2e => "e2e",
+            TestMode::Visual => "visual",
+            TestMode::Coverage => "coverage",
+            TestMode::Snapshot => "snapshot",
+        };
+        let res = match mode {
+            TestMode::Unit => run_unit_tests(&cargo_args).await,
+            TestMode::E2e => run_e2e_tests(&cargo_args).await,
+            TestMode::Visual => run_visual_tests(&cargo_args).await,
+            TestMode::Coverage => run_coverage_tests(&cargo_args).await,
+            TestMode::Snapshot => run_snapshot_tests(&cargo_args).await,
+        };
+        crate::output::print_json(&serde_json::json!({
+            "mode": mode_str,
+            "ok": res.is_ok(),
+            "cargo_args": cargo_args,
+            "error": res.as_ref().err().map(ToString::to_string),
+        }))?;
+        return res;
+    }
+
     println!("\x1b[1;36m╔═══════════════════════════════════════════════════╗\x1b[0m");
     println!("\x1b[1;36m║  {banner:^47}  ║\x1b[0m");
     println!("\x1b[1;36m╚═══════════════════════════════════════════════════╝\x1b[0m\n");
@@ -105,7 +129,8 @@ pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn run_unit_tests(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    if !args.is_empty() {
+    let json_mode = crate::output::is_json_mode();
+    if !json_mode && !args.is_empty() {
         let display: Vec<&str> = args.iter().map(String::as_str).collect();
         println!("\x1b[90m  cargo test {}\x1b[0m\n", display.join(" "));
     }
@@ -113,11 +138,18 @@ async fn run_unit_tests(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let status = tokio::process::Command::new("cargo")
         .arg("test")
         .args(args)
+        .stdout(if json_mode {
+            std::process::Stdio::null()
+        } else {
+            std::process::Stdio::inherit()
+        })
         .status()
         .await?;
 
     if status.success() {
-        println!("\n\x1b[1;32m✔ All tests passed successfully!\x1b[0m");
+        if !json_mode {
+            println!("\n\x1b[1;32m✔ All tests passed successfully!\x1b[0m");
+        }
         Ok(())
     } else {
         Err(format!(

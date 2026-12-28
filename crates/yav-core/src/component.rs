@@ -1239,10 +1239,13 @@ impl Children {
 
     /// Render all children into a single fragment node.
     pub fn into_node(self) -> Node {
-        if self.nodes.is_empty() {
+        if self.nodes.len() == 1 {
+            if let Some(only) = self.nodes.into_iter().next() {
+                return only;
+            }
             Node::Empty
-        } else if self.nodes.len() == 1 {
-            self.nodes.into_iter().next().unwrap()
+        } else if self.nodes.is_empty() {
+            Node::Empty
         } else {
             Node::Fragment(self.nodes)
         }

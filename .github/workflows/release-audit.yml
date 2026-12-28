@@ -75,7 +75,11 @@ jobs:
         run: |
           PREV_TAG="$(git tag --sort=-v:refname | sed -n '2p')"
           if [ -n "$PREV_TAG" ]; then
-            git diff --stat "$PREV_TAG"..HEAD -- 'crates/*/src/**/*.rs' > release-artifacts/api-diff.txt
+            if command -v cargo-semver-checks >/dev/null 2>&1; then
+              cargo semver-checks check-release --baseline-rev "$PREV_TAG" > release-artifacts/api-diff.txt 2>&1 || true
+            else
+              git diff --stat "$PREV_TAG"..HEAD -- 'crates/*/src/**/*.rs' > release-artifacts/api-diff.txt
+            fi
             {
               echo "# Upgrade Notes (${PREV_TAG} -> HEAD)"
               echo ""
