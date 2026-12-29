@@ -64,7 +64,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # CSPRNG for Web Push ephemeral keys and session secrets
 rand_core = "0.6"
 notify = "7"
-notify-debouncer-mini = "0.5"
+notify-debouncer-mini = "0.8"
 proc-macro2 = "1"
 quote = "1"
 # Keep the default features OFF so reqwest uses rustls instead of native-tls/OpenSSL.
