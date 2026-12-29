@@ -55,7 +55,7 @@ hmac = { version = "0.12", features = ["reset"] }
 # Real crypto: WebAuthn ES256 / Web Push VAPID ES256 + RFC 8291 aes128gcm
 # p256 0.14 upgrades elliptic-curve to 0.14 and crypto-bigint to 0.7+.
 p256 = { version = "0.14", features = ["ecdsa", "ecdh", "getrandom"] }
-aes-gcm = "0.10"
+aes-gcm = "0.11"
 base64 = "0.22"
 # Real, scannable QR encoding (pure Rust)
 qrcode = "0.14"
